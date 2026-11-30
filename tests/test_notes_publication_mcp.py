@@ -86,6 +86,7 @@ class FakeNotesPublicationService:
         self._record("publish", args)
         return {
             "outcome": "succeeded",
+            "github_repository_id": args["github_repository_id"],
             "operation_id": args["operation_id"],
             "repository_id": args["repository_id"],
             "path": args["path"],
@@ -99,6 +100,7 @@ class FakeNotesPublicationService:
         if args.get("operation_id") == _SAMPLE_PUBLISH["operation_id"]:
             return {
                 "outcome": "succeeded",
+                "github_repository_id": 42,
                 "operation_id": args["operation_id"],
                 "repository_id": 1,
                 "path": "standups/2026-11-30.md",

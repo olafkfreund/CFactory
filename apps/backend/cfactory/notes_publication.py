@@ -83,6 +83,7 @@ def _success(row: NotesPublicationRow, pr: GitHubNotesPullRequest) -> dict[str, 
     return {
         **_outcome("succeeded", row.operation_id),
         "repository_id": row.repository_id,
+        "github_repository_id": row.github_repository_id,
         "path": row.path,
         "content_sha256": pr.content_sha256,
         "pull_request_number": pr.number,

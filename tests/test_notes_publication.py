@@ -90,6 +90,7 @@ def test_destination_publish_replay_and_status_use_the_same_binding(publication)
     } | {"public_allowed": False}
     result = {
         "outcome": "succeeded",
+        "github_repository_id": _NOTES_REPO_ID,
         **_only_id(args),
         "repository_id": args["repository_id"],
         "path": _NOTES_PATH,

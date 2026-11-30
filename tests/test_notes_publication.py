@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 from hashlib import sha256
+from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -80,6 +82,105 @@ def _saved(store, args):
     if row is None:
         return None
     return {column.name: getattr(row, column.name) for column in row.__table__.columns}
+
+
+@pytest.fixture
+def mounted_publication(publication, tmp_path, monkeypatch):
+    _, store, audit, gh, _, _, _ = publication
+    token_file = tmp_path / "github-token"
+    token_file.write_text(f"{_NOTES_TOKEN}\n", encoding="utf-8")
+    shared_credential = Mock(wraps=store.connection_credential)
+    monkeypatch.setattr(store, "connection_credential", shared_credential)
+    service = NotesPublicationService(
+        store,
+        audit,
+        {},
+        httpx.MockTransport(gh.handler),
+        private_allowlist={_PROJECT: [_NOTES_REPO_ID]},
+        github_token_file=token_file,
+    )
+    yield service, token_file
+    shared_credential.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [None, b"", b"\n", b"fixture\n\n", b"fixture\r", b"fixture token\n", b"fixture\x00", b"\xff"],
+)
+def test_mounted_file_refuses_missing_or_malformed_token(
+    publication, mounted_publication, contents
+):
+    _, store, _, gh, _, args, _ = publication
+    service, token_file = mounted_publication
+    if contents is None:
+        token_file.unlink()
+    else:
+        token_file.write_bytes(contents)
+    assert service.destination(_destination_args(args)) == {
+        "error": "notes publication unavailable"
+    }
+    assert service.publish(args) == {"outcome": "refused", **_only_id(args)}
+    assert not gh.requests and _saved(store, args) is None
+
+
+def test_mounted_file_refuses_unreadable_token(publication, mounted_publication, monkeypatch):
+    _, store, _, gh, _, args, _ = publication
+    service, _ = mounted_publication
+    monkeypatch.setattr(Path, "read_bytes", Mock(side_effect=PermissionError(_NOTES_TOKEN)))
+    assert service.destination(_destination_args(args)) == {
+        "error": "notes publication unavailable"
+    }
+    assert service.publish(args) == {"outcome": "refused", **_only_id(args)}
+    assert not gh.requests and _saved(store, args) is None
+
+
+def test_mounted_file_checks_project_membership_and_origin_before_reading(
+    publication, mounted_publication, monkeypatch
+):
+    _, store, _, gh, _, args, conn = publication
+    service, _ = mounted_publication
+    read = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    different_project = "other-project"
+    other = store.create_repository(
+        conn, GitRepositoryCreate(project="acme/other", aifactory_project_id=different_project)
+    )
+    remote = store.create_connection(
+        GitConnectionCreate(provider="github", base_url="https://api.github.test")
+    )
+    other_host = store.create_repository(
+        remote.id, GitRepositoryCreate(project="acme/widgets", aifactory_project_id=_PROJECT)
+    )
+    for project, repository in [
+        (_PROJECT.upper(), args["repository_id"]),
+        (_PROJECT, other.id),
+        (different_project, other.id),
+        (_PROJECT, other_host.id),
+    ]:
+        request = {**args, "project_id": project, "repository_id": repository}
+        assert service.destination(_destination_args(request)) == {
+            "error": "notes publication unavailable"
+        }
+        assert service.publish(request) == {"outcome": "refused", **_only_id(args)}
+    read.assert_not_called()
+    assert not gh.requests and _saved(store, args) is None
+
+
+@pytest.mark.parametrize("status_code", [401, 307])
+def test_mounted_token_provider_rejection_has_no_fallback_or_leak(
+    publication, mounted_publication, status_code, caplog
+):
+    _, store, _, gh, _, args, _ = publication
+    service, _ = mounted_publication
+    gh.overrides[""] = lambda _: httpx.Response(
+        status_code, headers={"Location": "https://elsewhere.invalid"}, text=_NOTES_TOKEN
+    )
+    assert service.destination(_destination_args(args)) == {
+        "error": "notes publication unavailable"
+    }
+    assert service.publish(args) == {"outcome": "unconfirmed", **_only_id(args)}
+    assert [request.method for request in gh.requests] == ["GET", "GET"]
+    assert _saved(store, args) is None and _NOTES_TOKEN not in caplog.text
 
 
 def test_destination_publish_replay_and_status_use_the_same_binding(publication):
@@ -232,7 +333,10 @@ def test_public_requires_explicit_project_and_repository_allowlist(publication):
 @pytest.mark.parametrize(
     "project,github_id", [(_PROJECT, _NOTES_REPO_ID + 1), ("other-project", _NOTES_REPO_ID)]
 )
-def test_private_allowlist_requires_both_project_and_github_id(publication, project, github_id):
+@pytest.mark.parametrize("mounted", [False, True])
+def test_private_allowlist_requires_both_project_and_github_id(
+    publication, tmp_path, project, github_id, mounted
+):
     _, store, audit, gh, _, args, conn = publication
     if project == _PROJECT:
         slug = "acme/other"
@@ -264,14 +368,24 @@ def test_private_allowlist_requires_both_project_and_github_id(publication, proj
     transport = httpx.MockTransport(github)
     unrestricted = NotesPublicationService(store, audit, {}, transport)
     assert unrestricted.destination(_destination_args(args))["github_repository_id"] == github_id
+    token_file = None
+    if mounted:
+        token_file = tmp_path / "github-token"
+        token_file.write_text(_NOTES_TOKEN, encoding="utf-8")
     restricted = NotesPublicationService(
-        store, audit, {}, transport, private_allowlist={_PROJECT: [_NOTES_REPO_ID]}
+        store,
+        audit,
+        {},
+        transport,
+        private_allowlist={_PROJECT: [_NOTES_REPO_ID]},
+        github_token_file=token_file,
     )
     assert restricted.destination(_destination_args(args)) == {
         "error": "notes publication unavailable"
     }
     assert restricted.publish(args) == {"outcome": "refused", **_only_id(args)}
-    assert [request.method for request in requests] == ["GET"] * 3
+    checked = 1 if mounted and project != _PROJECT else 3
+    assert [request.method for request in requests] == ["GET"] * checked
     assert _saved(store, args) is None
 
 
@@ -281,16 +395,24 @@ def test_private_allowlist_requires_both_project_and_github_id(publication, proj
         {"id": _NOTES_REPO_ID + 1},
         {"visibility": "public", "private": False},
         {"visibility": "internal", "private": True},
+        {"visibility": None},
     ],
 )
-def test_private_destination_changes_after_preview_refuse_without_writes(publication, metadata):
+@pytest.mark.parametrize("mounted", [False, True])
+def test_private_destination_changes_after_preview_refuse_without_writes(
+    publication, request, metadata, mounted
+):
     _, store, audit, gh, _, args, _ = publication
-    service = NotesPublicationService(
-        store,
-        audit,
-        {},
-        httpx.MockTransport(gh.handler),
-        private_allowlist={_PROJECT: [_NOTES_REPO_ID]},
+    service = (
+        request.getfixturevalue("mounted_publication")[0]
+        if mounted
+        else NotesPublicationService(
+            store,
+            audit,
+            {},
+            httpx.MockTransport(gh.handler),
+            private_allowlist={_PROJECT: [_NOTES_REPO_ID]},
+        )
     )
     assert service.destination(_destination_args(args))["visibility"] == "private"
     gh.metadata.update(metadata)

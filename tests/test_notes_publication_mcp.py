@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from pathlib import Path
 from threading import Event
 from typing import Any, ClassVar
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -31,7 +33,10 @@ _NOTES_WRITER = "cfk_noteswriter000001"
 _NOTES_FULL = "cfk_notesfull00000001"
 _GENERIC_RW = "cfk_genericrw00000001"
 _LEGACY_TOKEN = "legacy-secret"  # noqa: S105 — test credential
+_TENANT = "CFACTORY_NOTES_PUBLICATION_TENANT"
+_PUBLIC_ALLOWLIST = "CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST"
 _PRIVATE_ALLOWLIST = "CFACTORY_NOTES_PUBLICATION_PRIVATE_ALLOWLIST"
+_GITHUB_TOKEN_FILE = "CFACTORY_NOTES_PUBLICATION_GITHUB_TOKEN_FILE"  # noqa: S105 — setting name
 
 _TOOLS = {
     "cfactory_notes_publication_destination",
@@ -64,7 +69,7 @@ class FakeNotesPublicationService:
     entered: Event | None = None
     release: Event | None = None
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 — matches the real service constructor.
         self,
         cards: CardStore,
         audit: Any,
@@ -72,7 +77,9 @@ class FakeNotesPublicationService:
         transport: httpx.BaseTransport | None = None,
         *,
         private_allowlist: dict[str, list[int]] | None = None,
+        github_token_file: Path | None = None,
     ) -> None:
+        assert github_token_file is None
         self.cards = cards
         self.audit = audit
         self.public_allowlist = public_allowlist
@@ -140,6 +147,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_TENANT", "acme")
     monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST", '{"proj-1": [42]}')
     monkeypatch.delenv(_PRIVATE_ALLOWLIST, raising=False)
+    monkeypatch.delenv(_GITHUB_TOKEN_FILE, raising=False)
     monkeypatch.setenv("CFACTORY_MULTI_TENANT", "false")
     monkeypatch.delenv("CFACTORY_MCP_SECRET", raising=False)
     monkeypatch.delenv("CFACTORY_MCP_DEV_OPEN", raising=False)
@@ -209,6 +217,7 @@ def test_settings_allowlist_and_tenant_validation(monkeypatch):
     s = config.Settings()
     assert s.notes_publication_tenant is None
     assert s.notes_publication_public_allowlist == {}
+    assert s.notes_publication_github_token_file is None
 
     monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_TENANT", "  ")
     monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST", "")
@@ -248,6 +257,37 @@ def test_private_allowlist_rejects_blank(monkeypatch, blank):
     monkeypatch.setenv(_PRIVATE_ALLOWLIST, blank)
     with pytest.raises(ValidationError, match="notes_publication_private_allowlist"):
         config.Settings()
+
+
+@pytest.mark.parametrize(
+    ("setting", "invalid"),
+    [
+        (_GITHUB_TOKEN_FILE, ""),
+        (_GITHUB_TOKEN_FILE, "  "),
+        (_GITHUB_TOKEN_FILE, "relative/github-token"),
+        (_TENANT, None),
+        (_TENANT, " "),
+        (_PUBLIC_ALLOWLIST, '{"proj-1": [42]}'),
+        (_PRIVATE_ALLOWLIST, None),
+        (_PRIVATE_ALLOWLIST, "{}"),
+        (_PRIVATE_ALLOWLIST, '{"proj-1": []}'),
+        (_PRIVATE_ALLOWLIST, '{"proj-1": [0]}'),
+        (_PRIVATE_ALLOWLIST, '{"proj-1": [9223372036854775808]}'),
+        (_PRIVATE_ALLOWLIST, '{"proj-1": [42, 43]}'),
+        (_PRIVATE_ALLOWLIST, '{"proj-1": [42], "proj-2": [43]}'),
+    ],
+)
+def test_mounted_github_token_file_requires_valid_path_and_policy(monkeypatch, setting, invalid):
+    monkeypatch.setenv(_GITHUB_TOKEN_FILE, "/fixture/github-token")
+    monkeypatch.setenv(_TENANT, "acme")
+    monkeypatch.setenv(_PUBLIC_ALLOWLIST, "{}")
+    monkeypatch.setenv(_PRIVATE_ALLOWLIST, '{"proj-1": [42]}')
+    if invalid is None:
+        monkeypatch.delenv(setting)
+    else:
+        monkeypatch.setenv(setting, invalid)
+    with pytest.raises(ValidationError, match="notes_publication_github_token_file"):
+        config.Settings(_env_file=None)
 
 
 def test_unset_tenant_hides_and_disables_tools(env, monkeypatch):
@@ -515,6 +555,110 @@ def test_private_allowlist_through_real_mcp(env, monkeypatch, private_allowlist)
     unresolved = {"outcome": "unconfirmed"}
     assert _call(client, "cfactory_notes_publication_status", operation)[1] == unresolved
     assert _call(client, "cfactory_publish_notes_pr", args)[1] == unresolved
+    assert all(request.method == "GET" for request in gh.requests[read_start:])
+    assert gh.mutations == ["branch", "file", "pr"]
+
+
+@pytest.fixture
+def mounted_mcp(env, tmp_path, monkeypatch):
+    app, store, _ = env
+    token_file = tmp_path / "github-token"
+    monkeypatch.setenv(_GITHUB_TOKEN_FILE, str(token_file))
+    monkeypatch.setenv(_PUBLIC_ALLOWLIST, "{}")
+    monkeypatch.setenv(_PRIVATE_ALLOWLIST, json.dumps({"proj-1": [_NOTES_REPO_ID]}))
+    config.reset_settings()
+    assert config.get_settings().notes_publication_github_token_file == token_file
+    shared_credential = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(CardStore, "connection_credential", shared_credential)
+    monkeypatch.setattr(mcp, "NotesPublicationService", NotesPublicationService)
+    yield app, store, token_file
+    shared_credential.assert_not_called()
+
+
+def test_mounted_mcp_rejects_wrong_tenant_before_reading_token(mounted_mcp, monkeypatch):
+    read_token = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(Path, "read_bytes", read_token)
+    response, _ = _call(
+        TestClient(mounted_mcp[0]),
+        "cfactory_publish_notes_pr",
+        _SAMPLE_PUBLISH,
+        headers={"X-Tenant-Id": "other-tenant"},
+    )
+    assert response.status_code == 403
+    read_token.assert_not_called()
+
+
+@pytest.mark.parametrize("lose_token", [False, True])
+def test_mounted_github_token_through_real_mcp(mounted_mcp, monkeypatch, caplog, lose_token):
+    app, store, token_file = mounted_mcp
+    gh = FakeNotesGitHub()
+    token = "fixture-mounted-token"  # noqa: S105 — fixture credential
+    caplog.set_level("DEBUG")
+
+    def github(request):
+        assert (request.url.scheme, request.url.host, request.url.port) == (
+            "https",
+            "api.github.com",
+            None,
+        )
+        assert request.headers["Authorization"] == f"Bearer {token}"
+        request.headers["Authorization"] = f"Bearer {_NOTES_TOKEN}"
+        return gh.handler(request)
+
+    monkeypatch.setattr(mcp, "action_transport_dep", lambda: httpx.MockTransport(github))
+    scoped = store.scoped("acme")
+    conn = scoped.create_connection(GitConnectionCreate(provider="github"))
+    repo = scoped.create_repository(
+        conn.id,
+        GitRepositoryCreate(project=gh.metadata["full_name"], aifactory_project_id="proj-1"),
+    )
+    client = TestClient(app)
+    destination = {"project_id": "proj-1", "repository_id": repo.id}
+    args = {
+        **_SAMPLE_PUBLISH,
+        **destination,
+        "github_repository_id": _NOTES_REPO_ID,
+        "content": _NOTES_MARKDOWN,
+        "content_sha256": _NOTES_DIGEST,
+    }
+    operation = {"operation_id": args["operation_id"]}
+    token_file.write_bytes(f"{token}\r\n".encode())
+    _, preview = _call(client, "cfactory_notes_publication_destination", destination)
+    assert preview["github_repository_id"] == _NOTES_REPO_ID
+
+    def rotate_after_branch(mutation):
+        nonlocal token
+        if mutation == "branch":
+            if lose_token:
+                token_file.unlink()
+                return
+            token = "fixture-refreshed-token"  # noqa: S105 — fixture credential
+            refreshed = token_file.with_name("github-token-next")
+            refreshed.write_text(token, encoding="utf-8")
+            refreshed.replace(token_file)
+
+    gh.after_mutation = rotate_after_branch
+    response, published = _call(client, "cfactory_publish_notes_pr", args)
+    if lose_token:
+        assert published["outcome"] == "unconfirmed"
+        assert gh.mutations == ["branch"]
+        assert token not in response.text and token not in caplog.text
+        return
+    assert published["outcome"] == "succeeded"
+    read_start = len(gh.requests)
+    assert _call(client, "cfactory_notes_publication_status", operation)[1] == published
+    assert _call(client, "cfactory_publish_notes_pr", args)[1] == published
+
+    token_file.write_text(f"{token}\nextra-line\n", encoding="utf-8")
+    unresolved = {"outcome": "unconfirmed"}
+    for tool, request in [
+        ("cfactory_notes_publication_status", operation),
+        ("cfactory_publish_notes_pr", args),
+    ]:
+        response, payload = _call(client, tool, request)
+        assert payload == unresolved
+        assert token not in response.text
+    assert token not in caplog.text
     assert all(request.method == "GET" for request in gh.requests[read_start:])
     assert gh.mutations == ["branch", "file", "pr"]
 

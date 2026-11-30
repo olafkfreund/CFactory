@@ -231,6 +231,30 @@ class Settings(BaseSettings):
     notes_publication_private_allowlist: Annotated[dict[str, list[int]] | None, NoDecode] = Field(
         default=None, validate_default=False
     )
+    notes_publication_github_token_file: Path | None = None
+
+    @field_validator("notes_publication_github_token_file")
+    @classmethod
+    def _validate_notes_publication_github_token_file(
+        cls, path: Path | None, info: ValidationInfo
+    ) -> Path | None:
+        if path is None:
+            return None
+        if not path.is_absolute() or "\0" in str(path):
+            raise ValueError("notes publication GitHub token file must be an absolute path")
+        private = info.data.get("notes_publication_private_allowlist")
+        if (
+            not info.data.get("notes_publication_tenant")
+            or info.data.get("notes_publication_public_allowlist") != {}
+            or not private
+            or len(private) != 1
+            or any(len(ids) != 1 or ids[0] >= 2**63 for ids in private.values())
+        ):
+            raise ValueError(
+                "notes publication GitHub token file requires a pinned tenant, "
+                "one private project and repository ID, and an empty public allowlist"
+            )
+        return path
 
     @field_validator("notes_publication_tenant", mode="before")
     @classmethod

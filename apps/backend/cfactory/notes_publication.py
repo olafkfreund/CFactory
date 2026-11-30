@@ -1,4 +1,4 @@
-"""Publish one approved standup file through a tenant's stored GitHub connection."""
+"""Publish one approved standup file through a tenant's GitHub connection."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import date
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -92,7 +93,7 @@ def _success(row: NotesPublicationRow, pr: GitHubNotesPullRequest) -> dict[str, 
 
 
 class NotesPublicationService:
-    def __init__(
+    def __init__(  # noqa: PLR0913 — the mounted credential is optional for existing callers.
         self,
         cards: CardStore,
         audit: AuditContext,
@@ -100,11 +101,13 @@ class NotesPublicationService:
         transport: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None,
         *,
         private_allowlist: Mapping[str, Sequence[int]] | None = None,
+        github_token_file: Path | None = None,
     ) -> None:
         self._cards = cards
         self._audit = audit
         self._public_allowlist = public_allowlist
         self._private_allowlist = private_allowlist
+        self._github_token_file = github_token_file
         self._transport = transport
         self._ledger = cards.notes_publications()
 
@@ -132,8 +135,40 @@ class NotesPublicationService:
             )
         ):
             raise PublicationRefusedError
+        token = self._github_token(project, connection.id)
+        provider = HttpGitHubProvider(repository.project, token, GITHUB_NOTES_API, self._transport)
+        try:
+            repo = run_sync(provider.notes_repository())
+        except GitHubNotesError as exc:
+            raise PublicationRefusedError from exc
+        if repo.visibility == "public" and (
+            self._github_token_file is not None or not self._public_allowed(project, repo)
+        ):
+            raise PublicationRefusedError
+        if (
+            repo.visibility == "private"
+            and self._private_allowlist is not None
+            and repo.id not in self._private_allowlist.get(project, ())
+        ):
+            raise PublicationRefusedError
+        return provider, repo, connection.id
+
+    def _github_token(self, project: str, connection_id: int) -> str:
+        if self._github_token_file is not None:
+            if self._private_allowlist is None or not self._private_allowlist.get(project):
+                raise PublicationRefusedError
+            try:
+                raw = self._github_token_file.read_bytes().decode("utf-8")
+            except (OSError, UnicodeError):
+                raise PublicationRefusedError from None
+            # GitHub's bearer token must fit in an ASCII HTTP header.
+            match = re.fullmatch(r"([!-~]+)(?:\r?\n)?", raw)
+            if match is None:
+                raise PublicationRefusedError
+            return match[1]
+
         credential = self._cards.connection_credential(
-            connection.id,
+            connection_id,
             actor=self._audit.actor,
             audit=self._audit.audit,
             required_install_target=(GITHUB, GITHUB_NOTES_API),
@@ -143,20 +178,7 @@ class NotesPublicationService:
         token = credential.token()
         if not token:
             raise PublicationRefusedError
-        provider = HttpGitHubProvider(repository.project, token, GITHUB_NOTES_API, self._transport)
-        try:
-            repo = run_sync(provider.notes_repository())
-        except GitHubNotesError as exc:
-            raise PublicationRefusedError from exc
-        if repo.visibility == "public" and not self._public_allowed(project, repo):
-            raise PublicationRefusedError
-        if (
-            repo.visibility == "private"
-            and self._private_allowlist is not None
-            and repo.id not in self._private_allowlist.get(project, ())
-        ):
-            raise PublicationRefusedError
-        return provider, repo, connection.id
+        return token
 
     def destination(self, args: dict[str, Any]) -> dict[str, Any]:
         try:

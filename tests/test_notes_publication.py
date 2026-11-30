@@ -210,7 +210,11 @@ def test_byte_limit_checks_exact_utf8_and_accepts_64_kibibytes(publication):
 
 
 def test_public_requires_explicit_project_and_repository_allowlist(publication):
-    _, store, audit, gh, service, args, _ = publication
+    _, store, audit, gh, _, args, _ = publication
+    transport = httpx.MockTransport(gh.handler)
+    service = NotesPublicationService(
+        store, audit, {}, transport, private_allowlist={_PROJECT: [_NOTES_REPO_ID]}
+    )
     gh.metadata.update(visibility="public", private=False)
     args["visibility"] = "public"
     assert service.destination(_destination_args(args)) == {
@@ -219,10 +223,83 @@ def test_public_requires_explicit_project_and_repository_allowlist(publication):
     assert service.publish(args)["outcome"] == "refused"
     assert not gh.mutations and _saved(store, args) is None
     allowed = NotesPublicationService(
-        store, audit, {_PROJECT: [_NOTES_REPO_ID]}, httpx.MockTransport(gh.handler)
+        store, audit, {_PROJECT: [_NOTES_REPO_ID]}, transport, private_allowlist={}
     )
     assert allowed.destination(_destination_args(args))["public_allowed"] is True
     assert allowed.publish(args)["outcome"] == "succeeded"
+
+
+@pytest.mark.parametrize(
+    "project,github_id", [(_PROJECT, _NOTES_REPO_ID + 1), ("other-project", _NOTES_REPO_ID)]
+)
+def test_private_allowlist_requires_both_project_and_github_id(publication, project, github_id):
+    _, store, audit, gh, _, args, conn = publication
+    if project == _PROJECT:
+        slug = "acme/other"
+        repo = store.create_repository(
+            conn, GitRepositoryCreate(project=slug, aifactory_project_id=project)
+        )
+        args.update(repository_id=repo.id, repository_url=f"https://github.com/{slug}")
+    else:
+        slug = gh.metadata["full_name"]
+        store.update_repository(
+            args["repository_id"], GitRepositoryUpdate(aifactory_project_id=project)
+        )
+    args.update(project_id=project, github_repository_id=github_id)
+    requests = []
+
+    def github(request):
+        requests.append(request)
+        assert request.url.path == f"/repos/{slug}"
+        return httpx.Response(
+            200,
+            json={
+                **gh.metadata,
+                "id": github_id,
+                "full_name": slug,
+                "html_url": args["repository_url"],
+            },
+        )
+
+    transport = httpx.MockTransport(github)
+    unrestricted = NotesPublicationService(store, audit, {}, transport)
+    assert unrestricted.destination(_destination_args(args))["github_repository_id"] == github_id
+    restricted = NotesPublicationService(
+        store, audit, {}, transport, private_allowlist={_PROJECT: [_NOTES_REPO_ID]}
+    )
+    assert restricted.destination(_destination_args(args)) == {
+        "error": "notes publication unavailable"
+    }
+    assert restricted.publish(args) == {"outcome": "refused", **_only_id(args)}
+    assert [request.method for request in requests] == ["GET"] * 3
+    assert _saved(store, args) is None
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"id": _NOTES_REPO_ID + 1},
+        {"visibility": "public", "private": False},
+        {"visibility": "internal", "private": True},
+    ],
+)
+def test_private_destination_changes_after_preview_refuse_without_writes(publication, metadata):
+    _, store, audit, gh, _, args, _ = publication
+    service = NotesPublicationService(
+        store,
+        audit,
+        {},
+        httpx.MockTransport(gh.handler),
+        private_allowlist={_PROJECT: [_NOTES_REPO_ID]},
+    )
+    assert service.destination(_destination_args(args))["visibility"] == "private"
+    gh.metadata.update(metadata)
+    assert service.destination(_destination_args(args)) == {
+        "error": "notes publication unavailable"
+    }
+    assert service.publish(args) == {"outcome": "refused", **_only_id(args)}
+    assert [request.method for request in gh.requests] == ["GET"] * 3
+    assert _saved(store, args) is None
 
 
 def test_refuses_environment_credential_and_project_alias_without_access(publication):
@@ -279,9 +356,19 @@ def test_membership_loss_blocks_status_before_credential_reads(publication):
     assert len(gh.requests) == count and audit.audit.list() == events
 
 
-@pytest.mark.parametrize("stage", ["before-branch", "before-file", "before-pr"])
-def test_revalidates_membership_and_visibility_before_each_write(publication, stage):
-    _, store, _, gh, service, args, _ = publication
+@pytest.mark.parametrize(
+    "stage", ["branch-identity", "branch-visibility", "branch-policy", "before-file", "before-pr"]
+)
+def test_revalidates_destination_before_each_write(publication, stage):
+    _, store, audit, gh, _, args, _ = publication
+    private_allowlist = {_PROJECT: [_NOTES_REPO_ID]}
+    service = NotesPublicationService(
+        store,
+        audit,
+        {},
+        httpx.MockTransport(gh.handler),
+        private_allowlist=private_allowlist,
+    )
 
     def after_mutation(name):
         if name == "branch" and stage == "before-file":
@@ -292,13 +379,21 @@ def test_revalidates_membership_and_visibility_before_each_write(publication, st
             gh.metadata.update(visibility="public", private=False)
 
     def before_request(request):
-        if stage == "before-branch" and request.url.path.endswith("/pulls"):
+        if not request.url.path.endswith("/pulls"):
+            return
+        if stage == "branch-identity":
+            gh.metadata.update(id=_NOTES_REPO_ID + 1)
+        elif stage == "branch-visibility":
             gh.metadata.update(visibility="public", private=False)
+        elif stage == "branch-policy":
+            private_allowlist.clear()
 
     gh.after_mutation = after_mutation
     gh.before_request = before_request
     expected = {
-        "before-branch": ("no-write", []),
+        "branch-identity": ("no-write", []),
+        "branch-visibility": ("no-write", []),
+        "branch-policy": ("no-write", []),
         "before-file": ("unconfirmed", ["branch"]),
         "before-pr": ("unconfirmed", ["branch", "file"]),
     }

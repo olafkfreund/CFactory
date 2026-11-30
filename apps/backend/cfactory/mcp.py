@@ -1634,6 +1634,7 @@ def _tool_notes_publication(name: str, arguments: Any, ctx: ToolContext) -> dict
             ctx.audit,
             settings.notes_publication_public_allowlist,
             transport=ctx.transport,
+            private_allowlist=settings.notes_publication_private_allowlist,
         )
         if name == "cfactory_notes_publication_destination":
             result = service.destination(arguments)

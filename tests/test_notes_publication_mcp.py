@@ -3,25 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from threading import Event
 from typing import Any, ClassVar
 
 import httpx
 import pytest
-from cfactory import auth, config, mcp
+from cfactory import auth, cards, config, mcp
 from cfactory.app import create_app
 from cfactory.audit import AuditStore
 from cfactory.cards import CardStore
+from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
 from cfactory.notes_publication import NotesPublicationService
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from test_git_providers import (
+    _NOTES_DIGEST,
+    _NOTES_MARKDOWN,
+    _NOTES_REPO_ID,
+    _NOTES_TOKEN,
+    FakeNotesGitHub,
+)
 
 _NOTES_READER = "cfk_notesreader000001"
 _NOTES_WRITER = "cfk_noteswriter000001"
 _NOTES_FULL = "cfk_notesfull00000001"
 _GENERIC_RW = "cfk_genericrw00000001"
 _LEGACY_TOKEN = "legacy-secret"  # noqa: S105 — test credential
+_PRIVATE_ALLOWLIST = "CFACTORY_NOTES_PUBLICATION_PRIVATE_ALLOWLIST"
 
 _TOOLS = {
     "cfactory_notes_publication_destination",
@@ -45,7 +55,11 @@ _SAMPLE_PUBLISH = {
 class FakeNotesPublicationService:
     """In-memory fake implementing the shared NotesPublicationService interface."""
 
-    calls: ClassVar[list[tuple[str, dict[str, Any], str, dict[str, list[int]], Any]]] = []
+    calls: ClassVar[
+        list[
+            tuple[str, dict[str, Any], str, dict[str, list[int]], dict[str, list[int]] | None, Any]
+        ]
+    ] = []
     next_error: Exception | None = None
     entered: Event | None = None
     release: Event | None = None
@@ -56,15 +70,25 @@ class FakeNotesPublicationService:
         audit: Any,
         public_allowlist: dict[str, list[int]],
         transport: httpx.BaseTransport | None = None,
+        *,
+        private_allowlist: dict[str, list[int]] | None = None,
     ) -> None:
         self.cards = cards
         self.audit = audit
         self.public_allowlist = public_allowlist
+        self.private_allowlist = private_allowlist
         self.transport = transport
 
     def _record(self, method: str, args: dict[str, Any]) -> None:
         self.__class__.calls.append(
-            (method, dict(args), self.cards.tenant, dict(self.public_allowlist), self.transport)
+            (
+                method,
+                dict(args),
+                self.cards.tenant,
+                dict(self.public_allowlist),
+                self.private_allowlist,
+                self.transport,
+            )
         )
         if self.__class__.next_error is not None:
             raise self.__class__.next_error
@@ -115,6 +139,7 @@ class FakeNotesPublicationService:
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_TENANT", "acme")
     monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST", '{"proj-1": [42]}')
+    monkeypatch.delenv(_PRIVATE_ALLOWLIST, raising=False)
     monkeypatch.setenv("CFACTORY_MULTI_TENANT", "false")
     monkeypatch.delenv("CFACTORY_MCP_SECRET", raising=False)
     monkeypatch.delenv("CFACTORY_MCP_DEV_OPEN", raising=False)
@@ -197,8 +222,14 @@ def test_settings_allowlist_and_tenant_validation(monkeypatch):
     assert s.notes_publication_tenant == "acme"
     assert s.notes_publication_public_allowlist == {"proj-1": [12, 34]}
 
+
+@pytest.mark.parametrize(
+    "setting", ["CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST", _PRIVATE_ALLOWLIST]
+)
+def test_allowlists_reject_invalid_maps(monkeypatch, setting):
     for bad in [
         "not-json",
+        "null",
         "[]",
         '{"": [1]}',
         '{"proj-1": 1}',
@@ -207,9 +238,16 @@ def test_settings_allowlist_and_tenant_validation(monkeypatch):
         '{"proj-1": [true]}',
         '{"proj-1": ["1"]}',
     ]:
-        monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST", bad)
-        with pytest.raises(ValidationError):
+        monkeypatch.setenv(setting, bad)
+        with pytest.raises(ValidationError, match=setting.removeprefix("CFACTORY_").lower()):
             config.Settings()
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_private_allowlist_rejects_blank(monkeypatch, blank):
+    monkeypatch.setenv(_PRIVATE_ALLOWLIST, blank)
+    with pytest.raises(ValidationError, match="notes_publication_private_allowlist"):
+        config.Settings()
 
 
 def test_unset_tenant_hides_and_disables_tools(env, monkeypatch):
@@ -323,10 +361,13 @@ def test_explicit_tenant_scoping_and_spoofed_header_rejection(env, monkeypatch):
     )
     assert resp.status_code == 200
     assert payload["github_repository_id"] == 42
-    method, _, tenant, allowlist, transport = FakeNotesPublicationService.calls[-1]
+    method, _, tenant, public_allowlist, private_allowlist, transport = (
+        FakeNotesPublicationService.calls[-1]
+    )
     assert method == "destination"
     assert tenant == "acme"
-    assert allowlist == {"proj-1": [42]}
+    assert public_allowlist == {"proj-1": [42]}
+    assert private_allowlist is None
     assert transport is env[2]
 
     # Matching X-Tenant-Id header is accepted
@@ -418,6 +459,64 @@ def test_publication_mcp_calls_the_real_service_without_disclosing_notes(env, mo
         client, "cfactory_notes_publication_status", {"operation_id": operation_id}
     )
     assert unresolved == {"outcome": "unconfirmed"}
+
+
+@pytest.mark.parametrize("private_allowlist", [None, {}, {"proj-1": [_NOTES_REPO_ID]}])
+def test_private_allowlist_through_real_mcp(env, monkeypatch, private_allowlist):
+    app, store, _ = env
+    if private_allowlist is not None:
+        monkeypatch.setenv(_PRIVATE_ALLOWLIST, json.dumps(private_allowlist))
+    monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST", "{}")
+    config.reset_settings()
+    assert config.get_settings().notes_publication_private_allowlist == private_allowlist
+    key = "v1:" + base64.b64encode(b"k1" * 16).decode()
+    monkeypatch.setattr(cards, "get_settings", lambda: config.Settings(credential_key=key))
+    monkeypatch.setattr(mcp, "NotesPublicationService", NotesPublicationService)
+    gh = FakeNotesGitHub()
+    monkeypatch.setattr(mcp, "action_transport_dep", lambda: httpx.MockTransport(gh.handler))
+    scoped = store.scoped("acme")
+    conn = scoped.create_connection(GitConnectionCreate(provider="github"))
+    repo = scoped.create_repository(
+        conn.id,
+        GitRepositoryCreate(project=gh.metadata["full_name"], aifactory_project_id="proj-1"),
+    )
+    scoped.set_connection_credential(conn.id, _NOTES_TOKEN)
+
+    client = TestClient(app)
+    destination = {"project_id": "proj-1", "repository_id": repo.id}
+    args = {
+        **_SAMPLE_PUBLISH,
+        **destination,
+        "github_repository_id": _NOTES_REPO_ID,
+        "content": _NOTES_MARKDOWN,
+        "content_sha256": _NOTES_DIGEST,
+    }
+    operation = {"operation_id": args["operation_id"]}
+    _, preview = _call(client, "cfactory_notes_publication_destination", destination)
+    _, published = _call(client, "cfactory_publish_notes_pr", args)
+    if private_allowlist == {}:
+        assert preview == {"error": "notes publication unavailable"}
+        assert published == {"outcome": "refused", **operation}
+        assert [request.method for request in gh.requests] == ["GET", "GET"]
+        return
+
+    assert preview == {
+        name: args[name]
+        for name in ("repository_id", "repository_url", "github_repository_id", "visibility")
+    } | {"public_allowed": False}
+    assert published["outcome"] == "succeeded"
+    assert gh.content == _NOTES_MARKDOWN.encode()
+    read_start = len(gh.requests)
+    assert _call(client, "cfactory_notes_publication_status", operation)[1] == published
+    assert _call(client, "cfactory_publish_notes_pr", args)[1] == published
+
+    monkeypatch.setenv(_PRIVATE_ALLOWLIST, "{}")
+    config.reset_settings()
+    unresolved = {"outcome": "unconfirmed"}
+    assert _call(client, "cfactory_notes_publication_status", operation)[1] == unresolved
+    assert _call(client, "cfactory_publish_notes_pr", args)[1] == unresolved
+    assert all(request.method == "GET" for request in gh.requests[read_start:])
+    assert gh.mutations == ["branch", "file", "pr"]
 
 
 def test_notes_publication_runs_in_threadpool(env):

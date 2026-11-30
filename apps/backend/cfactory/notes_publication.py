@@ -98,10 +98,13 @@ class NotesPublicationService:
         audit: AuditContext,
         public_allowlist: Mapping[str, Sequence[int]],
         transport: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None,
+        *,
+        private_allowlist: Mapping[str, Sequence[int]] | None = None,
     ) -> None:
         self._cards = cards
         self._audit = audit
         self._public_allowlist = public_allowlist
+        self._private_allowlist = private_allowlist
         self._transport = transport
         self._ledger = cards.notes_publications()
 
@@ -146,6 +149,12 @@ class NotesPublicationService:
         except GitHubNotesError as exc:
             raise PublicationRefusedError from exc
         if repo.visibility == "public" and not self._public_allowed(project, repo):
+            raise PublicationRefusedError
+        if (
+            repo.visibility == "private"
+            and self._private_allowlist is not None
+            and repo.id not in self._private_allowlist.get(project, ())
+        ):
             raise PublicationRefusedError
         return provider, repo, connection.id
 

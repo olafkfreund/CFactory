@@ -74,4 +74,6 @@ Remove the publication write scope and stop new RFactory confirmations. Preserve
 
 ## Deviations
 
-None yet.
+- Steps 2–3 reuse the existing GitHub client with environment-based proxy and credential discovery disabled for publication requests. The existing default-branch lookup shares its commit-read helper with publication. The notes caller also pins the GitHub installation's provider and host before token minting to prevent a concurrent connection change from sending the credential to a different host.
+- Claude's diff review identified an avoidable failure when the default-branch tip moves after branch creation. The branch and commit retain the captured parent. The pre-PR check now reads the latest tip of the same default branch for conflicts. Completed operations verify the recorded PR number. Audit events record dispatch authorization before the provider call.
+- A claim whose process is lost before or during dispatch can remain unresolved. Read-only status cannot release it, and repair requires separate authorization. A bounded GitHub listing that cannot establish same-path safety stops publication.

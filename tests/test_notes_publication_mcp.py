@@ -1,0 +1,453 @@
+"""MCP settings, scope, tenant binding, and threadpool tests for notes publication."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from threading import Event
+from typing import Any, ClassVar
+
+import httpx
+import pytest
+from cfactory import auth, config, mcp
+from cfactory.app import create_app
+from cfactory.audit import AuditStore
+from cfactory.cards import CardStore
+from cfactory.notes_publication import NotesPublicationService
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+_NOTES_READER = "cfk_notesreader000001"
+_NOTES_WRITER = "cfk_noteswriter000001"
+_NOTES_FULL = "cfk_notesfull00000001"
+_GENERIC_RW = "cfk_genericrw00000001"
+_LEGACY_TOKEN = "legacy-secret"  # noqa: S105 — test credential
+
+_TOOLS = {
+    "cfactory_notes_publication_destination",
+    "cfactory_publish_notes_pr",
+    "cfactory_notes_publication_status",
+}
+
+_SAMPLE_PUBLISH = {
+    "operation_id": "11111111-1111-4111-8111-111111111111",
+    "project_id": "proj-1",
+    "repository_id": 1,
+    "repository_url": "https://github.com/acme/widgets",
+    "github_repository_id": 42,
+    "visibility": "private",
+    "path": "standups/2026-11-30.md",
+    "content": "# Standup\n\nAll green.\n",
+    "content_sha256": "a" * 64,
+}
+
+
+class FakeNotesPublicationService:
+    """In-memory fake implementing the shared NotesPublicationService interface."""
+
+    calls: ClassVar[list[tuple[str, dict[str, Any], str, dict[str, list[int]], Any]]] = []
+    next_error: Exception | None = None
+    entered: Event | None = None
+    release: Event | None = None
+
+    def __init__(
+        self,
+        cards: CardStore,
+        audit: Any,
+        public_allowlist: dict[str, list[int]],
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.cards = cards
+        self.audit = audit
+        self.public_allowlist = public_allowlist
+        self.transport = transport
+
+    def _record(self, method: str, args: dict[str, Any]) -> None:
+        self.__class__.calls.append(
+            (method, dict(args), self.cards.tenant, dict(self.public_allowlist), self.transport)
+        )
+        if self.__class__.next_error is not None:
+            raise self.__class__.next_error
+        if self.__class__.entered is not None and self.__class__.release is not None:
+            self.__class__.entered.set()
+            self.__class__.release.wait(5)
+
+    def destination(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._record("destination", args)
+        return {
+            "repository_id": args["repository_id"],
+            "repository_url": "https://github.com/acme/widgets",
+            "github_repository_id": 42,
+            "visibility": "private",
+            "public_allowed": False,
+        }
+
+    def publish(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._record("publish", args)
+        return {
+            "outcome": "succeeded",
+            "operation_id": args["operation_id"],
+            "repository_id": args["repository_id"],
+            "path": args["path"],
+            "content_sha256": args["content_sha256"],
+            "pull_request_number": 7,
+            "pull_request_url": "https://github.com/acme/widgets/pull/7",
+        }
+
+    def status(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._record("status", args)
+        if args.get("operation_id") == _SAMPLE_PUBLISH["operation_id"]:
+            return {
+                "outcome": "succeeded",
+                "operation_id": args["operation_id"],
+                "repository_id": 1,
+                "path": "standups/2026-11-30.md",
+                "content_sha256": _SAMPLE_PUBLISH["content_sha256"],
+                "pull_request_number": 7,
+                "pull_request_url": "https://github.com/acme/widgets/pull/7",
+            }
+        return {"outcome": "unconfirmed"}
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_TENANT", "acme")
+    monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST", '{"proj-1": [42]}')
+    monkeypatch.setenv("CFACTORY_MULTI_TENANT", "false")
+    monkeypatch.delenv("CFACTORY_MCP_SECRET", raising=False)
+    monkeypatch.delenv("CFACTORY_MCP_DEV_OPEN", raising=False)
+    config.reset_settings()
+    auth.set_keys(
+        {
+            _NOTES_READER: {"notes_read"},
+            _NOTES_WRITER: {"notes_write"},
+            _NOTES_FULL: {"notes_read", "notes_write"},
+            _GENERIC_RW: {"read", "write"},
+        }
+    )
+    store = CardStore(f"sqlite:///{tmp_path / 'cards.db'}")
+    audit = AuditStore(f"sqlite:///{tmp_path / 'audit.db'}", hmac_secret="mcp-notes-test")  # noqa: S106
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    FakeNotesPublicationService.calls = []
+    FakeNotesPublicationService.next_error = None
+    FakeNotesPublicationService.entered = None
+    FakeNotesPublicationService.release = None
+    monkeypatch.setattr(mcp, "get_cards_store", lambda: store)
+    monkeypatch.setattr(mcp, "cards_store_dep", lambda _tenant=None: store)
+    monkeypatch.setattr(mcp, "get_audit_store", lambda: audit)
+    monkeypatch.setattr(mcp, "action_transport_dep", lambda: transport)
+    monkeypatch.setattr(mcp, "NotesPublicationService", FakeNotesPublicationService)
+    app = create_app()
+    yield app, store, transport
+    auth.reset_keystore()
+    config.reset_settings()
+
+
+def _call(client, name, args=None, *, token=_NOTES_FULL, headers=None):
+    req_headers = dict(headers or {})
+    if token is not None:
+        req_headers["Authorization"] = f"Bearer {token}"
+    response = client.post(
+        "/mcp",
+        headers=req_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": {} if args is None else args},
+        },
+    )
+    payload = (
+        json.loads(response.json()["result"]["content"][0]["text"])
+        if response.status_code == 200 and "result" in response.json()
+        else None
+    )
+    return response, payload
+
+
+def _list_tools(client, *, token=_NOTES_FULL):
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    response = client.post(
+        "/mcp",
+        headers=headers,
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    )
+    assert response.status_code == 200
+    return {tool["name"]: tool for tool in response.json()["result"]["tools"]}
+
+
+def test_settings_allowlist_and_tenant_validation(monkeypatch):
+    monkeypatch.delenv("CFACTORY_NOTES_PUBLICATION_TENANT", raising=False)
+    monkeypatch.delenv("CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST", raising=False)
+    s = config.Settings()
+    assert s.notes_publication_tenant is None
+    assert s.notes_publication_public_allowlist == {}
+
+    monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_TENANT", "  ")
+    monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST", "")
+    s = config.Settings()
+    assert s.notes_publication_tenant is None
+    assert s.notes_publication_public_allowlist == {}
+
+    monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_TENANT", " acme ")
+    monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST", '{"proj-1": [12, 34]}')
+    s = config.Settings()
+    assert s.notes_publication_tenant == "acme"
+    assert s.notes_publication_public_allowlist == {"proj-1": [12, 34]}
+
+    for bad in [
+        "not-json",
+        "[]",
+        '{"": [1]}',
+        '{"proj-1": 1}',
+        '{"proj-1": [0]}',
+        '{"proj-1": [-5]}',
+        '{"proj-1": [true]}',
+        '{"proj-1": ["1"]}',
+    ]:
+        monkeypatch.setenv("CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST", bad)
+        with pytest.raises(ValidationError):
+            config.Settings()
+
+
+def test_unset_tenant_hides_and_disables_tools(env, monkeypatch):
+    monkeypatch.delenv("CFACTORY_NOTES_PUBLICATION_TENANT", raising=False)
+    config.reset_settings()
+    client = TestClient(env[0])
+
+    tools = _list_tools(client)
+    assert _TOOLS.isdisjoint(tools)
+
+    for name in _TOOLS:
+        resp, payload = _call(client, name, {})
+        assert resp.status_code == 200
+        assert payload == {"error": f"unknown tool: {name}"}
+
+
+def test_tool_catalog_and_schemas(env):
+    client = TestClient(env[0])
+    tools = _list_tools(client)
+    assert set(tools) >= _TOOLS
+    assert set(tools["cfactory_notes_publication_destination"]["inputSchema"]["required"]) == {
+        "project_id",
+        "repository_id",
+    }
+    assert set(tools["cfactory_publish_notes_pr"]["inputSchema"]["required"]) == {
+        "operation_id",
+        "project_id",
+        "repository_id",
+        "repository_url",
+        "github_repository_id",
+        "visibility",
+        "path",
+        "content",
+        "content_sha256",
+    }
+    assert set(tools["cfactory_notes_publication_status"]["inputSchema"]["required"]) == {
+        "operation_id"
+    }
+
+
+def test_scope_enforcement_and_existing_tools_unchanged(env, monkeypatch):
+    client = TestClient(env[0])
+
+    # notes_read allows destination/status, denies publish and ordinary tools
+    resp, _ = _call(
+        client,
+        "cfactory_notes_publication_destination",
+        {"project_id": "proj-1", "repository_id": 1},
+        token=_NOTES_READER,
+    )
+    assert resp.status_code == 200
+    resp, _ = _call(
+        client,
+        "cfactory_notes_publication_status",
+        {"operation_id": _SAMPLE_PUBLISH["operation_id"]},
+        token=_NOTES_READER,
+    )
+    assert resp.status_code == 200
+    resp, _ = _call(client, "cfactory_publish_notes_pr", _SAMPLE_PUBLISH, token=_NOTES_READER)
+    assert resp.status_code == 403
+    resp, _ = _call(client, "cfactory_list_cards", {}, token=_NOTES_READER)
+    assert resp.status_code == 403
+
+    # notes_write allows publish, denies destination/status
+    resp, _ = _call(client, "cfactory_publish_notes_pr", _SAMPLE_PUBLISH, token=_NOTES_WRITER)
+    assert resp.status_code == 200
+    resp, _ = _call(
+        client,
+        "cfactory_notes_publication_status",
+        {"operation_id": _SAMPLE_PUBLISH["operation_id"]},
+        token=_NOTES_WRITER,
+    )
+    assert resp.status_code == 403
+
+    # Generic read,write key is denied on all notes publication tools, still works for existing
+    for name, args in [
+        ("cfactory_notes_publication_destination", {"project_id": "proj-1", "repository_id": 1}),
+        ("cfactory_publish_notes_pr", _SAMPLE_PUBLISH),
+        ("cfactory_notes_publication_status", {"operation_id": _SAMPLE_PUBLISH["operation_id"]}),
+    ]:
+        resp, _ = _call(client, name, args, token=_GENERIC_RW)
+        assert resp.status_code == 403
+    resp, _ = _call(client, "cfactory_list_cards", {}, token=_GENERIC_RW)
+    assert resp.status_code == 200
+
+    # Legacy MCP secret does not confer notes scopes
+    monkeypatch.setenv("CFACTORY_MCP_SECRET", _LEGACY_TOKEN)
+    config.reset_settings()
+    for name in _TOOLS:
+        resp, _ = _call(client, name, {}, token=_LEGACY_TOKEN)
+        assert resp.status_code == 403
+
+    # Dev-open does not confer notes scopes
+    auth.reset_keystore()
+    monkeypatch.delenv("CFACTORY_MCP_SECRET", raising=False)
+    monkeypatch.setenv("CFACTORY_MCP_DEV_OPEN", "true")
+    config.reset_settings()
+    for name in _TOOLS:
+        resp, _ = _call(client, name, {}, token=None)
+        assert resp.status_code == 403
+
+
+def test_explicit_tenant_scoping_and_spoofed_header_rejection(env, monkeypatch):
+    client = TestClient(env[0])
+
+    # Explicitly scoped to configured tenant even with MULTI_TENANT=false
+    resp, payload = _call(
+        client,
+        "cfactory_notes_publication_destination",
+        {"project_id": "proj-1", "repository_id": 1},
+    )
+    assert resp.status_code == 200
+    assert payload["github_repository_id"] == 42
+    method, _, tenant, allowlist, transport = FakeNotesPublicationService.calls[-1]
+    assert method == "destination"
+    assert tenant == "acme"
+    assert allowlist == {"proj-1": [42]}
+    assert transport is env[2]
+
+    # Matching X-Tenant-Id header is accepted
+    resp, _ = _call(
+        client,
+        "cfactory_notes_publication_status",
+        {"operation_id": _SAMPLE_PUBLISH["operation_id"]},
+        headers={"X-Tenant-Id": "acme"},
+    )
+    assert resp.status_code == 200
+
+    # Conflicting X-Tenant-Id header is rejected before resolution without echoing inputs
+    for multi_tenant in ("false", "true"):
+        monkeypatch.setenv("CFACTORY_MULTI_TENANT", multi_tenant)
+        config.reset_settings()
+        calls_before = len(FakeNotesPublicationService.calls)
+        resp, _ = _call(
+            client,
+            "cfactory_publish_notes_pr",
+            _SAMPLE_PUBLISH,
+            headers={"X-Tenant-Id": "spoofed-tenant-xyz"},
+        )
+        assert resp.status_code == 403
+        assert "spoofed-tenant-xyz" not in resp.text
+        assert "acme" not in resp.text
+        assert len(FakeNotesPublicationService.calls) == calls_before
+
+
+def test_malformed_arguments_and_transport_exceptions_do_not_echo(env, caplog):
+    client = TestClient(env[0])
+
+    resp, payload = _call(client, "cfactory_publish_notes_pr", ["secret-note-body"])
+    assert resp.status_code == 200
+    assert payload == {"outcome": "refused", "error": "invalid arguments"}
+    assert "secret-note-body" not in resp.text
+
+    _, status = _call(client, "cfactory_notes_publication_status", ["secret-note-body"])
+    assert status == {"outcome": "unconfirmed"}
+    _, destination = _call(client, "cfactory_notes_publication_destination", ["secret-note-body"])
+    assert destination == {"error": "invalid arguments"}
+
+    FakeNotesPublicationService.next_error = httpx.ConnectError("secret-upstream-token")
+    resp, payload = _call(client, "cfactory_publish_notes_pr", _SAMPLE_PUBLISH)
+    assert resp.status_code == 200
+    assert payload == {"outcome": "unconfirmed"}
+    assert "secret-upstream-token" not in resp.text
+    assert "All green." not in resp.text
+    assert "secret-upstream-token" not in caplog.text
+
+
+def test_publish_and_status_envelopes_and_indistinguishable_unconfirmed(env):
+    client = TestClient(env[0])
+
+    resp, pub_payload = _call(client, "cfactory_publish_notes_pr", _SAMPLE_PUBLISH)
+    assert resp.status_code == 200
+    assert pub_payload["outcome"] == "succeeded"
+    assert pub_payload["pull_request_number"] == 7
+
+    resp, known_status = _call(
+        client,
+        "cfactory_notes_publication_status",
+        {"operation_id": _SAMPLE_PUBLISH["operation_id"]},
+    )
+    assert resp.status_code == 200
+    assert known_status["outcome"] == "succeeded"
+
+    _, unknown_status = _call(
+        client,
+        "cfactory_notes_publication_status",
+        {"operation_id": "22222222-2222-4222-8222-222222222222"},
+    )
+    _, foreign_status = _call(
+        client,
+        "cfactory_notes_publication_status",
+        {"operation_id": "33333333-3333-4333-8333-333333333333"},
+    )
+    assert unknown_status == {"outcome": "unconfirmed"}
+    assert foreign_status == unknown_status
+
+
+def test_publication_mcp_calls_the_real_service_without_disclosing_notes(env, monkeypatch):
+    monkeypatch.setattr(mcp, "NotesPublicationService", NotesPublicationService)
+    client = TestClient(env[0])
+    operation_id = _SAMPLE_PUBLISH["operation_id"]
+    # The actual CFactory service refuses a hash mismatch and has no operation to reconcile.
+    _, rejected = _call(client, "cfactory_publish_notes_pr", _SAMPLE_PUBLISH)
+    assert rejected == {"outcome": "refused", "operation_id": operation_id}
+    _, unresolved = _call(
+        client, "cfactory_notes_publication_status", {"operation_id": operation_id}
+    )
+    assert unresolved == {"outcome": "unconfirmed"}
+
+
+def test_notes_publication_runs_in_threadpool(env):
+    async def exercise():
+        entered = Event()
+        release = Event()
+        FakeNotesPublicationService.entered = entered
+        FakeNotesPublicationService.release = release
+        transport = httpx.ASGITransport(app=env[0])
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+            async def call(method: str, params: dict[str, Any]):
+                return await client.post(
+                    "/mcp",
+                    headers={"Authorization": f"Bearer {_NOTES_FULL}"},
+                    json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                )
+
+            slow = asyncio.create_task(
+                call(
+                    "tools/call",
+                    {"name": "cfactory_publish_notes_pr", "arguments": _SAMPLE_PUBLISH},
+                )
+            )
+            await asyncio.to_thread(entered.wait, 2)
+            assert entered.is_set()
+            try:
+                listed = await asyncio.wait_for(call("tools/list", {}), timeout=2)
+                assert listed.status_code == 200
+            finally:
+                release.set()
+            finished = await asyncio.wait_for(slow, timeout=2)
+            assert finished.status_code == 200
+
+    asyncio.run(exercise())

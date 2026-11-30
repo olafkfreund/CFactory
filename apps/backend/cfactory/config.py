@@ -11,10 +11,10 @@ import logging
 import warnings
 from functools import cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import AliasChoices, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from .error_ref import InputRejectedError
 
@@ -221,6 +221,56 @@ class Settings(BaseSettings):
     # "on": everything; "drain": no new cards or runs, but lease, stop and reads
     # keep working so a rollback can wait for live runs to finish.
     investigations: Literal["off", "on", "drain"] = "off"
+
+    # Standup notes publication (#601). Unset hides and disables the MCP tools.
+    notes_publication_tenant: str | None = None
+    notes_publication_public_allowlist: Annotated[dict[str, list[int]], NoDecode] = Field(
+        default_factory=dict
+    )
+
+    @field_validator("notes_publication_tenant", mode="before")
+    @classmethod
+    def _normalize_notes_publication_tenant(cls, v: object) -> str | None:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("CFACTORY_NOTES_PUBLICATION_TENANT must be a string")
+        cleaned = v.strip()
+        return cleaned or None
+
+    @field_validator("notes_publication_public_allowlist", mode="before")
+    @classmethod
+    def _validate_notes_publication_public_allowlist(cls, v: object) -> dict[str, list[int]]:
+        if v is None:
+            return {}
+        parsed: object
+        if isinstance(v, str):
+            raw = v.strip()
+            if not raw:
+                return {}
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    "CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST must be valid JSON"
+                ) from exc
+        else:
+            parsed = v
+        if not isinstance(parsed, dict):
+            raise ValueError("CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST must be a JSON object")
+        out: dict[str, list[int]] = {}
+        for project_id, repo_ids in parsed.items():
+            if not isinstance(project_id, str) or not project_id.strip():
+                raise ValueError("allowlist project IDs must be non-empty strings")
+            if not isinstance(repo_ids, list):
+                raise ValueError("allowlist entries must be lists of positive integers")
+            cleaned_ids: list[int] = []
+            for repo_id in repo_ids:
+                if isinstance(repo_id, bool) or not isinstance(repo_id, int) or repo_id <= 0:
+                    raise ValueError("allowlist repository IDs must be positive integers")
+                cleaned_ids.append(repo_id)
+            out[project_id.strip()] = cleaned_ids
+        return out
 
     # WorkItem correlation store (set when Postgres is wired in #6).
     database_url: str | None = None

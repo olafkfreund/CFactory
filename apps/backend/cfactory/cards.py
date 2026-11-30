@@ -97,6 +97,7 @@ from .git_install import (
     state_digest,
     state_expiry,
 )
+from .notes_publication_store import NotesPublicationStore
 
 logger = logging.getLogger(__name__)
 
@@ -791,6 +792,9 @@ class CardStore:
         write resolves is the one it would have been stamped with.
         """
         return self._tenant or DEFAULT_TENANT
+
+    def notes_publications(self) -> NotesPublicationStore:
+        return NotesPublicationStore(self._session, self.tenant)
 
     def _select(self, *, include_deleted: bool = False) -> Select[Any]:
         """Base SELECT honouring the tenant scope (no filter when unscoped).
@@ -2036,6 +2040,7 @@ class CardStore:
         *,
         actor: str = SYSTEM_ACTOR,
         audit: AuditStore | None = None,
+        required_install_target: tuple[str, str] | None = None,
     ) -> Credential:
         """One connection's credential handle — never the credential.
 
@@ -2061,7 +2066,9 @@ class CardStore:
         # they still mean to reach with an older pasted PAT.
         install = self.install_row(connection_id)
         if install is not None:
-            return self._install_credential(install, settings, actor=actor, audit=audit)
+            return self._install_credential(
+                install, settings, actor=actor, audit=audit, required_target=required_install_target
+            )
         row = self.credential_row(connection_id)
         if row is None:
             return env_credential(provider_token(settings))
@@ -2383,6 +2390,7 @@ class CardStore:
         *,
         actor: str = SYSTEM_ACTOR,
         audit: AuditStore | None = None,
+        required_target: tuple[str, str] | None = None,
     ) -> Credential:
         """The credential handle for an INSTALLED connection.
 
@@ -2397,6 +2405,12 @@ class CardStore:
         base_url = resolved_base_url(
             install.provider, (connection.base_url if connection is not None else "") or ""
         )
+        if required_target is not None and (
+            connection is None
+            or connection.provider != install.provider
+            or (install.provider, base_url) != required_target
+        ):
+            raise CredentialError("installation does not match the required provider and host")
         source = InstallTokenSource(
             tenant=self.tenant,
             connection_id=install.connection_id,

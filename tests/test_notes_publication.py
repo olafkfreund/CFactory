@@ -356,15 +356,18 @@ def test_membership_loss_blocks_status_before_credential_reads(publication):
     assert len(gh.requests) == count and audit.audit.list() == events
 
 
-@pytest.mark.parametrize("stage", ["before-branch", "before-file", "before-pr"])
-def test_revalidates_identity_membership_and_visibility_before_each_write(publication, stage):
+@pytest.mark.parametrize(
+    "stage", ["branch-identity", "branch-visibility", "branch-policy", "before-file", "before-pr"]
+)
+def test_revalidates_destination_before_each_write(publication, stage):
     _, store, audit, gh, _, args, _ = publication
+    private_allowlist = {_PROJECT: [_NOTES_REPO_ID]}
     service = NotesPublicationService(
         store,
         audit,
         {},
         httpx.MockTransport(gh.handler),
-        private_allowlist={_PROJECT: [_NOTES_REPO_ID]},
+        private_allowlist=private_allowlist,
     )
 
     def after_mutation(name):
@@ -376,13 +379,21 @@ def test_revalidates_identity_membership_and_visibility_before_each_write(public
             gh.metadata.update(visibility="public", private=False)
 
     def before_request(request):
-        if stage == "before-branch" and request.url.path.endswith("/pulls"):
+        if not request.url.path.endswith("/pulls"):
+            return
+        if stage == "branch-identity":
             gh.metadata.update(id=_NOTES_REPO_ID + 1)
+        elif stage == "branch-visibility":
+            gh.metadata.update(visibility="public", private=False)
+        elif stage == "branch-policy":
+            private_allowlist.clear()
 
     gh.after_mutation = after_mutation
     gh.before_request = before_request
     expected = {
-        "before-branch": ("no-write", []),
+        "branch-identity": ("no-write", []),
+        "branch-visibility": ("no-write", []),
+        "branch-policy": ("no-write", []),
         "before-file": ("unconfirmed", ["branch"]),
         "before-pr": ("unconfirmed", ["branch", "file"]),
     }

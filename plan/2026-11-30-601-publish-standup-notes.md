@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 601
 spec: spec/2026-11-30-601-publish-standup-notes.md
 coders:

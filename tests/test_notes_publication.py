@@ -141,6 +141,8 @@ def test_advanced_default_branch_is_checked_for_conflicts(publication, new_tip_h
                 else []
             )
             gh.overrides[f"/git/trees/{tree}"] = lambda _: gh.tree(tree, entries)
+        elif phase == "pr":
+            gh.pr["base"]["sha"] = tip
 
     gh.after_mutation = advance_base
     result = service.publish(args)

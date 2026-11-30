@@ -72,6 +72,7 @@ from .cards import (
     CardUpdate,
     DuplicateCardKeyError,
     DuplicateIssueRefError,
+    get_cards_store,
 )
 from .config import get_settings
 from .copilot.anomalies import detect_anomalies
@@ -87,6 +88,7 @@ from .git_connections import (
     GitResourceNotFoundError,
 )
 from .git_install import InstallError
+from .notes_publication import NotesPublicationService
 from .routes_investigations import CreateInvestigationCard, DispatchInvestigation
 from .store import get_store
 
@@ -1052,6 +1054,69 @@ INVESTIGATION_TOOLS: list[dict[str, Any]] = [
 MCP_TOOLS += INVESTIGATION_TOOLS
 _INVESTIGATION_NAMES = {tool["name"] for tool in INVESTIGATION_TOOLS}
 
+NOTES_READ = "notes_read"
+NOTES_WRITE = "notes_write"
+_NOTES_PUBLICATION_WRITES = {"cfactory_publish_notes_pr"}
+NOTES_PUBLICATION_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "cfactory_notes_publication_destination",
+        "description": "Resolve the authorized GitHub destination for standup notes publication.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "repository_id"],
+            "properties": {
+                "project_id": {"type": "string", "minLength": 1},
+                "repository_id": {"type": "integer", "minimum": 1},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cfactory_publish_notes_pr",
+        "description": "Publish approved standup notes to a GitHub pull request.",
+        "inputSchema": {
+            "type": "object",
+            "required": [
+                "operation_id",
+                "project_id",
+                "repository_id",
+                "repository_url",
+                "github_repository_id",
+                "visibility",
+                "path",
+                "content",
+                "content_sha256",
+            ],
+            "properties": {
+                "operation_id": {"type": "string", "minLength": 1},
+                "project_id": {"type": "string", "minLength": 1},
+                "repository_id": {"type": "integer", "minimum": 1},
+                "repository_url": {"type": "string", "minLength": 1},
+                "github_repository_id": {"type": "integer", "minimum": 1},
+                "visibility": {"type": "string", "enum": ["private", "public"]},
+                "path": {"type": "string", "minLength": 1},
+                "content": {"type": "string"},
+                "content_sha256": {"type": "string", "minLength": 1},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cfactory_notes_publication_status",
+        "description": "Read the status of a standup notes publication operation.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["operation_id"],
+            "properties": {
+                "operation_id": {"type": "string", "minLength": 1},
+            },
+            "additionalProperties": False,
+        },
+    },
+]
+MCP_TOOLS += NOTES_PUBLICATION_TOOLS
+_NOTES_PUBLICATION_NAMES = {tool["name"] for tool in NOTES_PUBLICATION_TOOLS}
+
 
 # The scope each tool requires. Kept beside the catalog rather than inside the
 # tool dicts so ``tools/list`` stays byte-for-byte the MCP shape clients already
@@ -1116,6 +1181,10 @@ TOOL_SCOPES: dict[str, str] = {
     "cfactory_delete_git_repository": WRITE,
     "cfactory_set_default_git_repository": WRITE,
     **{name: WRITE if name in _INVESTIGATION_WRITES else READ for name in _INVESTIGATION_NAMES},
+    **{
+        name: NOTES_WRITE if name in _NOTES_PUBLICATION_WRITES else NOTES_READ
+        for name in _NOTES_PUBLICATION_NAMES
+    },
 }
 
 
@@ -1551,6 +1620,36 @@ def _tool_investigation(name: str, args: dict[str, Any], ctx: ToolContext) -> An
     return investigations.stop(ctx.cards, ctx.audit, settings, key, run_id, ctx.transport)
 
 
+def _tool_notes_publication(name: str, arguments: Any, ctx: ToolContext) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        if name == "cfactory_notes_publication_status":
+            return {"outcome": "unconfirmed"}
+        if name == "cfactory_notes_publication_destination":
+            return {"error": "invalid arguments"}
+        return {"outcome": "refused", "error": "invalid arguments"}
+    settings = get_settings()
+    try:
+        service = NotesPublicationService(
+            ctx.cards,
+            ctx.audit,
+            settings.notes_publication_public_allowlist,
+            transport=ctx.transport,
+        )
+        if name == "cfactory_notes_publication_destination":
+            result = service.destination(arguments)
+        elif name == "cfactory_publish_notes_pr":
+            result = service.publish(arguments)
+        else:
+            result = service.status(arguments)
+        if isinstance(result, dict):
+            return result
+    except Exception:  # noqa: BLE001 — provider failures may follow a remote write.
+        logger.warning("[cfactory-mcp] notes publication failed tool=%s", name)
+    if name == "cfactory_notes_publication_destination":
+        return {"error": "notes publication unavailable"}
+    return {"outcome": "unconfirmed"}
+
+
 _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "cfactory_list_workitems": lambda _a, _c: _tool_list_workitems(),
     "cfactory_get_workitem": lambda args, _c: _tool_get_workitem(args.get("correlation_key", "")),
@@ -1599,6 +1698,12 @@ _TOOL_HANDLERS.update(
     {
         name: (lambda args, ctx, name=name: _tool_investigation(name, args, ctx))
         for name in _INVESTIGATION_NAMES
+    }
+)
+_TOOL_HANDLERS.update(
+    {
+        name: (lambda args, ctx, name=name: _tool_notes_publication(name, args, ctx))
+        for name in _NOTES_PUBLICATION_NAMES
     }
 )
 
@@ -1693,7 +1798,12 @@ def _error(code: int, message: str, rpc_id: Any) -> dict:
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
 
-def _tool_context(request: Request, *, dev_open: bool = False) -> ToolContext:
+def _tool_context(
+    request: Request,
+    *,
+    dev_open: bool = False,
+    cards: CardStore | None = None,
+) -> ToolContext:
     """Resolve the caller and the stores a board tool operates on.
 
     Reuses the REST seams as plain functions rather than re-deriving any of
@@ -1716,11 +1826,35 @@ def _tool_context(request: Request, *, dev_open: bool = False) -> ToolContext:
         keystore=get_keystore(),
     )
     return ToolContext(
-        cards=cards_store_dep(request.headers.get("X-Tenant-Id")),
+        cards=cards if cards is not None else cards_store_dep(request.headers.get("X-Tenant-Id")),
         audit=card_ops.AuditContext(get_audit_store(), actor, endpoint=_MCP_ENDPOINT),
         transport=action_transport_dep(),
         dev_open=dev_open,
     )
+
+
+def _notes_publication_cards(request: Request) -> CardStore:
+    configured_tenant = get_settings().notes_publication_tenant
+    if configured_tenant is None:
+        raise HTTPException(status_code=403, detail="request refused")
+    header_tenant = request.headers.get("X-Tenant-Id")
+    if (
+        header_tenant is not None
+        and header_tenant.strip()
+        and header_tenant.strip() != configured_tenant
+    ):
+        raise HTTPException(status_code=403, detail="request refused")
+    return get_cards_store().scoped(configured_tenant)
+
+
+def _tool_call_error(tool_name: str, exc: Exception, rpc_id: Any) -> dict[str, Any]:
+    if tool_name in _NOTES_PUBLICATION_NAMES:
+        if isinstance(exc, HTTPException):
+            raise exc
+        logger.warning("[cfactory-mcp] notes publication setup failed tool=%s", tool_name)
+    else:
+        logger.exception("[cfactory-mcp] tool call failed tool=%s", sanitize_log(tool_name))
+    return _error(-32603, "Internal error", rpc_id)
 
 
 @router.post("/mcp")
@@ -1759,34 +1893,44 @@ async def mcp_endpoint(request: Request) -> Response:  # noqa: PLR0911
         )
 
     if method == "tools/list":
-        switch = get_settings().investigations
+        settings = get_settings()
+        switch = settings.investigations
+        notes_enabled = settings.notes_publication_tenant is not None
         tools = [
             t
             for t in MCP_TOOLS
-            if t["name"] not in _INVESTIGATION_NAMES
-            or switch == "on"
-            or (switch == "drain" and t["name"] not in _INVESTIGATION_DRAIN_HIDDEN)
+            if (
+                t["name"] not in _INVESTIGATION_NAMES
+                or switch == "on"
+                or (switch == "drain" and t["name"] not in _INVESTIGATION_DRAIN_HIDDEN)
+            )
+            and (t["name"] not in _NOTES_PUBLICATION_NAMES or notes_enabled)
         ]
         return JSONResponse(_result({"tools": tools}, rpc_id))
 
     if method == "tools/call":
         tool_name = params.get("name", "")
         arguments = params.get("arguments", {}) or {}
-        if tool_name in _INVESTIGATION_NAMES and get_settings().investigations == "off":
+        settings = get_settings()
+        if (tool_name in _INVESTIGATION_NAMES and settings.investigations == "off") or (
+            tool_name in _NOTES_PUBLICATION_NAMES and settings.notes_publication_tenant is None
+        ):
             payload = {"error": f"unknown tool: {tool_name}"}
             return JSONResponse(
                 _result({"content": [{"type": "text", "text": json.dumps(payload)}]}, rpc_id)
             )
         _require_tool_scope(tool_name, granted)
         try:
-            ctx = _tool_context(request, dev_open=dev_open)
-            if tool_name in _INVESTIGATION_NAMES:
+            cards_override = (
+                _notes_publication_cards(request) if tool_name in _NOTES_PUBLICATION_NAMES else None
+            )
+            ctx = _tool_context(request, dev_open=dev_open, cards=cards_override)
+            if tool_name in _INVESTIGATION_NAMES or tool_name in _NOTES_PUBLICATION_NAMES:
                 payload = await run_in_threadpool(_dispatch_tool, tool_name, arguments, ctx)
             else:
                 payload = _dispatch_tool(tool_name, arguments, ctx)
-        except Exception:
-            logger.exception("[cfactory-mcp] tool call failed tool=%s", sanitize_log(tool_name))
-            content = _error(-32603, "Internal error", rpc_id)
+        except Exception as exc:  # noqa: BLE001 — JSON-RPC boundary.
+            content = _tool_call_error(tool_name, exc, rpc_id)
         else:
             content = _result(
                 {"content": [{"type": "text", "text": json.dumps(payload, indent=2)}]},

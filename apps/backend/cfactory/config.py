@@ -13,7 +13,7 @@ from functools import cache
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from .error_ref import InputRejectedError
@@ -227,6 +227,10 @@ class Settings(BaseSettings):
     notes_publication_public_allowlist: Annotated[dict[str, list[int]], NoDecode] = Field(
         default_factory=dict
     )
+    # Omitted preserves private publication. An explicit empty map denies it.
+    notes_publication_private_allowlist: Annotated[dict[str, list[int]] | None, NoDecode] = Field(
+        default=None, validate_default=False
+    )
 
     @field_validator("notes_publication_tenant", mode="before")
     @classmethod
@@ -238,26 +242,28 @@ class Settings(BaseSettings):
         cleaned = v.strip()
         return cleaned or None
 
-    @field_validator("notes_publication_public_allowlist", mode="before")
+    @field_validator(
+        "notes_publication_public_allowlist", "notes_publication_private_allowlist", mode="before"
+    )
     @classmethod
-    def _validate_notes_publication_public_allowlist(cls, v: object) -> dict[str, list[int]]:
-        if v is None:
+    def _validate_notes_publication_allowlist(
+        cls, v: object, info: ValidationInfo
+    ) -> dict[str, list[int]]:
+        if info.field_name == "notes_publication_public_allowlist" and (
+            v is None or (isinstance(v, str) and not v.strip())
+        ):
             return {}
+        setting = f"CFACTORY_{info.field_name}".upper()
         parsed: object
         if isinstance(v, str):
-            raw = v.strip()
-            if not raw:
-                return {}
             try:
-                parsed = json.loads(raw)
+                parsed = json.loads(v.strip())
             except json.JSONDecodeError as exc:
-                raise ValueError(
-                    "CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST must be valid JSON"
-                ) from exc
+                raise ValueError(f"{setting} must be valid JSON") from exc
         else:
             parsed = v
         if not isinstance(parsed, dict):
-            raise ValueError("CFACTORY_NOTES_PUBLICATION_PUBLIC_ALLOWLIST must be a JSON object")
+            raise ValueError(f"{setting} must be a JSON object")
         out: dict[str, list[int]] = {}
         for project_id, repo_ids in parsed.items():
             if not isinstance(project_id, str) or not project_id.strip():

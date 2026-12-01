@@ -532,6 +532,8 @@
                 "by_model": null,
                 "budget": null
               },
+              "runtime": [],
+              "source_sha": null,
               "worker": {
                 "worker_id": "w1",
                 "subtask_id": "s1",
@@ -606,6 +608,8 @@
                 "by_model": null,
                 "budget": null
               },
+              "runtime": [],
+              "source_sha": null,
               "worker": {
                 "worker_id": "w1",
                 "subtask_id": "s1",
@@ -663,6 +667,8 @@
                 "by_model": null,
                 "budget": null
               },
+              "runtime": [],
+              "source_sha": null,
               "worker": {
                 "worker_id": "w1",
                 "subtask_id": "s1",
@@ -982,6 +988,8 @@
             "by_model": null,
             "budget": null
           },
+          "runtime": [],
+          "source_sha": null,
           "worker": {
             "worker_id": "w1",
             "subtask_id": "s1",
@@ -1056,6 +1064,8 @@
             "by_model": null,
             "budget": null
           },
+          "runtime": [],
+          "source_sha": null,
           "worker": {
             "worker_id": "w1",
             "subtask_id": "s1",
@@ -1113,6 +1123,8 @@
             "by_model": null,
             "budget": null
           },
+          "runtime": [],
+          "source_sha": null,
           "worker": {
             "worker_id": "w1",
             "subtask_id": "s1",

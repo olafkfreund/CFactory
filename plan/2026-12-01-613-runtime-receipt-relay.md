@@ -48,4 +48,4 @@ Claude Opus found missing checks for malformed values, legacy rollups, and rollb
 
 ## Deviations
 
-None yet.
+The original plan omitted the generated API contract. Backend CI caught the stale fixture. The owner approved regenerating it in step 3. The generated diff adds only the receipt fields `runtime` and `source_sha`.

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 613
 intent: intent/2026-12-01-613-runtime-receipt-relay.md
 ---

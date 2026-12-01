@@ -42,4 +42,6 @@ Claude Opus rated the plan ready and confirmed the version range, registry metad
 
 ## Deviations
 
-None yet.
+The planned npm update selected 7.1.2. To keep the approved 7.1.0 target, A scratch manifest pinned `cross-spawn` 7.1.0 as a dev dependency and npm generated its record with `npm install --package-lock-only --ignore-scripts --no-audit --no-fund`. The resulting lockfile change replaces only the version, tarball URL and integrity for the existing transitive entry. The manifest is unchanged.
+
+Node 26.14.0 and npm 11.19.1 passed the clean install, `npm ls cross-spawn` (7.1.0 via ESLint), lint, format check, 309 unit tests, typecheck and production build.

@@ -22,19 +22,23 @@ Update the frontend's transitive `cross-spawn` resolution from 7.0.6 to the patc
 
 ## Steps
 
-1. The manager fetches current `origin/dev` and integrates it into the task branch if needed. In `apps/frontend-web`, use the CI Node version and run `npm update cross-spawn --package-lock-only --ignore-scripts --no-audit --no-fund`. Inspect the lockfile diff. Verify that `packages["node_modules/cross-spawn"].version` is `7.1.0` and that the diff contains only its resolution record. If the resolver produces unrelated changes or cannot select the target, report its output before changing the manifest or broadening the scope. The manager verifies and commits the tested change.
-2. Run the checks below. Publish a PR to `dev` with `Closes #615` and links to the three artifacts. Require normal CI, including the `Build both Dockerfiles` and `Frontend typecheck + build` jobs, on the exact PR head. Confirm the step named `Trivy scan frontend lockfile (bundled JS deps, incl. dev)` passed. The earlier failure showed CVE-2026-137199 in that step. Merge after the required checks and the scan pass.
-3. Bring the updated `dev` into [CFactory relay #614](https://github.com/olafkfreund/CFactory/pull/614), resolve any overlap within its approved scope, and verify fresh backend and Docker results. Continue publication from the relay task when its checks are green.
+1. The manager fetches current `origin/dev` and integrates it into the task branch if needed. In `apps/frontend-web`, use the Node version from `.nvmrc`, record `node --version` and `npm --version`, and run `npm update cross-spawn --package-lock-only --ignore-scripts --no-audit --no-fund`. Inspect the lockfile diff. Verify that `packages["node_modules/cross-spawn"].version` is `7.1.0` and that the diff contains only its resolution record. If the resolver produces unrelated changes or cannot select the target, report its output before changing the manifest or broadening the scope. The manager verifies and commits the tested change.
+2. Run the checks below. Publish a PR to `dev` with `Closes #615` and links to the three artifacts. Require normal CI, including the `Build both Dockerfiles` and `Frontend typecheck + build` jobs, on the exact PR head. Confirm the step named `Trivy scan frontend lockfile (bundled JS deps, incl. dev)` passed. The earlier failure showed CVE-2026-137199 in that step. The manager verifies the scan directly and records the run link. Branch protection does not require the Docker job. Merge after the required checks and the scan pass.
+3. Bring the updated `dev` into [CFactory relay #614](https://github.com/olafkfreund/CFactory/pull/614), resolve any overlap within its approved scope, and verify fresh backend and Docker results directly before any relay merge. Continue publication from the relay task when its checks are green.
 
 ## Tests
 
 - Run `git diff --check`. Compare the lockfile diff to the base and verify the frontend manifest is unchanged. Confirm the patched version with `npm ls cross-spawn` after a clean install.
-- From `apps/frontend-web`, run `npm ci --include=dev`, `npm run lint`, `npm run typecheck` and `npm run build`. The lint command exercises the dependency's consumer.
+- From `apps/frontend-web`, run `npm ci --include=dev`, `npm run lint`, `npm run format:check`, `npm test`, `npm run typecheck` and `npm run build`. The lint command exercises the dependency's consumer.
 - Check the Docker scan step and frontend jobs on the actual PR head before merging. Check the same Docker scan step and `Backend pytest` on the refreshed relay head.
 
 ## Rollback
 
 Close or revise the unmerged PR if the resolver, frontend checks or Docker scan fails. If the merged update causes a regression, revert the PR through normal CI, keeping relay publication on hold until a patched resolution passes the scan.
+
+## Draft review
+
+Claude Opus rated the plan ready and confirmed the version range, registry metadata and CI scan. The manager verified that branch protection does not require the Docker job and will check that scan directly before either merge. The plan now records Node and npm versions and mirrors the frontend CI checks. The lockfile-only resolver result remains unverified until implementation.
 
 ## Deviations
 

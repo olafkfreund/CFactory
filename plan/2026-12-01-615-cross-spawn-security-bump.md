@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 615
 spec: spec/2026-12-01-615-cross-spawn-security-bump.md
 coders:

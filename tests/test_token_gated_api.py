@@ -195,6 +195,103 @@ def test_event_webhook_enforce_mode_requires_write(client, monkeypatch, headers,
     assert client.post("/api/events/completion", json=_EVENT, headers=headers).status_code == status
 
 
+_CODING_RUNTIME = {"role": "coding", "status": "executed", "provider": "OpenAI", "model": "gpt-6"}
+_RUNTIME_RECEIPT = {
+    "runtime": [
+        _CODING_RUNTIME,
+        {"role": "code_review", "status": "executed", "provider": "anthropic", "model": "opus"},
+        {"role": "verification", "status": "unrun"},
+    ],
+    "source_sha": "a" * 40,
+}
+_RECEIPT_EVENT = {
+    **_EVENT,
+    "id": "runtime-receipt-1",
+    "usage": {"input_tokens": 80, "output_tokens": 20, "total_tokens": 100, "cost_usd": 0.25},
+}
+_COMPLETION_URL = "/api/events/completion"
+_WORK_ITEM_URL = f"/api/workitems/{_EVENT['correlation_key']}"
+
+
+@pytest.fixture
+def completion_client(client, store, monkeypatch):
+    _events_mode(monkeypatch, "ENFORCE")
+    set_keys(RW)
+    client.app.dependency_overrides[store_dep] = lambda: store.scoped("receipt-test")
+    client.headers["Authorization"] = "Bearer k_rw"
+    return client
+
+
+def _get_json(client, url):
+    response = client.get(url)
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.mark.parametrize(
+    "enrichment", [pytest.param({}, id="legacy"), pytest.param(_RUNTIME_RECEIPT, id="enriched")]
+)
+def test_completion_receipt_round_trips_and_deduplicates(completion_client, enrichment):
+    client = completion_client
+    event = {**_RECEIPT_EVENT, **enrichment}
+    response = client.post(_COMPLETION_URL, json=event)
+    assert response.status_code == 200
+    assert response.json() == {"status": "accepted", "correlation_key": event["correlation_key"]}
+
+    item = _get_json(client, _WORK_ITEM_URL)
+    (receipt,) = item["timeline"]
+    assert item["correlation_key"] == event["correlation_key"]
+    for key in ("id", "service", "task_id", "correlation_key", "status", "phase"):
+        assert receipt[key] == event[key]
+    assert receipt["updated_at"] == receipt["time"] == "2026-06-04T15:00:00Z"
+    assert receipt["runtime"] == enrichment.get("runtime", [])
+    assert receipt["source_sha"] == enrichment.get("source_sha")
+    assert item["aifactory"]["usage"] == receipt["usage"]
+    totals = _get_json(client, "/api/tokens")
+    usage = _RECEIPT_EVENT["usage"]
+    assert {key: receipt["usage"][key] for key in usage} == usage
+    assert {key: totals["total"][key] for key in usage} == usage
+
+    duplicate = client.post(_COMPLETION_URL, json=event)
+    assert duplicate.status_code == 200
+    assert duplicate.json() == {"status": "duplicate", "correlation_key": event["correlation_key"]}
+    assert _get_json(client, _WORK_ITEM_URL) == item
+    assert _get_json(client, "/api/tokens") == totals
+
+
+@pytest.mark.parametrize(
+    "runtime",
+    [
+        pytest.param([_CODING_RUNTIME] * 33, id="over-limit"),
+        pytest.param([{**_CODING_RUNTIME, "extra": "unknown"}], id="extra-key"),
+        pytest.param(
+            [{"role": "coding", "status": "executed", "model": "gpt-6"}], id="no-provider"
+        ),
+        pytest.param(
+            [{"role": "coding", "status": "executed", "provider": "OpenAI"}], id="no-model"
+        ),
+        pytest.param([{**_CODING_RUNTIME, "status": "unrun"}], id="unrun-with-identity"),
+    ],
+)
+def test_completion_rejects_malformed_runtime_without_mutation(completion_client, runtime):
+    client = completion_client
+    assert client.post(_COMPLETION_URL, json=_RECEIPT_EVENT).status_code == 200
+    item = _get_json(client, _WORK_ITEM_URL)
+    totals = _get_json(client, "/api/tokens")
+
+    malformed = {
+        **_RECEIPT_EVENT,
+        "id": "malformed",
+        "usage": {"total_tokens": 900},
+        "runtime": runtime,
+    }
+    response = client.post(_COMPLETION_URL, json=malformed)
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"][:2] == ["body", "runtime"]
+    assert _get_json(client, _WORK_ITEM_URL) == item
+    assert _get_json(client, "/api/tokens") == totals
+
+
 def test_event_webhook_unknown_mode_fails_closed(client, monkeypatch):
     _events_mode(monkeypatch, "warning")
     set_keys(RW)

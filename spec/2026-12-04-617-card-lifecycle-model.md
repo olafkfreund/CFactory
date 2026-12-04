@@ -1,5 +1,7 @@
 ---
-status: draft
+status: approved
+approved_digest: f8b77f897f4466c0
+intent_digest: 1345a09d0244bc38
 issue: 617
 intent: intent/2026-12-04-617-card-lifecycle-model.md
 ---

@@ -7,9 +7,14 @@ tiers:
   2: "standard — implements the finite card adapter and checks production decisions"
   3: "heavy — binds the exhaustive result and planted control to committed evidence"
   4: "heavy — makes the data-only ledger check a required backend CI step"
+coders:
+  1: claude # Fable-only wave (owner, 2026-12-05): the team's Claude implementer takes every step
+  2: claude # same reason; runs after step 1 in the same worktree
+  3: claude # same reason; runs after step 2
+  4: claude # same reason; runs after step 3
 reviewers:
-  - claude (plan) # Check fidelity to production decisions, engine identity and the CI boundary.
-  - claude (diff) # Confirm the code, red control and evidence follow the approved plan.
+  - codex (plan) # Another provider than the Claude implementer checks fidelity to production decisions, engine identity and the CI boundary.
+  - codex (diff) # Confirm the code, red control and evidence follow the approved plan.
 files:
   - plan/2026-12-04-617-card-lifecycle-model.md
   - scripts/model_check_cfactory_card.py
@@ -69,7 +74,16 @@ retired. The model introduces no CFactory production dependency.
 
 ## Deviations
 
-None.
+- Slug: the artifacts keep `2026-12-04-617-card-lifecycle-model` although the
+  wave of 2026-12-05 names slugs by its own date. The intent and spec were
+  already approved under this slug, so they are reused, not rewritten.
+- Branch: work continues on `feat/617-card-model-check`, created from
+  `4e570b8` (the head of `feat/617-card-lifecycle-model`, which is checked out
+  in another worktree).
+- Implementer and reviewers: the draft named Codex as manager and implementer
+  with Claude reviews (review triage F11). In the Fable-only wave of
+  2026-12-05 Claude implements every step, and Codex reviews the plan and the
+  diff. `coders:` and `reviewers:` were changed before approval.
 
 ### Evidence
 

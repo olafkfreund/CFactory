@@ -69,6 +69,10 @@ export function stageBlocker(card: Card, action: StageAction): string | null {
   if (!card.tier) return "set a tier first — it decides what gets sent";
   const runs = card.stage_runs;
   const live = CARD_STAGES.find((s) => runs[s]?.status === "dispatched");
+  const stopping = CARD_STAGES.find(
+    (s) => (action === "run" || s === action) && runs[s]?.status === "stopping",
+  );
+  if (stopping) return `${stopping} is being stopped`;
   if (action === "run") {
     if (live) return `${live} is already running`;
   } else {

@@ -35,9 +35,11 @@ from .audit import AuditStore
 from .card_intake import (
     InvestigationCardError,
     dispatch_stage,
+    find_run,
     maybe_dispatch,
     parse_stage,
     start_sequence,
+    stop_stage,
 )
 from .cards import Card, CardCreate, CardList, CardStore, CardUpdate
 from .config import Settings, get_settings
@@ -463,6 +465,91 @@ def run_card_sequence(
     card = get_card(store, card_key)
     result = start_sequence(store, card, transport=transport)
     return _finish_stage_action(store, ctx, card_key, result)
+
+
+def _stage_card(store: CardStore, card_key: str, stage: object) -> tuple[Card, Any]:
+    """The card and parsed stage of a run-identity call, or the usual errors."""
+    parsed = parse_stage(stage) if isinstance(stage, str) else None
+    if parsed is None:
+        raise UnknownStageError(stage)
+    card = get_card(store, card_key)
+    if card.is_investigation:
+        raise InvestigationCardError(InvestigationCardError.reason)
+    return card, parsed
+
+
+def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by design (#584)
+    store: CardStore,
+    ctx: AuditContext,
+    card_key: str,
+    *,
+    repository_id: object,
+    stage: object,
+    run_id: object,
+    expected_revision: object,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, object]:
+    """Stop exactly one attempt of one stage, named by its full identity (#584).
+
+    A caller holding an old ``run_id`` or ``expected_revision`` stops nothing: the
+    answer is ``outcome: "refused"`` with a ``reason`` code, nothing is written,
+    nothing is sent upstream and nothing is audited. Otherwise the outcome is
+    ``stopped`` (confirmed) or ``stop_accepted`` (reserved; the upstream has not
+    confirmed, see ``reason``), and the call is audited.
+    """
+    card, parsed = _stage_card(store, card_key, stage)
+    result = stop_stage(
+        store,
+        card,
+        parsed,
+        run_id,
+        expected_revision,
+        repository_id=repository_id,
+        transport=transport,
+    )
+    relay = result["relay"]
+    if result["outcome"] != "refused":
+        ctx.audit.record(
+            actor=ctx.actor,
+            kind="stop_card_stage",
+            correlation_key=card.correlation_key or card_key,
+            target_service=str(result["service"] or _SELF),
+            endpoint=f"{ctx.endpoint}/{card_key}",
+            status_code=int(relay.get("status_code", 0)) if relay else 0,
+            ok=bool(relay is None or relay.get("ok")),
+        )
+    return {
+        "repository_id": repository_id,
+        "card_key": card_key,
+        "stage": parsed.value,
+        "run_id": run_id,
+        "revision": result["revision"],
+        "outcome": result["outcome"],
+        "reason": result["reason"],
+    }
+
+
+def get_card_stage_run(
+    store: CardStore, card_key: str, *, repository_id: object, stage: object, run_id: object
+) -> dict[str, object]:
+    """One attempt of one stage by its identity: the current one or one kept in
+    the stage's history (``current`` says which). Unknown identity is refused
+    with ``run_not_found``, the same code the stop answers."""
+    card, parsed = _stage_card(store, card_key, stage)
+    found = find_run(card, parsed, run_id, repository_id=repository_id)
+    if found is None:
+        raise StageRefusedError(
+            "run_not_found", f"{card_key} has no {parsed.value} run with that identity"
+        )
+    entry, current = found
+    return {
+        "repository_id": repository_id,
+        "card_key": card_key,
+        "stage": parsed.value,
+        "run_id": run_id,
+        **{k: entry.get(k) for k in ("revision", "status", "service", "dispatched_at", "detail")},
+        "current": current,
+    }
 
 
 def import_cards(  # noqa: PLR0913 — keyword-only, independent seams (which

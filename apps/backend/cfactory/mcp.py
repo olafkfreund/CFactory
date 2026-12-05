@@ -65,7 +65,7 @@ from .audit import get_audit_store
 from .auth import READ, WRITE, extract_key, get_keystore, secret_matches
 from .capabilities import capability_matrix
 from .card_intake import InvestigationCardError
-from .card_ops import CardNotFoundError, StageRefusedError
+from .card_ops import CardNotFoundError, StageRefusedError, UnknownStageError
 from .cards import (
     CardCreate,
     CardStore,
@@ -167,6 +167,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
 # ---------------------------------------------------------------------------
 
 _CARD_KEY_PROP = {"type": "string", "description": "Stable card id, e.g. 'FCT-42'."}
+# The identity of one stage attempt (#584), declared once for the two run tools.
+_RUN_REPOSITORY_PROP = {
+    "type": ["integer", "null"],
+    "description": "The repository_id recorded on the attempt (null when it has none).",
+}
+_RUN_STAGE_PROP = {"type": "string", "enum": ["plan", "code", "test"]}
+_RUN_ID_PROP = {"type": "string", "description": "The attempt's run_id from stage_runs."}
 
 # The two ids the phase-8 git surface addresses, declared once so every tool
 # describes them the same way (RFC-0020 §3.3).
@@ -433,6 +440,50 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "required": ["card_key"],
             "properties": {"card_key": _CARD_KEY_PROP},
+        },
+    },
+    {
+        "name": "cfactory_stop_card_stage",
+        "description": (
+            "Stop exactly ONE attempt of one stage of a card, named by its full identity: "
+            "repository_id, card_key, stage, run_id and expected_revision must all match "
+            "the attempt as stored (read them with cfactory_get_card_stage_run or off the "
+            "card's stage_runs). A stale identity stops nothing: the answer is outcome "
+            "'refused' with a reason (run_not_found, revision_mismatch, already_terminal, "
+            "stop_in_progress, not_stoppable). Otherwise outcome is 'stopped', or "
+            "'stop_accepted' when the upstream has not confirmed the stop (see reason)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["repository_id", "card_key", "stage", "run_id", "expected_revision"],
+            "properties": {
+                "repository_id": _RUN_REPOSITORY_PROP,
+                "card_key": _CARD_KEY_PROP,
+                "stage": _RUN_STAGE_PROP,
+                "run_id": _RUN_ID_PROP,
+                "expected_revision": {
+                    "type": "integer",
+                    "description": "The attempt's revision as last read.",
+                },
+            },
+        },
+    },
+    {
+        "name": "cfactory_get_card_stage_run",
+        "description": (
+            "Read one attempt of one stage of a card by its identity: the current attempt "
+            "or one kept in the stage's history ('current' says which). Returns its "
+            "revision, status, service, dispatched_at and detail."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["repository_id", "card_key", "stage", "run_id"],
+            "properties": {
+                "repository_id": _RUN_REPOSITORY_PROP,
+                "card_key": _CARD_KEY_PROP,
+                "stage": _RUN_STAGE_PROP,
+                "run_id": _RUN_ID_PROP,
+            },
         },
     },
     {
@@ -1143,6 +1194,10 @@ TOOL_SCOPES: dict[str, str] = {
     "cfactory_code_card": WRITE,
     "cfactory_test_card": WRITE,
     "cfactory_run_card": WRITE,
+    # #584: the stop relays a write upstream; the read exposes nothing a card read
+    # does not.
+    "cfactory_stop_card_stage": WRITE,
+    "cfactory_get_card_stage_run": READ,
     "cfactory_delete_card": WRITE,
     # Tenant git configuration (RFC-0020 §3.3). Verify is a WRITE: it makes an
     # authenticated call to somebody's git host and records the result.
@@ -1561,6 +1616,33 @@ def _tool_stage_card(stage: str) -> Callable[[dict[str, Any], ToolContext], Any]
     return handler
 
 
+def _tool_stop_card_stage(args: dict[str, Any], ctx: ToolContext) -> Any:
+    # Raw argument values on purpose: the shared type-strict identity check in
+    # card_intake decides, so MCP and REST cannot disagree about what matches.
+    # A missing repository_id is "" (matches nothing), never null: null is itself a
+    # valid identity, and an omitted argument must not stand in for it.
+    return card_ops.stop_card_stage(
+        ctx.cards,
+        ctx.audit,
+        args.get("card_key", ""),
+        repository_id=args.get("repository_id", ""),
+        stage=args.get("stage"),
+        run_id=args.get("run_id"),
+        expected_revision=args.get("expected_revision"),
+        transport=ctx.transport,
+    )
+
+
+def _tool_get_card_stage_run(args: dict[str, Any], ctx: ToolContext) -> Any:
+    return card_ops.get_card_stage_run(
+        ctx.cards,
+        args.get("card_key", ""),
+        repository_id=args.get("repository_id", ""),
+        stage=args.get("stage"),
+        run_id=args.get("run_id"),
+    )
+
+
 def _tool_investigation(name: str, args: dict[str, Any], ctx: ToolContext) -> Any:  # noqa: PLR0911, PLR0912
     """Use the same operation and validation as the REST investigation routes."""
     settings = get_settings()
@@ -1672,6 +1754,8 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "cfactory_code_card": _tool_stage_card("code"),
     "cfactory_test_card": _tool_stage_card("test"),
     "cfactory_run_card": _tool_stage_card(""),
+    "cfactory_stop_card_stage": _tool_stop_card_stage,
+    "cfactory_get_card_stage_run": _tool_get_card_stage_run,
     "cfactory_delete_card": _tool_delete_card,
     "cfactory_get_git_config": _tool_get_git_config,
     "cfactory_set_git_config": _tool_set_git_config,
@@ -1733,6 +1817,8 @@ _TOOL_ERRORS: tuple[tuple[type[Exception], Callable[[Any], dict[str, Any]]], ...
     # The REST twin answers 409 {reason, message}; over JSON-RPC the same two
     # fields, so an agent can branch on the code and quote the sentence.
     (StageRefusedError, lambda exc: {"error": exc.message, "reason": exc.code}),
+    # 422 over REST; only the run-identity tools take a stage argument (#584).
+    (UnknownStageError, lambda exc: {"error": f"unknown stage {exc.args[0]!r}"}),
     # A rejected git configuration: 400 over REST, the same sentence here.
     (GitConfigError, lambda exc: {"error": str(exc)}),
     # A connection or repository this tenant does not have: 404 over REST. "Not

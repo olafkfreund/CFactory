@@ -12,7 +12,7 @@ All backend paths are under `apps/backend/cfactory/`.
 
 ### D1. Entry shape
 
-A plan/code/test entry in `cards.stage_runs` gains five optional keys. Nothing
+A plan/code/test entry in `cards.stage_runs` gains six optional keys. Nothing
 is removed, and an entry without them stays valid.
 
 | Key | Meaning |

@@ -69,5 +69,11 @@ plan, code or test stage of a card. CFactory cannot carry that out today:
   PFactory stop route would be a follow-up issue. The owner may prefer to
   refuse instead.
 - An upstream `404 Task is not running` on stop: the spec proposes to record
-  `stopped` (nothing is running under that task id). The owner may prefer to
-  keep `stopping`.
+  `stopped` for AIFactory (its check covers every replica and Job) and to
+  keep `stopping` for TFactory (its check covers one replica only) until a
+  terminal event arrives. The owner may prefer one rule for both.
+- Approval: the spec takes the person's approval on the RFactory page as the
+  human gate and applies CFactory's existing gate for stage tools (write
+  scope plus audit entry). The plan reviewer read AGENTS.md's
+  human-in-the-loop rule as requiring CFactory to verify that approval
+  itself. The owner decides.

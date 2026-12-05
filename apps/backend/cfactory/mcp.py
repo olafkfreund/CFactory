@@ -1471,14 +1471,14 @@ def _repository_views(args: dict[str, Any], ctx: ToolContext) -> list[WorkItem] 
         return None
     rid = _repository_id(args)
     store = _scoped_items(ctx)
-    views: list[WorkItem] = []
+    views: dict[str, WorkItem] = {}  # one view per work item, however many cards join it
     for card in ctx.cards.joined_for_repository(rid, include_unassigned=True):
         if card.is_investigation or card_scope.effective_repository_id(ctx.cards, card) != rid:
             continue
         item = store.get(card.correlation_key or "")
-        if item is not None:
-            views.append(card_scope.scoped_item(ctx.cards, card, item)[0])
-    return views
+        if item is not None and item.correlation_key not in views:
+            views[item.correlation_key] = card_scope.scoped_item(ctx.cards, card, item)[0]
+    return list(views.values())
 
 
 def _tool_get_rollups(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:

@@ -760,3 +760,19 @@ def test_card_pinned_by_issue_ref_is_readable_only_under_that_repository(cards, 
     assert _mcp(client, "cfactory_get_workitem", repository_id=two, card_key=card.card_key)[
         "card_key"
     ]
+
+
+def test_two_cards_on_one_item_count_it_once(cards, items, client):
+    (one,) = _repos(cards, "acme/one")
+    for title in ("a", "b"):
+        _card(
+            cards,
+            title,
+            correlation_key="3",
+            repository_id=one,
+            stage_runs=_run("code", "aifactory", "3"),
+        )
+    items.upsert_from_event(_event("m10", "aifactory", "3", correlation_key="3", status="failed"))
+
+    assert _mcp(client, "cfactory_get_rollups", repository_id=one)["total_work_items"] == 1
+    assert _mcp(client, "cfactory_get_anomalies", repository_id=one)["count"] == 1

@@ -550,9 +550,11 @@ def _write_runs(
     """Merge ``updates`` into the card's dispatch records (plus any card fields).
 
     One locked read-merge-write on the row's CURRENT records. An update is dropped
-    when the stored attempt is not the one ``card`` saw (a stale writer) or by the
-    stop guard; when any is dropped the card fields are dropped with it, so a stale
-    dispatch cannot set ``in_progress`` on a stopped card.
+    when the stored attempt is not the one ``card`` saw, at the revision it saw (a
+    stale writer), or by the stop guard; when any is dropped the card fields are
+    dropped with it, so a stale dispatch cannot set ``in_progress`` on a stopped
+    card. While any stage is ``stopping``/``stopped`` the card status can only
+    become ``blocked``: one stage's dispatch must not hide another stage's stop.
     """
     seen = _runs(card)
 
@@ -560,7 +562,11 @@ def _write_runs(
         applied = dropped = False
         for name, fields in updates.items():
             stored = runs.get(name) if isinstance(runs.get(name), dict) else {}
-            stale = stored.get("run_id") != seen.get(name, {}).get("run_id")
+            saw = seen.get(name, {})
+            stale = (stored.get("run_id"), stored.get("revision")) != (
+                saw.get("run_id"),
+                saw.get("revision"),
+            )
             merged = None if stale else _merge_run(stored, fields)
             if merged is None:
                 dropped = True
@@ -569,7 +575,12 @@ def _write_runs(
                 applied = True
         if dropped:
             return (runs, {}) if applied else None
-        return runs, card_fields
+        fields = dict(card_fields)
+        if fields.get("status") != "blocked" and any(
+            isinstance(run, dict) and run.get("status") in _STOP_STATES for run in runs.values()
+        ):
+            fields.pop("status", None)
+        return runs, fields
 
     return store.update_stage_runs(card.card_key, mutate) or card
 
@@ -873,20 +884,33 @@ def start_sequence(
             "sequence": [],
         }
     repository_id = store.repository_id_for_card(card)
-    card = _write_runs(
-        store,
-        card,
-        {
-            s.value: {
-                "service": STAGE_SERVICE[s].value,
-                "status": QUEUED,
-                "detail": None,
-                "run_id": str(uuid4()),
-                "repository_id": repository_id,
-            }
-            for s in todo
-        },
+    queued = {
+        s.value: {
+            "service": STAGE_SERVICE[s].value,
+            "status": QUEUED,
+            "detail": None,
+            "run_id": str(uuid4()),
+            "repository_id": repository_id,
+        }
+        for s in todo
+    }
+    card = _write_runs(store, card, queued)
+    stored = _runs(card)
+    changed = next(
+        (s for s in todo if stored.get(s.value, {}).get("run_id") != queued[s.value]["run_id"]),
+        None,
     )
+    if changed is not None:
+        # A stage was stopped or replaced after this request read the card (#584):
+        # its queue write was dropped, so nothing may be dispatched from here.
+        return _refused(
+            StageRefusal(
+                "superseded",
+                f"the {changed.value} stage of {card.card_key} changed while the sequence "
+                "was being started; read the card again.",
+            ),
+            changed,
+        )
     result = dispatch_stage(store, card, todo[0], settings=settings, transport=transport)
     return {"sequence": [s.value for s in todo], **result}
 

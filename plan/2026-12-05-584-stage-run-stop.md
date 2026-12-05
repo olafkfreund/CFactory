@@ -557,3 +557,20 @@ The three Draft review findings left open:
   src/apiContract.test.ts` → 114 passed.
 
 ## Review triage
+
+Codex diff review, round 1 (2026-12-05): NOT READY, 4 findings.
+
+1. Blocker, a `run` that read the card before a stop can replace the stopped
+   attempt and dispatch: CONFIRMED, fixed. The stale-writer rule now compares
+   `revision` as well as `run_id`, and `start_sequence` answers `superseded`
+   and dispatches nothing when any of its queue writes was dropped. Test added.
+   This is a deviation from the plan's merge rule (run_id only).
+2. High, one stage's dispatch write can set a card `in_progress` after another
+   stage was stopped: CONFIRMED, fixed. In the locked write the card status
+   can only become `blocked` while any stage is `stopping`/`stopped`. Test
+   added.
+3. High, CFactory does not enforce the human approval gate (AGENTS.md:91 vs
+   spec D4): not changed; the owner approved D4. Kept for the owner, as in
+   the Draft review.
+4. An omitted MCP `repository_id` was read as null: CONFIRMED, fixed. The
+   handlers pass a value that matches nothing. Test added.

@@ -981,3 +981,53 @@ def test_mcp_stop_answers_exactly_as_rest_does(client, cards, upstream, audit):
     }
     assert upstream.paths.count(STOP_PATH) == 1
     assert [e.kind for e in audit.list()].count("stop_card_stage") == 1
+
+
+def test_a_sequence_started_from_a_card_read_before_a_stop_dispatches_nothing(
+    client, cards, upstream
+):
+    """Diff review: the queue write is dropped for the stopped stage, so the
+    stale `run` must not go on to dispatch."""
+    key = _card(client)["card_key"]
+    upstream.fail_at(PLAN_DOOR)
+    act(client, key, "run")  # plan failed; code and test stay queued
+    del upstream.overrides[PLAN_DOOR]
+    stale = cards.get(key)
+    assert stop(client, key, stale.stage_runs["code"])["outcome"] == "stopped"
+    calls = list(upstream.paths)
+
+    result = card_intake.start_sequence(
+        cards, stale, settings=Settings(intake_project_id="proj-1"), transport=upstream.transport()
+    )
+
+    assert result["refused"] == "superseded"
+    assert upstream.paths == calls
+    assert _entry(cards, key)["status"] == "stopped"
+    assert cards.get(key).status == "blocked"
+
+
+def test_another_stages_write_cannot_unblock_a_stopped_card(client, cards):
+    """Diff review: a dispatch that was in flight while a queued stage was
+    stopped records itself but leaves the card blocked."""
+    key = _card(client)["card_key"]
+    act(client, key, "run")
+    in_flight = cards.get(key)
+    assert stop(client, key, in_flight.stage_runs["test"], "test")["outcome"] == "stopped"
+
+    card_intake._write_runs(cards, in_flight, {"plan": {"status": "done"}}, status="in_progress")
+
+    row = cards.get(key)
+    assert row.stage_runs["plan"]["status"] == "done"
+    assert row.status == "blocked"
+
+
+def test_mcp_does_not_read_a_missing_repository_id_as_null(client, cards, upstream):
+    key, entry = _coded(client, cards)
+    arguments = {"card_key": key, **_identity(entry)}
+    del arguments["repository_id"]
+    calls = list(upstream.paths)
+
+    answer = call_mcp(client, "cfactory_stop_card_stage", arguments)
+
+    assert (answer["outcome"], answer["reason"]) == ("refused", "run_not_found")
+    assert upstream.paths == calls

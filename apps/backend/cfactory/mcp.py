@@ -1619,11 +1619,13 @@ def _tool_stage_card(stage: str) -> Callable[[dict[str, Any], ToolContext], Any]
 def _tool_stop_card_stage(args: dict[str, Any], ctx: ToolContext) -> Any:
     # Raw argument values on purpose: the shared type-strict identity check in
     # card_intake decides, so MCP and REST cannot disagree about what matches.
+    # A missing repository_id is "" (matches nothing), never null: null is itself a
+    # valid identity, and an omitted argument must not stand in for it.
     return card_ops.stop_card_stage(
         ctx.cards,
         ctx.audit,
         args.get("card_key", ""),
-        repository_id=args.get("repository_id"),
+        repository_id=args.get("repository_id", ""),
         stage=args.get("stage"),
         run_id=args.get("run_id"),
         expected_revision=args.get("expected_revision"),
@@ -1635,7 +1637,7 @@ def _tool_get_card_stage_run(args: dict[str, Any], ctx: ToolContext) -> Any:
     return card_ops.get_card_stage_run(
         ctx.cards,
         args.get("card_key", ""),
-        repository_id=args.get("repository_id"),
+        repository_id=args.get("repository_id", ""),
         stage=args.get("stage"),
         run_id=args.get("run_id"),
     )

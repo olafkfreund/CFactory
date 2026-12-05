@@ -116,7 +116,10 @@ Two rounds is the limit for this wave. The plan was approved unseen under the ow
 
 ## Evidence
 
-None yet.
+- Neighbouring tests (workitems, live agent proxy, task process, tenant scoping, token gate, cost routing, workers): 138 passed, exit 0.
+- Red check for the fix (route files from origin/dev, `-k slash`): 5 failed (404 / WebSocket connect); restored, 17 passed.
+- `dump_api_contract.py --check`: up to date. `ruff format --check`: 72 files formatted. `ruff check`: passed. Ruff and mypy ratchets: no new violations.
+- Full `pytest -q` and the order red checks are left to CI (the Codex diff review reproduced the three order probes at route level).
 
 ## Review triage
 

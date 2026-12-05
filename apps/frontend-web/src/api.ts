@@ -1560,10 +1560,12 @@ export type CardStage = z.infer<typeof CardStageSchema>;
 
 // One stage's dispatch record: what the factory was actually asked to do, and
 // how it turned out. `queued` is committed to by a sequence but not yet sent.
+// `stopping`/`stopped` are a stop someone asked for (#584); the attempt's identity
+// (`run_id`, `revision`, `history`, ...) passes through `.loose()`.
 export const StageRunSchema = z
   .object({
     service: z.string().optional(),
-    status: z.enum(["queued", "dispatched", "done", "failed"]),
+    status: z.enum(["queued", "dispatched", "done", "failed", "stopping", "stopped"]),
     dispatched_at: z.string().nullable().optional(),
     ref: z.string().nullable().optional(),
     detail: z.string().nullable().optional(),

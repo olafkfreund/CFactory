@@ -38,7 +38,12 @@ from cfactory.audit import AuditStore
 from cfactory.card_ops import AuditContext
 from cfactory.cards import CardCreate, CardStore
 from cfactory.config import Settings
-from cfactory.github_sync import IssueRef, sync_card
+from cfactory.github_sync import (
+    DescriptionNotSavedError,
+    IssueRef,
+    maybe_push_description,
+    sync_card,
+)
 from fastapi.testclient import TestClient
 
 from cfactory.api_deps import action_transport_dep  # isort: skip
@@ -75,18 +80,29 @@ class FakeGitHub:
 
     def __init__(self, *, status_code: int = 200) -> None:
         self.status_code = status_code
+        #: Per-method override, so a PATCH can fail after a good GET.
+        self.fail: dict[str, int] = {}
         self.issue = {"number": 42, "title": "Widget throughput", "state": "open", "labels": []}
         self.posts: list[httpx.Request] = []
         self.gets: list[httpx.Request] = []
+        self.patches: list[httpx.Request] = []
+        #: Every method in arrival order, for "nothing was read after the write".
+        self.methods: list[str] = []
 
     def transport(self) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
+            self.methods.append(request.method)
             if request.method == "POST":
                 self.posts.append(request)
+            elif request.method == "PATCH":
+                self.patches.append(request)
             else:
                 self.gets.append(request)
-            if self.status_code != 200:
-                return httpx.Response(self.status_code, json={"message": "boom"})
+            status = self.fail.get(request.method, self.status_code)
+            if status != 200:
+                return httpx.Response(status, json={"message": "boom on gh-internal.test"})
+            if request.method == "PATCH":
+                self.issue = {**self.issue, "body": json.loads(request.content)["body"]}
             # Only an issue-creation POST: the factory dispatch POSTs through the
             # same transport and must not be mistaken for an issue.
             if request.method == "POST" and request.url.path.endswith("/issues"):
@@ -414,3 +430,87 @@ def test_an_issue_ref_the_card_never_had_is_adopted_over_rest(client, cards, git
 
     assert github.posts == []
     assert cards.get(card.card_key).issue_ref == "acme/widgets#9"
+
+
+# ── card -> issue body, explicit and version-checked (CFactory#585) ──────────
+
+
+def _linked(cards, ctx, github, body="old body", **fields):
+    """A card that tracks issue 42 and has mirrored *body* as its description."""
+    github.issue |= {"body": body}
+    card = _make(cards, ctx, github, issue_ref=f"{_REPO}#42", **fields)
+    assert card.description == (body or None)
+    github.gets.clear()
+    github.methods.clear()
+    return card
+
+
+def test_push_writes_the_body_and_returns_what_the_host_saved(cards, ctx, github):
+    card = _linked(cards, ctx, github)
+
+    result = maybe_push_description(cards, card, "new body", transport=github.transport())
+
+    assert [r.url.path for r in github.patches] == [f"/repos/{_REPO}/issues/42"]
+    assert json.loads(github.patches[0].content) == {"body": "new body"}
+    assert result == {"written": True, "description": "new body"}
+
+
+def test_push_of_the_body_the_host_already_has_writes_nothing(cards, ctx, github):
+    card = _linked(cards, ctx, github)
+    github.issue |= {"body": "edited on the host"}
+
+    result = maybe_push_description(
+        cards, card, "edited on the host", transport=github.transport()
+    )
+
+    assert github.patches == []
+    assert result == {"written": False, "description": "edited on the host"}
+
+
+def test_push_treats_none_and_empty_as_the_same_body(cards, ctx, github):
+    card = _linked(cards, ctx, github, body="")
+
+    result = maybe_push_description(cards, card, None, transport=github.transport())
+
+    assert github.patches == []
+    assert result == {"written": False, "description": None}
+
+
+def test_push_is_refused_when_the_host_body_changed(cards, ctx, github):
+    card = _linked(cards, ctx, github)
+    github.issue |= {"body": "edited on the host"}
+
+    with pytest.raises(DescriptionNotSavedError) as refused:
+        maybe_push_description(cards, card, "new body", transport=github.transport())
+
+    assert refused.value.code == "description_conflict"
+    assert github.patches == []
+
+
+def test_a_failed_push_reports_a_reference_and_nothing_else(cards, ctx, github):
+    card = _linked(cards, ctx, github)
+    github.fail["PATCH"] = 500
+
+    with pytest.raises(DescriptionNotSavedError) as failed:
+        maybe_push_description(cards, card, "new body", transport=github.transport())
+
+    assert failed.value.code == "description_not_saved"
+    assert _REFERENCE_RE.search(failed.value.message)
+    for leak in ("gh.test", "gh-internal.test", "500", "HTTPStatusError"):
+        assert leak not in failed.value.message
+    assert len(github.patches) == 1
+    # A refusal leaves the card byte-identical: no github_sync_error either.
+    assert cards.get(card.card_key).model_dump() == card.model_dump()
+
+
+def test_push_is_not_an_event_without_an_issue_or_with_sync_off(
+    cards, ctx, github, monkeypatch
+):
+    unlinked = _make(cards, ctx, github, status="backlog")
+    assert maybe_push_description(cards, unlinked, "x", transport=github.transport()) is None
+
+    linked = _linked(cards, ctx, github)
+    monkeypatch.setattr(github_sync, "get_settings", Settings)
+    assert maybe_push_description(cards, linked, "x", transport=github.transport()) is None
+
+    assert github.methods == []

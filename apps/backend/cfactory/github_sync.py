@@ -21,9 +21,13 @@ wins" a one-line rule instead of a merge algorithm.
 
 Direction of travel:
 
-* **card -> issue**: one write, ``create_issue``, and only when the card has no
-  issue yet. Nothing else is ever pushed — a later local title edit is NOT
-  propagated, because propagating it would make the board a second writer of an
+* **card -> issue**: two writes. ``create_issue``, only when the card has no
+  issue yet; and an explicit, version-checked body update
+  (:func:`maybe_push_description`, CFactory#585) when a caller edits the
+  ``description`` of a card that tracks an issue — refused when the issue body
+  changed since the card last synced, so the provider still wins a conflict.
+  Nothing else is ever pushed — a later local title edit is NOT propagated,
+  because propagating it would make the board a second writer of an
   authoritative field and re-open the conflict we just closed.
 * **issue -> card**: ``fetch_issue`` and mirror it down. This is the half that
   keeps the board from lying about work that moved on the host.
@@ -76,7 +80,7 @@ from .cards import SYSTEM_ACTOR, Card, CardStore, DuplicateIssueRefError
 from .config import Settings, get_settings
 from .error_ref import error_reference
 from .git_config import PROJECT_PATTERN, UNRESOLVED_PROVIDER, GitTarget
-from .git_providers import IssueProvider, build_provider, run_sync
+from .git_providers import IssueProvider, build_provider, run_sync, update_issue_body
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +208,94 @@ def _fetch_issue(
     ref: IssueRef, *, target: GitTarget, transport: httpx.BaseTransport | None
 ) -> IssueData:
     return run_sync(_provider(ref.project, target, transport).fetch_issue(ref.number))
+
+
+class DescriptionNotSavedError(Exception):
+    """A card description that was not written to its issue (CFactory#585).
+
+    Carries the machine-readable ``code`` (``description_conflict`` or
+    ``description_not_saved``) and the human ``message``; the whole card write is
+    refused, so the card never holds a body its issue does not.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def issue_sync_on(  # noqa: PLR0913 — the same keyword-only seams as ``sync_card``.
+    store: CardStore,
+    issue_ref: str | None,
+    repository_id: int | None,
+    *,
+    settings: Settings | None = None,
+    actor: str = SYSTEM_ACTOR,
+    audit: AuditStore | None = None,
+) -> bool:
+    """True when *issue_ref* names an issue on a target this tenant syncs with."""
+    ref = IssueRef.parse(issue_ref)
+    if ref is None:
+        return False
+    return sync_enabled(
+        store.git_target_for(
+            settings or get_settings(),
+            repository_id=repository_id,
+            project=ref.project,
+            actor=actor,
+            audit=audit,
+        )
+    )
+
+
+def maybe_push_description(  # noqa: PLR0913 — the same keyword-only seams as ``sync_card``.
+    store: CardStore,
+    card: Card,
+    description: str | None,
+    *,
+    settings: Settings | None = None,
+    transport: httpx.BaseTransport | None = None,
+    actor: str = SYSTEM_ACTOR,
+    audit: AuditStore | None = None,
+) -> dict[str, Any] | None:
+    """Write *description* to the card's issue as its body, if nobody changed it.
+
+    ``None`` means "not a push event": the card tracks no issue, or the tenant
+    does not sync. Otherwise ``{"written": bool, "description": saved body}``.
+    Raises :class:`DescriptionNotSavedError` and nothing else; the card is not
+    touched here, the caller stores the saved body.
+    """
+    ref = IssueRef.parse(card.issue_ref)
+    if card.is_investigation or ref is None:
+        return None
+    target = store.git_target_for_card(card, settings or get_settings(), actor=actor, audit=audit)
+    if not sync_enabled(target):
+        return None
+    want = description or ""
+    try:
+        # Built once: each build fetches the credential and writes an audit entry.
+        provider = _provider(ref.project, target, transport)
+        issue = run_sync(provider.fetch_issue(ref.number))
+        host = issue.body or ""
+        if host == want:
+            return {"written": False, "description": issue.body or None}
+        if host != (card.description or ""):
+            raise DescriptionNotSavedError(
+                "description_conflict",
+                "the issue body changed since this card last synced; sync the card and retry",
+            )
+        # shortcut: no conditional update on GitHub/GitLab issues, an edit between the
+        # fetch and the write is overwritten; upgrade when a host offers If-Match.
+        saved = run_sync(update_issue_body(provider, ref.number, want))
+    except DescriptionNotSavedError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — third-party provider code sits behind
+        # the protocol, as in ``sync_card``; its text never reaches a caller (CWE-209).
+        error_id = error_reference(logger, f"issue body update failed for {card.card_key}", exc)
+        raise DescriptionNotSavedError(
+            "description_not_saved", f"the issue body could not be saved (reference {error_id})"
+        ) from None
+    return {"written": True, "description": saved.body or None}
 
 
 def _is_missing(exc: Exception) -> bool:

@@ -175,7 +175,8 @@ None yet.
 
 ## Evidence
 
-None yet.
+- Step 4 red (tests written before the function), `PYTHONPATH=apps/backend apps/backend/.venv/bin/pytest tests/test_github_sync.py -q`:
+  `ImportError: cannot import name 'DescriptionNotSavedError' from 'cfactory.github_sync'` → `1 error during collection`. Green after the function: `34 passed`.
 
 ## Review triage
 

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 583
 spec: spec/2026-12-05-583-repo-scoped-workitem-reads.md
 coders:        # this wave is Claude-only by owner decision; every step runs in the team's Claude session

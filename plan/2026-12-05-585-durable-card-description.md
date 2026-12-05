@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 585
 spec: spec/2026-12-05-585-durable-card-description.md
 coders:        # this wave is Fable-only: every step is done by a Claude team member

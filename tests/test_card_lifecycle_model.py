@@ -183,7 +183,7 @@ def _observed_refusal(state: runner.State, stage: int) -> str | None:
 
 
 def test_named_initial_cases_are_distinct_engine_states() -> None:
-    assert len(runner.INITIAL) == 15
+    assert len(runner.INITIAL) == 16
     assert len(set(runner.INITIAL.values())) == len(runner.INITIAL)
     assert all(engine.canonical(state) for state in runner.INITIAL.values())
     assert (

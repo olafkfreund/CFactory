@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 603
 intent: intent/2026-12-05-603-correlation-key-path.md
 ---

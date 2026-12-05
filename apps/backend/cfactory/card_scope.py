@@ -12,6 +12,7 @@ Must not import ``card_intake`` or ``mcp``: both import this module.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -46,17 +47,28 @@ def effective_repository_id(cards: CardStore, card: Card) -> int | None:
     return repo.id if pinned or len(cards.repositories()) == 1 else None
 
 
-def matches_event(card: Card, event: CompletionEvent) -> bool:
-    """True when one of the card's dispatches to the event's service produced it."""
+def matches_event(card: Card, event: CompletionEvent, *, include_history: bool = False) -> bool:
+    """Match a current dispatch, or also check retained attempts for conflicts."""
     if not event.task_id:
         return False
     refs = (event.task_id, f"af-{event.task_id}")
-    return any(
-        isinstance(entry, dict)
-        and entry.get("service") == event.service.value
-        and entry.get("ref") in refs
-        for entry in (card.stage_runs or {}).values()
-    )
+
+    def matches(attempt: object) -> bool:
+        return (
+            isinstance(attempt, dict)
+            and attempt.get("service") == event.service.value
+            and attempt.get("ref") in refs
+        )
+
+    for entry in (card.stage_runs or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        if matches(entry):
+            return True
+        history = entry.get("history")
+        if include_history and isinstance(history, list) and any(matches(run) for run in history):
+            return True
+    return False
 
 
 def claimants(cards: CardStore, key: str) -> list[Card]:
@@ -78,7 +90,8 @@ def owns_event(
     if not matches_event(card, event):
         return False
     return not any(
-        (other_repo is None or other_repo != repo_id) and matches_event(other, event)
+        (other_repo is None or other_repo != repo_id)
+        and matches_event(other, event, include_history=True)
         for other, other_repo in others
     )
 
@@ -126,25 +139,41 @@ def _rebuilt_slice(owned: list[CompletionEvent], service: Service) -> ServiceSta
     )
 
 
-def scoped_item(cards: CardStore, card: Card, item: WorkItem) -> tuple[WorkItem, bool]:
+def scoped_item(
+    cards: CardStore,
+    card: Card,
+    item: WorkItem,
+    *,
+    repository_peers: Sequence[Card] = (),
+) -> tuple[WorkItem, bool]:
     """The card's view of ``item`` and whether it had to be filtered.
 
     The item is returned unchanged only when the key is exclusive to the card:
     every other claimant is in the card's verifiable repository AND the card has
     dispatch evidence for the key (a ref equal to it, or a match on one of its
-    events). Otherwise the view holds only the events the card owns.
+    events). Otherwise the view holds only the events the card owns. Repository
+    aggregates may also supply other live cards already verified in the same
+    repository, so each event those cards own contributes once.
     """
     repo_id = effective_repository_id(cards, card)
     others = other_claimants(cards, card, item.correlation_key)
     same_repository = all(repo_id is not None and other_repo == repo_id for _, other_repo in others)
-    has_evidence = any(
-        isinstance(entry, dict) and entry.get("ref") == item.correlation_key
-        for entry in (card.stage_runs or {}).values()
-    ) or any(matches_event(card, event) for event in item.timeline)
-    if same_repository and has_evidence:
+    candidates = (card, *repository_peers)
+    if same_repository and any(
+        any(
+            isinstance(entry, dict) and entry.get("ref") == item.correlation_key
+            for entry in (candidate.stage_runs or {}).values()
+        )
+        or any(matches_event(candidate, event) for event in item.timeline)
+        for candidate in candidates
+    ):
         return item, False
 
-    owned = [e for e in item.timeline if owns_event(card, e, others, repo_id)]
+    owned = [
+        event
+        for event in item.timeline
+        if any(owns_event(candidate, event, others, repo_id) for candidate in candidates)
+    ]
     times = [e.time for e in owned if e.time is not None]
     view = item.model_copy(
         update={

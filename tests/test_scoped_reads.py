@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from cards_harness import Upstream, build_client
-from cfactory import card_intake, card_scope, config, mcp
+from cfactory import api_deps, card_intake, card_scope, config, mcp
 from cfactory.audit import AuditStore
 from cfactory.auth import reset_keystore
 from cfactory.cards import Card, CardCreate, CardStore
@@ -50,7 +50,7 @@ def upstream():
 def client(cards, items, audit, upstream, monkeypatch):
     monkeypatch.setattr(card_intake, "get_settings", lambda: Settings(intake_project_id="proj-1"))
     # MCP resolves its own collaborators (no Depends), so patch the seams it calls.
-    monkeypatch.setattr(mcp, "cards_store_dep", lambda _tenant=None: cards)
+    monkeypatch.setattr(api_deps, "get_cards_store", lambda: cards)
     monkeypatch.setattr(mcp, "get_audit_store", lambda: audit)
     monkeypatch.setattr(mcp, "action_transport_dep", upstream.transport)
     monkeypatch.setattr(mcp, "get_store", lambda: items)
@@ -263,6 +263,23 @@ def test_same_ref_in_two_repositories_is_owned_by_nobody(cards, items):
         assert filtered is True
         assert view.timeline == []
         assert view.pfactory.status is None
+
+
+def test_retry_does_not_clear_a_cross_repository_claim(cards, items, client):
+    first, second = _two_claimants(cards)
+    previous = {"service": "aifactory", "ref": "af-a1", "run_id": "first"}
+    second = cards.update(second.card_key, {"stage_runs": {"code": previous}})
+    event = _event("before-retry", "aifactory", "a1")
+    item, _ = items.upsert_from_event(event)
+    assert card_scope.scoped_item(cards, first, item)[0].timeline == []
+
+    retried = card_intake._merge_run(previous, {**previous, "ref": "af-b1", "run_id": "retry"})
+    second = cards.update(second.card_key, {"stage_runs": {"code": retried}})
+
+    assert not card_scope.matches_event(second, event)
+    assert card_scope.scoped_item(cards, first, item)[0].timeline == []
+    _post(client, "after-retry", "aifactory", "a1")
+    assert _code_status(cards, first) == "dispatched"
 
 
 def test_soft_deleted_claimant_still_filters_the_survivor(cards, items):
@@ -724,10 +741,10 @@ def test_anomalies_and_rollups_exclude_the_other_repository(cards, items, client
     assert _mcp(client, "cfactory_get_rollups")["total_work_items"] == 2
 
 
-def test_scoped_reads_stay_inside_the_callers_tenant(cards, items, client, monkeypatch):
+@pytest.mark.parametrize("tool", ["workitem", "timeline", "anomalies", "rollups"])
+def test_scoped_reads_stay_inside_the_callers_tenant(cards, items, client, monkeypatch, tool):
     monkeypatch.setenv("CFACTORY_MULTI_TENANT", "true")
     config.reset_settings()
-    monkeypatch.setattr(mcp, "cards_store_dep", lambda tenant=None: cards.scoped(tenant or "a"))
     mine = cards.scoped("a")
     (one,) = _repos(mine, "acme/one")
     card = _card(
@@ -739,14 +756,31 @@ def test_scoped_reads_stay_inside_the_callers_tenant(cards, items, client, monke
     )
     items.scoped("b").upsert_from_event(_event("m8", "aifactory", "t1", status="failed"))
 
-    assert _mcp(
-        client, "cfactory_get_workitem", repository_id=one, card_key=card.card_key
-    ) == _miss(card.card_key, one)
-    assert _mcp(
-        client, "cfactory_get_timeline", repository_id=one, card_key=card.card_key
-    ) == _miss(card.card_key, one)
-    assert _mcp(client, "cfactory_get_anomalies", repository_id=one)["count"] == 0
-    assert _mcp(client, "cfactory_get_rollups", repository_id=one)["total_work_items"] == 0
+    name = f"cfactory_get_{tool}"
+    metric = {"anomalies": "count", "rollups": "total_work_items"}.get(tool)
+    if metric:
+        assert _mcp(client, name, repository_id=one)[metric] == 0
+    else:
+        assert _mcp(client, name, repository_id=one, card_key=card.card_key) == _miss(
+            card.card_key, one
+        )
+
+    own = _card(
+        mine,
+        "owned",
+        correlation_key="6",
+        repository_id=one,
+        stage_runs=_run("code", "aifactory", "t2"),
+    )
+    items.scoped("a").upsert_from_event(
+        _event("m11", "aifactory", "t2", correlation_key="6", status="failed")
+    )
+    if metric:
+        assert _mcp(client, name, repository_id=one)[metric] == 1
+    else:
+        assert (
+            _mcp(client, name, repository_id=one, card_key=own.card_key)["correlation_key"] == "6"
+        )
 
 
 def test_card_pinned_by_issue_ref_is_readable_only_under_that_repository(cards, items, client):
@@ -776,3 +810,30 @@ def test_two_cards_on_one_item_count_it_once(cards, items, client):
 
     assert _mcp(client, "cfactory_get_rollups", repository_id=one)["total_work_items"] == 1
     assert _mcp(client, "cfactory_get_anomalies", repository_id=one)["count"] == 1
+
+
+def test_repository_aggregates_combine_owned_events_on_a_shared_key(cards, items, client):
+    one, two = _repos(cards, "acme/one", "acme/two")
+    for repo, stage, service, ref in (
+        (one, "plan", "pfactory", "plan-own"),
+        (one, "test", "tfactory", "test-own"),
+        (one, "test", "tfactory", "test-own"),
+        (two, "code", "aifactory", "code-foreign"),
+    ):
+        _card(
+            cards,
+            ref,
+            correlation_key="5",
+            repository_id=repo,
+            stage_runs=_run(stage, service, ref),
+        )
+    items.upsert_from_event(_event("plan", "pfactory", "plan-own"))
+    items.upsert_from_event(_event("test", "tfactory", "test-own", minute=1, status="failed"))
+    items.upsert_from_event(_event("code", "aifactory", "code-foreign", minute=2, status="failed"))
+
+    rollup = _mcp(client, "cfactory_get_rollups", repository_id=one)
+    assert rollup["total_work_items"] == 1
+    assert rollup["total_events"] == 2
+    assert rollup["by_stage"] == {"plan": 1, "code": 0, "test": 1}
+    (failure,) = _mcp(client, "cfactory_get_anomalies", repository_id=one)["anomalies"]
+    assert failure["detail"] == "test stage status='failed'"

@@ -1466,19 +1466,21 @@ def _tool_get_timeline(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
 
 
 def _repository_views(args: dict[str, Any], ctx: ToolContext) -> list[WorkItem] | None:
-    """Every card's scoped view of its work item in one repository; None when unscoped."""
+    """One scoped view per joined work item in a repository, or None when unscoped."""
     if "repository_id" not in args:
         return None
     rid = _repository_id(args)
     store = _scoped_items(ctx)
-    views: dict[str, WorkItem] = {}  # one view per work item, however many cards join it
+    joined: dict[str, list[Card]] = {}
     for card in ctx.cards.joined_for_repository(rid, include_unassigned=True):
         if card.is_investigation or card_scope.effective_repository_id(ctx.cards, card) != rid:
             continue
-        item = store.get(card.correlation_key or "")
-        if item is not None and item.correlation_key not in views:
-            views[item.correlation_key] = card_scope.scoped_item(ctx.cards, card, item)[0]
-    return list(views.values())
+        joined.setdefault(card.correlation_key or "", []).append(card)
+    views = []
+    for key, (card, *peers) in joined.items():
+        if (item := store.get(key)) is not None:
+            views.append(card_scope.scoped_item(ctx.cards, card, item, repository_peers=peers)[0])
+    return views
 
 
 def _tool_get_rollups(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:

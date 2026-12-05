@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 585
 intent: intent/2026-12-05-585-durable-card-description.md
 ---

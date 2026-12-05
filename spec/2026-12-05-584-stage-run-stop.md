@@ -20,7 +20,8 @@ is removed, and an entry without them stays valid.
 | `run_id` | uuid4 string issued by CFactory, one per attempt |
 | `revision` | integer, 1 for a new attempt, +1 on every change to that entry |
 | `upstream_id` | the upstream's own `task_id` from the intake response, or null |
-| `repository_id` | id of the repository the card resolved to when the attempt was issued, or null |
+| `repository_id` | id of the repository the card resolved to when the attempt was queued, rewritten once with the dispatch-time value; null when the tenant has no repository rows |
+| `stop_relay_at` | time the last stop relay was reserved, on `stopping` entries |
 | `history` | up to 5 earlier attempts of this stage, newest first, each without its own `history` |
 
 `ref` keeps its meaning (the correlation key from `_upstream_key`).
@@ -35,10 +36,12 @@ A new attempt (a new `run_id`) is issued:
 
 `_send` writes the `run_id` on both its failed and its dispatched record.
 
-`repository_id` is fixed when the attempt is issued, through the same
-resolution dispatch uses (`CardStore.resolve_repository`: the card's own
-repository, else the one its issue lives in, else the tenant default). A
-later move of the card or change of the default does not alter it.
+`repository_id` comes from the resolution dispatch uses
+(`CardStore.resolve_repository`: the card's own repository, else the one its
+issue lives in, else the tenant default). `_send` writes it from the card it
+dispatches with, so a dispatched attempt names the repository its work was
+sent against; after that a move of the card or a change of the default does
+not alter it.
 
 ### D2. Two new states
 
@@ -92,7 +95,8 @@ instead of the copy the caller read. Inside that merge, per entry:
 
 Together these make a stale `_settle` or `_send` unable to overwrite a stop.
 When `_send` finds its record was dropped after the upstream accepted the
-dispatch, it answers `dispatched: false`, `ok: false`, reason `superseded`.
+dispatch (the stored entry is not its `run_id` in `dispatched`), it answers
+`dispatched: false`, `ok: false`, reason `superseded`.
 
 ### D4. Stop
 
@@ -107,8 +111,9 @@ dispatch, it answers `dispatched: false`, `ok: false`, reason `superseded`.
    | `revision` differs from `expected_revision` | refused `revision_mismatch` |
    | `done`, `failed`, `stopped` | refused `already_terminal` |
    | `queued` | write `stopped` (`detail: "stopped before dispatch"`), card `blocked`; outcome `stopped`, no relay |
-   | `dispatched` | write `stopping`; go to 2 |
-   | `stopping` | no write; go to 2 (a retry of the relay) |
+   | `dispatched` | write `stopping` and `stop_relay_at`; go to 2 |
+   | `stopping`, `stop_relay_at` less than 15 s ago | refused `stop_in_progress` |
+   | `stopping`, older | write a new `stop_relay_at`; go to 2 (a retry of the relay) |
    | anything else | refused `not_stoppable` |
 
    A refusal writes nothing and calls nothing.
@@ -120,12 +125,19 @@ dispatch, it answers `dispatched: false`, `ok: false`, reason `superseded`.
    | Upstream answer | Entry | Outcome, reason |
    | --------------- | ----- | --------------- |
    | success | `stopped`, card `blocked` | `stopped` |
-   | 404 (the task is not running) | `stopped`, `detail: "upstream_not_running"`, card `blocked` | `stopped`, `upstream_not_running` |
+   | 404 from `aifactory` (its check covers every replica and Job) | `stopped`, `detail: "upstream_not_running"`, card `blocked` | `stopped`, `upstream_not_running` |
+   | 404 from `tfactory` (its check covers one replica's process map only) | stays `stopping` | `stop_accepted`, `upstream_not_running` |
    | anything else, or no answer | stays `stopping` | `stop_accepted`, `upstream_unconfirmed` |
    | service is `pfactory` | stays `stopping`, no request | `stop_accepted`, `upstream_stop_unsupported` |
    | no `upstream_id` | stays `stopping`, no request | `stop_accepted`, `no_upstream_id` |
 
    The `stopped` write is itself guarded on `run_id` and `stopping`.
+
+   Every relay is reserved under the lock and bumps the revision, so two
+   callers cannot relay on the same revision, and the 15 s rule (longer than
+   `execute_action`'s 10 s timeout) keeps a retry from overlapping a relay
+   that is still in flight. That matters because AIFactory can hand a resumed
+   attempt the same task id.
 
 3. Answer `{repository_id, card_key, stage, run_id, revision, outcome,
    reason}` with the revision as stored after the call. Refusals are answers
@@ -133,10 +145,11 @@ dispatch, it answers `dispatched: false`, `ok: false`, reason `superseded`.
    identity back. An unknown card is the existing 404.
 
 `repository_id` is part of the identity: it must equal the `repository_id`
-recorded on the attempt (D1). For an attempt with none recorded it must equal
-what the card resolves to now. A mismatch is `run_not_found`. `run_id` and
-`expected_revision` are compared as given: a value of the wrong type or range
-simply does not match, on both surfaces.
+recorded on the attempt (D1), which can be null; both surfaces accept null. A
+mismatch is `run_not_found`. The comparison is type-strict in one shared
+place: `run_id` must be a `str`, `expected_revision` and a non-null
+`repository_id` must be exactly `int` (not `bool`, not `float`). Anything else
+does not match. The REST body uses strict field types as well.
 
 Approval: the person approves on the RFactory page (the issue's premise).
 CFactory's gate is the one the existing stage tools have: the write scope,
@@ -198,9 +211,18 @@ and `stageBlocker` in `cards.ts` mirrors `stage_stopping`. `openapi.yaml`'s
   early. Same weakness as today's `dispatched` settle; #583 owns the fix.
 - PFactory's `stop` can answer success with "Stop requested on the replica
   running it". That is recorded as `stopped` although it is a request.
-- `upstream_not_running` is recorded as `stopped`. If an upstream reports 404
-  for a task that is about to start, the task runs untracked; its events are
-  ignored by the stop guard.
+- AIFactory's `upstream_not_running` is recorded as `stopped`. If it reports
+  404 for a task that is about to start, the task runs untracked; its events
+  are ignored by the stop guard.
+- A TFactory run that answers 404 stays `stopping` until a terminal event
+  arrives. If none ever does, the stage stays `stopping` and plan/code/test/run
+  refuse it. There is no manual override in this issue.
+- A relay that outlives its 10 s client timeout upstream can still land after
+  a retry and a resume. The 15 s rule narrows this; it does not exclude it.
+- Resuming a stopped test stage sends the same `spec_id`, and TFactory's
+  ingest refuses an existing workspace with 409. The resume then records
+  `failed` (`dispatch failed: HTTP 409`), as a re-run of a failed test stage
+  already does today. A TFactory change, not part of this issue.
 - Every stage write now takes a row lock. On SQLite this is the database
   write lock, as for investigations.
 - Clients that enumerate stage statuses must accept two new values. The
@@ -223,8 +245,11 @@ New tests in `tests/test_card_stage_actions.py` with `tests/cards_harness.py`:
 - later queued stages are not dispatched by `apply_status` after a stop;
 - a late completion event does not settle a stopped run, and does not mark
   the card `done`;
-- an unconfirmed relay leaves `stopping`, a retry confirms it, and a terminal
-  event resolves it;
+- an unconfirmed relay leaves `stopping`, an immediate retry is refused
+  `stop_in_progress`, a later retry confirms it, and a terminal event
+  resolves it;
+- a `bool`, `float` or numeric-string `expected_revision` stops nothing, over
+  both surfaces;
 - read by identity returns `stopped` after a resume started a newer run;
 - `cfactory_run_card` after a stop creates a new `run_id` and skips `done`
   stages;

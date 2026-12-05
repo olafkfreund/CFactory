@@ -54,7 +54,9 @@ this plan does not name.
 keys: `run_id` (uuid4 string, one per attempt), `revision` (int, 1 for a new
 attempt, +1 on every change to that entry), `upstream_id` (the intake
 response's `task_id`, or null), `repository_id` (id of the repository the
-card resolved to when the attempt was issued, or null; never rewritten) and
+card resolved to when the attempt was queued, rewritten once by `_send` with
+the dispatch-time value; null when the tenant has no repository rows),
+`stop_relay_at` (ISO time the last stop relay was reserved) and
 `history` (at most 5 earlier attempts, newest first, each without its own
 `history`). `ref` is unchanged. Entries
 without `run_id` stay valid and still settle. No migration.
@@ -80,14 +82,15 @@ sets `stopping`/`stopped`.
 
 | Stored entry | Result |
 | ------------ | ------ |
-| `repository_id` is not the one recorded on the attempt (when none is recorded: not what the card resolves to now) | refused `run_not_found` |
+| `repository_id` is not the one recorded on the attempt (null matches null) | refused `run_not_found` |
 | `run_id` not current and not in `history`, or the entry has no `run_id` | refused `run_not_found` |
 | `run_id` only in `history` | refused `already_terminal` |
 | `revision` differs from `expected_revision` | refused `revision_mismatch` |
 | `done`, `failed`, `stopped` | refused `already_terminal` |
 | `queued` | `stopped`, `detail: "stopped before dispatch"`, card `blocked`; outcome `stopped`; no relay |
-| `dispatched` | `stopping`; relay |
-| `stopping` | no write; relay again |
+| `dispatched` | `stopping`, `stop_relay_at` = now; relay |
+| `stopping`, `stop_relay_at` less than 15 s ago | refused `stop_in_progress` |
+| `stopping`, older or absent | `stop_relay_at` = now (revision rises); relay again |
 | anything else | refused `not_stoppable` |
 
 Relay: `POST /api/tasks/{upstream_id}/stop` on the entry's `service`,
@@ -96,7 +99,8 @@ through `execute_action`.
 | Upstream answer | Entry | Outcome, reason |
 | --------------- | ----- | --------------- |
 | `ok` | `stopped`, card `blocked` | `stopped`, null |
-| status 404 | `stopped`, `detail: "upstream_not_running"`, card `blocked` | `stopped`, `upstream_not_running` |
+| status 404, service `aifactory` | `stopped`, `detail: "upstream_not_running"`, card `blocked` | `stopped`, `upstream_not_running` |
+| status 404, service `tfactory` | stays `stopping` | `stop_accepted`, `upstream_not_running` |
 | anything else | stays `stopping` | `stop_accepted`, `upstream_unconfirmed` |
 | service `pfactory` | stays `stopping`, no request | `stop_accepted`, `upstream_stop_unsupported` |
 | no `upstream_id` | stays `stopping`, no request | `stop_accepted`, `no_upstream_id` |
@@ -104,8 +108,10 @@ through `execute_action`.
 Answer: `{repository_id, card_key, stage, run_id, revision, outcome, reason}`,
 `revision` as stored after the call (the caller's `expected_revision` on a
 refusal). A refusal is an HTTP 200 answer, writes nothing, calls nothing and
-is not audited. `run_id` and `expected_revision` are compared as given: a
-wrong type or range does not match, on both surfaces. The gate is the write
+is not audited. The identity check is type-strict in one shared place:
+`run_id` must be a `str`; `expected_revision` and a non-null `repository_id`
+must be exactly `int` (`type(x) is int`, so not `bool` or `float`). Anything
+else does not match. The gate is the write
 scope plus the audit entry, as for the existing stage tools; the person's
 approval is taken on the RFactory page.
 
@@ -116,8 +122,9 @@ otherwise leaves `stopping`/`stopped` alone.
 `_advance` dispatches nothing while any stage is `stopping` or `stopped`.
 `apply_status` does not map the work item's status onto the card while any
 stage is `stopping` or `stopped`, checked in the same locked call that writes
-the status. A `_send` whose record was dropped answers `dispatched: false`,
-`ok: false`, reason `superseded`. `refuse_reason` (that stage) and
+the status. A `_send` whose record was dropped (after its write the stored
+entry is not its `run_id` with status `dispatched`) answers
+`dispatched: false`, `ok: false`, reason `superseded`. `refuse_reason` (that stage) and
 `start_sequence` (any stage) refuse with `stage_stopping`. `dispatch_card`
 treats `stopping` like `dispatched`. `stopped` is not `done`: the existing
 tools start a new attempt and skip `done` stages.
@@ -138,7 +145,9 @@ revision, status, service, dispatched_at, detail, current}`. No match:
 repository (#583). A dispatch reservation taken before the upstream call
 (#617): until then a dispatch that read the card before a stop still reaches
 the upstream; its record is dropped and the stop stands, but that upstream
-task is not tracked. A PFactory stop
+task is not tracked. Re-ingesting a stopped test stage in TFactory (same
+`spec_id`, existing workspace, 409). A manual override for a run that stays
+`stopping`. A PFactory stop
 route for plan sessions. CSS for the two new chips.
 
 ## Steps
@@ -176,8 +185,9 @@ route for plan sessions. CSS for the two new chips.
      `store.update_stage_runs(card.card_key, mutate)` where `mutate` merges
      `updates` into the row's runs with the four merge rules above and
      returns `(runs, card_fields)`. The stale-writer rule compares the row's
-     `run_id` for the stage with `_runs(card)[stage].get("run_id")` from the
-     `card` argument, so no caller passes anything new. Put the per-entry merge in a small helper
+     `run_id` for the stage with `_runs(card).get(stage, {}).get("run_id")`
+     from the `card` argument (the stage may have no entry yet), so no caller
+     passes anything new. Put the per-entry merge in a small helper
      `_merge_run(stored, fields) -> dict | None` (`None` = dropped by the stop
      guard). When every update is dropped and there are no `card_fields`,
      return `None`. When updates are dropped, drop `card_fields` too (a stale
@@ -189,10 +199,11 @@ route for plan sessions. CSS for the two new chips.
      Add `"run_id": run_id` to both the failed (:568) and the dispatched
      (:588-596) record, and `"upstream_id"` to the dispatched one:
      `str(body["task_id"])` when the response body is a dict with a truthy
-     `task_id`, else `None`. When `run_id` is newly issued here, also add
-     `"repository_id": store.repository_id_for_card(card)`. After the
-     dispatched write, if the returned card's entry does not carry this
-     `run_id` (the write was dropped), return `{"dispatched": False, "ok":
+     `task_id`, else `None`. Add
+     `"repository_id": store.repository_id_for_card(card)` to both records
+     (the dispatch-time value, also when the run was queued earlier). After
+     the dispatched write, if the returned card's entry is not this `run_id`
+     with status `DISPATCHED` (the write was dropped), return `{"dispatched": False, "ok":
      False, "stage": ..., "target_service": ..., "reason": "superseded: the
      stage changed while it was being dispatched"}` instead of the success
      shape.
@@ -208,9 +219,13 @@ route for plan sessions. CSS for the two new chips.
    `_write_runs` call given a stale `Card` (read before another attempt
    replaced the entry) changes nothing; a `_send` given a card read before the
    stage was queued and stopped leaves the entry `stopped` and answers
-   `superseded` (interleave by calling `card_intake` functions directly with
-   the earlier `cards.get(...)` result); the recorded `repository_id` stays
-   the same after the card's `repository_id` is changed; an entry written
+   `superseded`, and so does a `_send` given a card read while the stage was
+   already `queued` (same `run_id`) when the stop lands before its write
+   (interleave by calling `card_intake` functions directly with the earlier
+   `cards.get(...)` result); a card whose `repository_id` is changed between
+   queue and dispatch records the dispatch-time id, and a later change does
+   not alter a dispatched entry; on a tenant with no repository rows the
+   entry's `repository_id` is null; an entry written
    directly with `cards.update` without `run_id` still settles to `done` on
    `complete(...)`. Then `just test tests/test_card_stage_actions.py
    tests/test_card_intake.py` (or the intake test file that exists) → pass.
@@ -267,23 +282,37 @@ route for plan sessions. CSS for the two new chips.
      is a `mutate` closure passed to `store.update_stage_runs` that applies
      the reserve table to the row's current entry and records its verdict in a
      local. The repository row of the table is checked there too, against the
-     entry's `repository_id`, or `store.repository_id_for_card(card)` when the
-     entry has none. Compare `run_id` and `expected_revision` with `==` and no
-     coercion. The relay builds
+     entry's `repository_id` only (no fallback to the card). Put the identity
+     comparison in one helper, `_same_identity(entry, repository_id, run_id)`,
+     with the type rules above (`type(x) is int`, `isinstance(run_id, str)`),
+     and use it from `find_run` as well. `stop_relay_at` is
+     `datetime.now(UTC).isoformat()`; the 15 s rule is a module constant
+     `_STOP_RELAY_GRACE_S = 15` with a comment that it must exceed
+     `execute_action`'s 10 s timeout. The 404 rule is a module constant
+     `_NOT_RUNNING_MEANS_STOPPED = {Service.AIFACTORY.value}` with the reason
+     in a comment. The relay builds
      `PreparedAction(kind="stop_stage", correlation_key=card.correlation_key or card.card_key, target_service=<entry service>, method="POST", endpoint=STOP_TASK_ENDPOINT.format(task_id=quote(upstream_id, safe=":")), rationale=...)`
-     and calls `execute_action`. The final `stopped` write goes through
-     `_write_runs` (the stop guard lets a `stopped` update through) inside a
-     `mutate` that first re-checks `run_id` and `status == STOPPING`.
+     and calls `execute_action`. The final `stopped` write is ONE
+     `store.update_stage_runs` call whose `mutate` re-checks `run_id` and
+     `status == STOPPING` on the row and merges with `_merge_run` directly.
+     Never call `_write_runs` or any other store method from inside a
+     `mutate`: the outer transaction already holds the lock.
    → verify by new tests: stop of a dispatched code run → outcome `stopped`,
    `upstream.paths` contains `/api/tasks/task-7/stop` exactly once, entry
    `stopped`, card `blocked`; wrong `run_id`, stale `expected_revision` →
    `refused` with the right reason, `upstream.paths` unchanged and
    `cards.get(...)` equal to before; a queued run → `stopped`, no stop path
    called; `upstream.fail_at("/api/tasks/task-7/stop")` → `stop_accepted`
-   `upstream_unconfirmed`, entry `stopping`, then with the override removed a
-   second stop with the new revision → `stopped`; an override of
-   `(404, {"detail": "Task is not running"})` → `stopped`
-   `upstream_not_running`; a dispatched plan run → `stop_accepted`
+   `upstream_unconfirmed`, entry `stopping`; an immediate second stop with the
+   new revision → `refused` `stop_in_progress`, no request; after
+   `stop_relay_at` is aged past 15 s (rewrite the entry through the store) and
+   the override removed, a stop with the current revision → `stopped`, and a
+   second caller reusing that same revision → `revision_mismatch`; an
+   override of `(404, {"detail": "Task is not running"})` on a code run →
+   `stopped` `upstream_not_running`, on a test run → `stop_accepted`
+   `upstream_not_running` with the entry `stopping`; `expected_revision`
+   given as `True`, `1.0` or `"1"` to `stop_stage` → `refused`, no request; a
+   dispatched plan run → `stop_accepted`
    `upstream_stop_unsupported`, no request; a dispatched code run whose
    intake answer had no `task_id` (override `CODE_DOOR` with
    `{"spec_id": "003-x", "correlation_key": "o/r#42"}`) → `stop_accepted`
@@ -318,16 +347,20 @@ route for plan sessions. CSS for the two new chips.
      status_code or 0>, ok=<relay is None or relay["ok"]>)`.
    - `routes_cards.py`, after `run_card` (:375-384): the two routes of the
      table. The stop body is a small pydantic model with `repository_id: int`,
-     `stage: str`, `run_id: str`, `expected_revision: int`. Reuse
+     `stage: str`, `run_id: StrictStr`, `expected_revision: StrictInt`, and
+     `repository_id: StrictInt | None` (required, nullable). Reuse
      `StageActionDeps` for the stop; the read needs only the store and
      `require_scope("read")` (copy the dependencies of `get_card` :212-221).
      Map errors as `_stage_action` does (:70-87); unknown stage is 422.
    - `mcp.py`: tool schemas after `cfactory_run_card` (:423-440), both
-     requiring every argument (`repository_id` uses `_REPOSITORY_ID_PROP`,
-     `expected_revision` is `{"type": "integer"}` with no minimum, matching
-     the REST body); `TOOL_SCOPES` (:1141-1145):
-     stop `WRITE`, read `READ`; handlers in `_TOOL_HANDLERS` (:1671-1674),
-     using `_repository_id(args)` (:1446) for the id.
+     requiring every argument (`repository_id` is
+     `{"type": ["integer", "null"]}`, `expected_revision` is
+     `{"type": "integer"}` with no minimum); the handlers pass the raw
+     argument values through, without `_repository_id(args)`, so the shared
+     strict check decides; `TOOL_SCOPES` (:1141-1145):
+     stop `WRITE`, read `READ`; handlers in `_TOOL_HANDLERS` (:1671-1674).
+     The GET route takes `repository_id` as an optional integer query
+     parameter; absent means null.
    - `tests/test_board_parity.py` :95-98: two `BoardOperation` lines.
      `tests/test_mcp.py` :114-123 and `tests/test_mcp_board_tools.py` :61-65:
      add the tool names where those lists enumerate tools (the stop to the
@@ -336,7 +369,9 @@ route for plan sessions. CSS for the two new chips.
    payload as over REST, including the read of a stopped attempt through the
    GET route and the MCP tool after `run` started a newer one (`current` is
    false); a wrong `repository_id` is `run_not_found` on both;
-   `expected_revision` 0 is `revision_mismatch` on both;
+   `expected_revision` 0 is `revision_mismatch` on both; `true`, `1.0` and
+   `"1"` as `expected_revision` stop nothing on either surface (MCP: refused;
+   REST: 422) and send no request;
    a stop writes one audit entry of kind `stop_card_stage` and a refusal
    writes none. Then `just test tests/test_board_parity.py tests/test_mcp.py
    tests/test_mcp_board_tools.py tests/test_card_stage_actions.py` → pass.
@@ -375,6 +410,10 @@ route for plan sessions. CSS for the two new chips.
 1. Tell RFactory#28 the tool names, the answer shape and the reason codes.
 2. Open a PFactory issue for a plan-session stop route if the owner wants
    `stopped` for a running plan stage before the session ends.
+3. Open a TFactory issue: `POST /api/tasks/{id}/stop` answers 404 while the
+   ingest planner is still running, and `/api/specs/ingest` answers 409 for a
+   stopped spec's existing workspace, so a stopped test stage cannot be
+   confirmed by the relay or resumed until TFactory changes.
 
 ## Tests
 
@@ -428,6 +467,33 @@ and TFactory (`apps/web-server/server/routes/execution.py`), answers 404
 `Task is not running` and `{"success": true, ...}`; PFactory plan sessions
 have approve, reject and process only. Only the current attempt is ever
 relayed, so a reused upstream `task_id` cannot reach an older attempt.
+
+Round 2 (same command, fixes of round 1 confirmed for findings 3 and 5):
+NOT READY, 7 findings. This was the last round; the fixes below were not
+re-reviewed.
+
+1. Blocker, an in-flight stop retry can reach a newer run that reuses the
+   task id: CONFIRMED, narrowed. Every relay is reserved under the lock with
+   `stop_relay_at` and a revision bump, and a retry within 15 s is refused
+   `stop_in_progress`. A relay that the upstream processes after the 10 s
+   client timeout is a remaining risk (spec, Risks).
+2. Blocker, the final write would call `_write_runs` inside a locked
+   `mutate`: CONFIRMED, fixed in step 4.
+3. High, a dropped dispatch record with the same `run_id` still reports
+   success: CONFIRMED, fixed. `_send` checks `run_id` and `dispatched`; the
+   stale check tolerates a missing entry; test added.
+4. High, queue-time repository can differ from the dispatch target, and a
+   null repository cannot be named: CONFIRMED, fixed. `_send` records the
+   dispatch-time id; `repository_id` is nullable on both surfaces; no
+   fallback to the card snapshot.
+5. High, TFactory's 404 does not prove the run stopped: CONFIRMED, fixed.
+   Only AIFactory's 404 is `stopped`; TFactory's leaves `stopping`.
+6. High, a stopped test stage cannot be re-ingested by TFactory (409):
+   CONFIRMED, deferred. Upstream behaviour that a re-run of a failed test
+   stage already meets today; listed under Out of scope and Post-merge 3.
+7. High, wrong-type revisions (`True`, `1.0`) compare equal to 1: CONFIRMED,
+   fixed. One shared type-strict check, strict REST fields, tests on both
+   surfaces.
 
 ## Deviations
 

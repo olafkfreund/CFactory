@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 584
 intent: intent/2026-12-05-584-stage-run-stop.md
 ---

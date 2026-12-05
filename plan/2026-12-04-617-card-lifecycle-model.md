@@ -1,5 +1,7 @@
 ---
-status: draft
+status: approved
+approved_digest: fd577961dad3b760
+spec_digest: f8b77f897f4466c0
 issue: 617
 spec: spec/2026-12-04-617-card-lifecycle-model.md
 tiers:

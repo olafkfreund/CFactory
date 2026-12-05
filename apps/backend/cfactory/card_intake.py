@@ -1256,6 +1256,8 @@ def _card_for_event(cards: CardStore, key: str, event: CompletionEvent | None) -
     if not live:
         return None
     every = card_scope.claimants(cards, key)
+    # The two reads are separate queries: a card re-keyed between them is still judged.
+    every += [c for c in live if c.card_key not in {e.card_key for e in every}]
     repos = {c.card_key: card_scope.effective_repository_id(cards, c) for c in every}
     if event is not None and any(card_scope.matches_event(c, event) for c in live):
         for card in live:

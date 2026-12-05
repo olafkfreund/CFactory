@@ -216,12 +216,15 @@ def _attempt(task_id: str, events: list[CompletionEvent], state: ServiceState) -
 
     own_slice = state.task_id == task_id
     extra = state.extra if own_slice and isinstance(state.extra, dict) else {}
-    verification = newest_with("verification") or (
-        extra.get("verification") if isinstance(extra.get("verification"), dict) else None
-    )
-    review = newest_with("review") or (
-        extra.get("review") if isinstance(extra.get("review"), dict) else None
-    )
+
+    def block(field: str) -> dict[str, Any] | None:
+        found = newest_with(field)  # an empty block on an event still wins over the slice
+        if found is not None:
+            return found
+        stored = extra.get(field)
+        return stored if isinstance(stored, dict) else None
+
+    verification, review = block("verification"), block("review")
     correlation = newest_with("correlation") or {}
     branch = correlation.get("branch")
     pr = correlation.get("pr_number")

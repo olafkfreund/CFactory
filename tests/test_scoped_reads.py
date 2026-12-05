@@ -564,6 +564,17 @@ def test_attempt_plan_findings_and_pending_approval(items):
     assert attempt.approval_pending is True
 
 
+def test_an_empty_review_on_an_event_beats_the_slice(items):
+    items.upsert_from_event(
+        _event("a6", "pfactory", "p-2", review={"lenses": [{"findings": [{}]}]})
+    )
+    item, _ = items.upsert_from_event(_event("a7", "pfactory", "p-2", minute=1, review={}))
+
+    (attempt,) = card_scope.attempts(item)["plan"]
+
+    assert attempt.plan_findings == []
+
+
 def test_attempt_ignores_malformed_blocks(items):
     item, _ = items.upsert_from_event(
         _event("a4", "aifactory", "c-1", correlation={"branch": [], "pr_number": {}})
@@ -586,10 +597,10 @@ def test_scalar_code_event_with_a_worker_appears_as_an_attempt(items):
 # ── step 6: scoped reads over MCP ─────────────────────────────────────────────
 
 
-def _mcp(client, name: str, **arguments) -> dict:
+def _mcp(client, name: str, tenant: str = "a", **arguments) -> dict:
     resp = client.post(
         "/mcp",
-        headers={"Authorization": "Bearer scoped-secret"},
+        headers={"Authorization": "Bearer scoped-secret", "X-Tenant-Id": tenant},
         json={
             "jsonrpc": "2.0",
             "id": 1,
@@ -716,7 +727,7 @@ def test_anomalies_and_rollups_exclude_the_other_repository(cards, items, client
 def test_scoped_reads_stay_inside_the_callers_tenant(cards, items, client, monkeypatch):
     monkeypatch.setenv("CFACTORY_MULTI_TENANT", "true")
     config.reset_settings()
-    monkeypatch.setattr(mcp, "cards_store_dep", lambda _tenant=None: cards.scoped("a"))
+    monkeypatch.setattr(mcp, "cards_store_dep", lambda tenant=None: cards.scoped(tenant or "a"))
     mine = cards.scoped("a")
     (one,) = _repos(mine, "acme/one")
     card = _card(
@@ -736,3 +747,16 @@ def test_scoped_reads_stay_inside_the_callers_tenant(cards, items, client, monke
     ) == _miss(card.card_key, one)
     assert _mcp(client, "cfactory_get_anomalies", repository_id=one)["count"] == 0
     assert _mcp(client, "cfactory_get_rollups", repository_id=one)["total_work_items"] == 0
+
+
+def test_card_pinned_by_issue_ref_is_readable_only_under_that_repository(cards, items, client):
+    one, two = _repos(cards, "acme/one", "acme/two")
+    card = _card(cards, "by ref", correlation_key="5", issue_ref="acme/two#7")
+    items.upsert_from_event(_event("m9", "aifactory", "5"))
+
+    assert _mcp(
+        client, "cfactory_get_workitem", repository_id=one, card_key=card.card_key
+    ) == _miss(card.card_key, one)
+    assert _mcp(client, "cfactory_get_workitem", repository_id=two, card_key=card.card_key)[
+        "card_key"
+    ]

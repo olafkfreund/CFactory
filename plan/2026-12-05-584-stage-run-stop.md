@@ -525,6 +525,20 @@ Implementation (steps 1-6, one session):
    stage (plan) while the code completion is handled; `stage_stopping` is
    asserted for `plan` and `run`.
 
+From the diff review (details under Review triage):
+
+8. The stale-writer rule compares `revision` as well as `run_id`; while any
+   stage is `stopping`/`stopped` a stage write can set the card status only
+   to `blocked`; `start_sequence` writes its queue records all or nothing and
+   answers `superseded` (409) when the card changed under it.
+9. No new attempt starts while a stop relay may be in flight: while
+   `stopping`, and for 15 s after `stop_relay_at` once `stopped`
+   (`stage_stopping`). The plan let a `stopped` stage restart at once.
+10. `_settle` decides on the row's current records inside the locked call
+    instead of on the card it was given.
+11. The MCP handlers pass `""` for an omitted `repository_id`, so it matches
+    nothing instead of matching null.
+
 The three Draft review findings left open:
 
 - Round 1 finding 1 (no approval gate enforced by CFactory): not changed.
@@ -574,3 +588,21 @@ Codex diff review, round 1 (2026-12-05): NOT READY, 4 findings.
    the Draft review.
 4. An omitted MCP `repository_id` was read as null: CONFIRMED, fixed. The
    handlers pass a value that matches nothing. Test added.
+
+Codex diff review, round 2 (2026-12-05): NOT READY, 3 findings; round 1
+fixes 1, 2 and 4 confirmed.
+
+1. Blocker, a reserved stop can reach a replacement run before any timeout (a
+   completion settles the old run and a new attempt reuses the task id before
+   the relay is sent): CONFIRMED, fixed. No new attempt starts while a relay
+   may be in flight: while `stopping`, and for 15 s after `stop_relay_at` once
+   `stopped`. Enforced in the locked merge (`_merge_run`), and answered up
+   front as `stage_stopping` by plan/code/test/run. Deviation from the plan
+   (a `stopped` stage could be restarted at once; a `stopping` entry yielded
+   to a new `run_id`). A stop of a queued run sends no relay and is not held.
+   Test added.
+2. High, a terminal event that read the card before the stop was reserved
+   left the run `stopping` for good: CONFIRMED, fixed. `_settle` decides on
+   the row's current records inside the locked call. Test added.
+3. High, a `superseded` sequence start still committed its other queue
+   writes: CONFIRMED, fixed. The queue write is all or nothing. Test extended.

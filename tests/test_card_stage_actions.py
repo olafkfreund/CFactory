@@ -565,6 +565,12 @@ def call_mcp(client, name: str, arguments: dict) -> dict:
     return json.loads(resp.json()["result"]["content"][0]["text"])
 
 
+def _relay_done(cards, card_key: str, stage: str = "code") -> None:
+    """Age the last stop relay past the grace period, as waiting 15 s would."""
+    aged = {**_entry(cards, card_key, stage), "stop_relay_at": "2020-01-01T00:00:00+00:00"}
+    cards.update(card_key, {"stage_runs": {**cards.get(card_key).stage_runs, stage: aged}})
+
+
 def _coded(client, cards, **card) -> tuple[str, dict]:
     """A card whose code stage is dispatched, and that entry."""
     key = _card(client, **card)["card_key"]
@@ -928,6 +934,10 @@ def test_a_stopped_attempt_stays_readable_after_a_newer_one(client, cards, upstr
     is still readable by its identity over both surfaces."""
     key, entry = _coded(client, cards)
     stopped = stop(client, key, entry)
+    # While the relay may still be on its way, no new attempt can reuse the task id.
+    assert act(client, key, "run").json()["detail"]["reason"] == "stage_stopping"
+    assert act(client, key, "code").json()["detail"]["reason"] == "stage_stopping"
+    _relay_done(cards, key)
     act(client, key, "run")
     newer = _entry(cards, key)
     assert newer["run_id"] != entry["run_id"]
@@ -1002,8 +1012,11 @@ def test_a_sequence_started_from_a_card_read_before_a_stop_dispatches_nothing(
 
     assert result["refused"] == "superseded"
     assert upstream.paths == calls
-    assert _entry(cards, key)["status"] == "stopped"
-    assert cards.get(key).status == "blocked"
+    after = cards.get(key)
+    assert after.stage_runs["code"]["status"] == "stopped"
+    assert after.stage_runs["plan"] == stale.stage_runs["plan"], "all or nothing"
+    assert after.stage_runs["test"] == stale.stage_runs["test"]
+    assert after.status == "blocked"
 
 
 def test_another_stages_write_cannot_unblock_a_stopped_card(client, cards):
@@ -1031,3 +1044,21 @@ def test_mcp_does_not_read_a_missing_repository_id_as_null(client, cards, upstre
 
     assert (answer["outcome"], answer["reason"]) == ("refused", "run_not_found")
     assert upstream.paths == calls
+
+
+def test_a_completion_that_read_the_card_before_a_stop_still_settles_it(client, cards):
+    """Diff review round 2: the event is not delivered twice, so a stop reserved
+    after the handler read the card must not leave the run `stopping` for good."""
+    key = _card(client, tier="hard")["card_key"]
+    act(client, key, "plan")
+    before_stop = cards.get(key)
+    stop(client, key, before_stop.stage_runs["plan"], "plan")  # plan: stays stopping
+    item = type("Item", (), {})()
+    for service in ("pfactory", "aifactory", "tfactory"):
+        setattr(item, service, type("Slice", (), {"status": None})())
+    item.pfactory.status = "completed"
+
+    card_intake._settle(cards, before_stop, item)
+
+    assert _entry(cards, key, "plan")["status"] == "stopped"
+    assert cards.get(key).status == "blocked"

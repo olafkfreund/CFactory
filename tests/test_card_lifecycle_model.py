@@ -11,6 +11,7 @@ recorded result.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -21,7 +22,9 @@ from pathlib import Path
 import factory_cli.model_checker as engine
 import model_check_cfactory_card as runner
 import pytest
+import yaml
 from cfactory import card_intake
+from factory_cli.model_report import BY_ID
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = "scripts/model_check_cfactory_card.py"
@@ -308,3 +311,137 @@ def test_the_report_states_its_fairness_assumption() -> None:
     assert report["fairness"] == runner.FAIRNESS
     assert "weak fairness per stage" in runner.FAIRNESS
     assert "nothing is assumed about when a queued stage is dispatched" in runner.FAIRNESS
+
+
+# -- step 4: the hosted evidence check reads Git and never runs the model ------
+
+GATE = "Card model evidence is current (reads Git, runs no model)"
+ZERO = "0" * 40
+COVERED = "apps/backend/cfactory/card_intake.py"
+PIN = "scripts/models/requirements-model-check.txt"
+
+
+def _git(repo: Path, *args: str) -> str:
+    identity = ("-c", "user.name=model", "-c", "user.email=model@example.invalid")
+    result = subprocess.run(  # noqa: S603 - fixed git commands in a temporary repository
+        ["git", "-C", str(repo), *identity, "-c", "commit.gpgsign=false", *args],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def _commit(repo: Path, path: str, text: str) -> str:
+    with (repo / path).open("a") as handle:
+        handle.write(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", f"touch {path}")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def evidence(tmp_path: Path) -> tuple[Path, str]:
+    """A new repository with this checkout's model, covered source and evidence."""
+    repo = tmp_path / "repo"
+    for name in (*BY_ID["model-cfactory-card-lifecycle"].required_coverage, "verify"):
+        source, target = REPO / name, repo / name
+        if source.is_dir():
+            shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(source, target)
+    _git(repo, "init", "-q")
+    return repo, _commit(repo, "README.md", "evidence fixture\n")
+
+
+def _gate(repo: Path, event: str, head: str, base: str = "") -> subprocess.CompletedProcess[str]:
+    """Run the workflow step's own script, as the Backend pytest job does."""
+    workflow = yaml.safe_load((REPO / ".github/workflows/test.yml").read_text())
+    step = next(s for s in workflow["jobs"]["backend"]["steps"] if s.get("name") == GATE)
+    assert set(step["env"]) == {"EVENT_NAME", "BASE_SHA", "HEAD_SHA"}
+    env = {
+        "PATH": os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]),
+        "HOME": str(repo.parent),
+        "EVENT_NAME": event,
+        "BASE_SHA": base,
+        "HEAD_SHA": head,
+    }
+    return subprocess.run(  # noqa: S603 - the repository's own workflow step
+        ["bash", "-c", step["run"]],  # noqa: S607
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def test_gate_passes_current_evidence_without_a_comparison(evidence: tuple[Path, str]) -> None:
+    repo, head = evidence
+    # A dirty covered file is not an input: only the head commit is read.
+    (repo / COVERED).write_text("raise SystemExit('never imported')\n")
+    for base in ("", ZERO, "f" * 40):  # no predecessor, a new ref, one that is not in history
+        result = _gate(repo, "push", head, base)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "holds" in result.stdout
+        assert "no base comparison" in result.stdout
+
+
+def test_gate_reports_stale_evidence_from_git_objects(evidence: tuple[Path, str]) -> None:
+    repo, first = evidence
+    original = (repo / COVERED).read_text()
+    head = _commit(repo, COVERED, "# covered change with no new evidence\n")
+    (repo / COVERED).write_text(original)  # the working file looks current again
+    for base in (first, ""):  # with and without a comparison
+        result = _gate(repo, "push", head, base)
+        assert result.returncode == 1
+        assert "model-cfactory-card-lifecycle: stale" in result.stdout + result.stderr
+
+
+def test_gate_compares_a_pull_request_base_and_head(evidence: tuple[Path, str]) -> None:
+    repo, base = evidence
+    head = _commit(repo, "README.md", "an unrelated change\n")
+    result = _gate(repo, "pull_request", head, base)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Verification ledger passed" in result.stdout
+
+
+@pytest.mark.parametrize(("base", "head"), [("", None), ("f" * 40, None), (None, "f" * 40)])
+def test_gate_refuses_an_unresolved_pull_request_commit(
+    evidence: tuple[Path, str], base: str | None, head: str | None
+) -> None:
+    repo, commit = evidence
+    result = _gate(repo, "pull_request", head or commit, commit if base is None else base)
+    assert result.returncode == 1
+    assert "cannot resolve the pull request base or head" in result.stdout
+
+
+def test_gate_refuses_a_working_tree_pin_that_differs_from_the_head(
+    evidence: tuple[Path, str],
+) -> None:
+    repo, head = evidence
+    (repo / PIN).write_text("factory-cli\n")
+    result = _gate(repo, "pull_request", head, head)
+    assert result.returncode == 1
+    assert "Update the branch" in result.stdout
+
+
+def test_gate_skips_the_comparison_for_an_unrelated_predecessor(
+    evidence: tuple[Path, str],
+) -> None:
+    repo, head = evidence
+    tree = _git(repo, "hash-object", "-t", "tree", "/dev/null")
+    orphan = _git(repo, "commit-tree", tree, "-m", "unrelated history")
+    result = _gate(repo, "push", head, orphan)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "no base comparison" in result.stdout
+
+
+def test_gate_refuses_a_checkout_that_is_not_the_event_head(evidence: tuple[Path, str]) -> None:
+    repo, first = evidence
+    _commit(repo, "README.md", "a later commit\n")
+    result = _gate(repo, "push", first)
+    assert result.returncode == 1
+    assert "not the event head" in result.stdout

@@ -44,7 +44,7 @@ from .card_intake import (
 from .cards import Card, CardCreate, CardList, CardStore, CardUpdate
 from .config import Settings, get_settings
 from .github_sync import (
-    DescriptionNotSavedError,
+    DescriptionNotSavedError as DescriptionNotSavedError,  # noqa: PLC0414 — explicit re-export
     issue_sync_on,
     maybe_push_description,
     maybe_sync,

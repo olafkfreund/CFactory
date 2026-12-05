@@ -286,7 +286,7 @@ def maybe_push_description(  # noqa: PLR0913 — the same keyword-only seams as 
             )
         # shortcut: no conditional update on GitHub/GitLab issues, an edit between the
         # fetch and the write is overwritten; upgrade when a host offers If-Match.
-        saved = run_sync(update_issue_body(provider, ref.number, want))
+        saved = run_sync(update_issue_body(provider, ref.number, want, snapshot=issue))
     except DescriptionNotSavedError:
         raise
     except Exception as exc:  # noqa: BLE001 — third-party provider code sits behind

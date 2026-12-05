@@ -383,14 +383,16 @@ class HttpGitHubProvider:
             resp.raise_for_status()
             return self._parse_issue(resp.json())
 
-    async def update_issue_body(self, number: IssueRef, body: str) -> IssueData:
-        """Replace the issue's whole body (CFactory#585). The caller checks first."""
+    async def update_issue_body(
+        self, number: IssueRef, body: str, *, snapshot: IssueData | None = None
+    ) -> IssueData:
+        """Replace an issue body, reusing the caller's snapshot when provided."""
+        if snapshot is None:
+            snapshot = await self.fetch_issue(number)
+        if "pull_request" in snapshot.raw_data:  # the issues endpoint would edit the PR
+            raise ValueError("refusing to rewrite a pull request body")
         path = f"/repos/{self._repo}/issues/{as_issue_int(number, 'GitHub')}"
         async with self._client() as client:
-            probe = await client.get(path)
-            probe.raise_for_status()
-            if "pull_request" in probe.json():  # the issues endpoint would edit the PR
-                raise ValueError("refusing to rewrite a pull request body")
             resp = await client.patch(path, json={"body": body})
             resp.raise_for_status()
             return self._parse_issue(resp.json())
@@ -990,7 +992,9 @@ def _parse_datetime(value: Any) -> datetime:
         return datetime.now(UTC)
 
 
-async def update_issue_body(provider: IssueProvider, number: IssueRef, body: str) -> IssueData:
+async def update_issue_body(
+    provider: IssueProvider, number: IssueRef, body: str, *, snapshot: IssueData | None = None
+) -> IssueData:
     """Replace an issue's whole body on the hosts that can (CFactory#585).
 
     A module function rather than a protocol method: the vendored providers must
@@ -998,7 +1002,7 @@ async def update_issue_body(provider: IssueProvider, number: IssueRef, body: str
     here through the provider's own client.
     """
     if isinstance(provider, HttpGitHubProvider):
-        return await provider.update_issue_body(number, body)
+        return await provider.update_issue_body(number, body, snapshot=snapshot)
     if isinstance(provider, GitLabProvider):
         async with provider._client() as client:
             resp = await client.put(

@@ -171,7 +171,23 @@ The two-round cap was reached; no third review was run.
 
 ## Deviations
 
-- Step 3: `HttpGitHubProvider.update_issue_body` first GETs the issue and refuses a pull request (`pull_request` key) with `ValueError`, which `maybe_push_description` renders as `description_not_saved`. The issues endpoint would otherwise rewrite a PR body (diff review finding). The GitHub write is now GET, GET, PATCH.
+- Steps 3 and 4, review P1 (GitHub snapshot) — The body comparison and pull-request guard use the same GET response. The write helper accepts that response as an optional `snapshot`. Calls that supply only the issue number and body still fetch the issue and check the marker. A linked-card issue write sends one GET then one PATCH. A pull request with a proposed body edit sends one GET and returns `description_not_saved`. The D10 test also checks the new request sequence.
+- Step 5, review P1 (shared exception) — Explicitly re-exported `DescriptionNotSavedError` from `card_ops`. The strict mypy check of both consumers verifies the export, and the existing REST/MCP conflict test covers their error responses.
+- Steps 5 and 7, review P2 (sync tests) — Used `pytest.mark.usefixtures("intake")` at the four setup-only call sites. Ruff checks the fixture declarations, and the sync tests exercise the dispatch stub and card updates.
+- All three review findings fit the approved design. None requires an owner decision.
+
+Review verification
+
+- `PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest tests/test_github_sync.py -q -k 'test_push_writes_the_body_and_returns_what_the_host_saved or test_push_refuses_a_pull_request_from_the_same_snapshot'` — Before the fix, exit 1, 2 failed and 46 deselected. The issue write sent GET, GET, PATCH and the PR refusal sent GET, GET. After the fix, exit 0, 2 passed and 46 deselected.
+- `MYPYPATH=apps/backend apps/backend/.venv/bin/mypy --config-file standards/mypy.ini --ignore-missing-imports --follow-imports=silent apps/backend/cfactory/mcp.py apps/backend/cfactory/routes_cards.py` — Before the fix, exit 1, 4 errors across 2 files, including both `attr-defined` export errors. After the fix, exit 1, 2 errors in 1 file. Both are existing `dict` return annotations in `mcp.py` that also appear on `origin/dev`.
+- `MYPYPATH=apps/backend apps/backend/.venv/bin/mypy --config-file standards/mypy.ini --ignore-missing-imports --follow-imports=silent --disable-error-code type-arg apps/backend/cfactory/mcp.py apps/backend/cfactory/routes_cards.py` — After the fix, exit 0, 0 errors across 2 files.
+- `apps/backend/.venv/bin/ruff check apps/backend/cfactory/card_ops.py apps/backend/cfactory/git_providers.py apps/backend/cfactory/github_sync.py tests/test_github_sync.py` — Before the fix, exit 1, 5 violations (4 `ARG001`, 1 `PLR0913`). After the fix, exit 0, 0 violations across 4 files.
+- `apps/backend/.venv/bin/ruff check apps/backend/cfactory/card_ops.py apps/backend/cfactory/git_providers.py apps/backend/cfactory/github_sync.py apps/backend/cfactory/mcp.py apps/backend/cfactory/routes_cards.py tests/test_git_providers.py tests/test_github_sync.py tests/test_mcp_board_tools.py` — Exit 1, 3 violations across 8 files. The same `S105` and two `ARG001` violations also appear on `origin/dev` when checking the two affected files via `ruff check --stdin-filename`.
+- `apps/backend/.venv/bin/ruff format --check apps/backend/cfactory/card_ops.py apps/backend/cfactory/git_providers.py apps/backend/cfactory/github_sync.py tests/test_github_sync.py` — Exit 1 before and after the fixes. The 3 backend files are formatted. The 5 proposed line-wrap edits in `tests/test_github_sync.py` also appear in `git show HEAD:tests/test_github_sync.py | apps/backend/.venv/bin/ruff format --diff --stdin-filename tests/test_github_sync.py -` (exit 1).
+- `PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest tests/test_github_sync.py tests/test_git_providers.py tests/test_mcp_board_tools.py tests/test_board_parity.py -q` — Exit 0, 146 passed.
+- `PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest -q` — Exit 1, 1667 passed, 1 skipped, 2 failed in `tests/test_ratchet_foreign_errors.py`. The subprocess used the system `mypy`, which could not load the `pydantic.mypy` plugin.
+- `PATH="$PWD/apps/backend/.venv/bin:$PATH" PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest tests/test_ratchet_foreign_errors.py -q` — Exit 0, 3 passed, including both failures from the full run.
+- `PYTHONPATH=apps/backend apps/backend/.venv/bin/python scripts/dump_api_contract.py --check` — Exit 0, API contract current.
 
 ## Evidence
 

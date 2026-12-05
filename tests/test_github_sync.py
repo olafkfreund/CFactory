@@ -450,9 +450,21 @@ def test_push_writes_the_body_and_returns_what_the_host_saved(cards, ctx, github
 
     result = maybe_push_description(cards, card, "new body", transport=github.transport())
 
+    assert github.methods == ["GET", "PATCH"]
     assert [r.url.path for r in github.patches] == [f"/repos/{_REPO}/issues/42"]
     assert json.loads(github.patches[0].content) == {"body": "new body"}
     assert result == {"written": True, "description": "new body"}
+
+
+def test_push_refuses_a_pull_request_from_the_same_snapshot(cards, ctx, github):
+    card = _linked(cards, ctx, github)
+    github.issue |= {"pull_request": {}}
+
+    with pytest.raises(DescriptionNotSavedError) as refused:
+        maybe_push_description(cards, card, "new body", transport=github.transport())
+
+    assert refused.value.code == "description_not_saved"
+    assert github.methods == ["GET"]
 
 
 def test_push_of_the_body_the_host_already_has_writes_nothing(cards, ctx, github):
@@ -556,9 +568,8 @@ def test_updating_a_linked_cards_description_writes_the_issue(
     assert intake == [card.card_key]
 
 
-def test_a_description_the_issue_already_has_is_stored_without_a_write(
-    cards, ctx, audit, github, intake
-):
+@pytest.mark.usefixtures("intake")
+def test_a_description_the_issue_already_has_is_stored_without_a_write(cards, ctx, audit, github):
     card = _linked(cards, ctx, github)
     github.issue |= {"body": "edited on the host"}
 
@@ -569,7 +580,8 @@ def test_a_description_the_issue_already_has_is_stored_without_a_write(
     assert _pushes(audit) == []
 
 
-def test_a_null_description_clears_the_issue_body(cards, ctx, github, intake):
+@pytest.mark.usefixtures("intake")
+def test_a_null_description_clears_the_issue_body(cards, ctx, github):
     card = _linked(cards, ctx, github)
 
     updated = _update(cards, ctx, github, card, description=None)
@@ -613,14 +625,13 @@ def test_a_failed_issue_write_refuses_the_whole_update(cards, ctx, audit, github
     assert _pushes(audit) == [False]
 
 
+@pytest.mark.usefixtures("intake")
 @pytest.mark.parametrize(
     "link_change",
     [{"issue_ref": f"{_REPO}#43"}, {"issue_ref": None}, {"repository_id": 99}],
     ids=["re-point", "clear", "move"],
 )
-def test_a_description_cannot_travel_with_a_link_change(
-    cards, ctx, audit, github, intake, link_change
-):
+def test_a_description_cannot_travel_with_a_link_change(cards, ctx, audit, github, link_change):
     card = _linked(cards, ctx, github)
     before = cards.get(card.card_key).model_dump()
     entries = len(audit.list())
@@ -634,7 +645,8 @@ def test_a_description_cannot_travel_with_a_link_change(
     assert len(audit.list()) == entries
 
 
-def test_adopting_an_issue_with_a_description_is_refused(cards, ctx, github, intake):
+@pytest.mark.usefixtures("intake")
+def test_adopting_an_issue_with_a_description_is_refused(cards, ctx, github):
     card = _make(cards, ctx, github)  # unlinked
     before = cards.get(card.card_key).model_dump()
 
@@ -661,7 +673,7 @@ def test_a_store_failure_after_the_write_leaves_the_host_ahead_and_a_sync_heals_
         with pytest.raises(RuntimeError, match="database is gone"):
             _update(cards, ctx, github, card, description="new body")
 
-    assert github.methods == ["GET", "GET", "PATCH"], "the mirror must not have run"
+    assert github.methods == ["GET", "PATCH"], "the mirror must not have run"
     assert intake == []
     assert cards.get(card.card_key).description == "old body"
     assert github.issue["body"] == "new body"

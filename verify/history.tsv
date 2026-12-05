@@ -1,0 +1,2 @@
+id	rule_hash	covers_hash	commit	checked_at	status	note
+model-cfactory-card-lifecycle	0a48ffe4fe149b50b8e79ae5689b2897aaaf63f529a355a7fd4a3b839bdff18d	f86cd8dafb4edabb6acd559d3e83b3cabfc06746a77f7b54663341117fe7eeb4	1b0edd515d3f52d71d01627eab8bf58d008a1d56	2026-12-05T11:33:56.209307+00:00	holds	Checked the committed card model and replayed the planted admission defect

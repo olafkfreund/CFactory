@@ -190,6 +190,15 @@ _REPOSITORY_ID_PROP = {
 # into both the create and the update schema so the two can never drift.
 _CARD_FIELDS: dict[str, Any] = {
     "title": {"type": "string", "description": "One-line statement of intent."},
+    "description": {
+        "type": ["string", "null"],
+        "description": (
+            "Free-form markdown brief. On a card that tracks an issue this IS the issue "
+            "body: the call writes it to the issue, replacing the whole body, and is "
+            "refused with reason 'description_conflict' when the issue body changed "
+            "since the card last synced (sync the card, then retry). null clears it."
+        ),
+    },
     "acceptance_criteria": {
         "type": "array",
         "items": {"type": "string"},
@@ -326,8 +335,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
     {
         "name": "cfactory_update_card",
         "description": (
-            "Edit an existing card's content: title, acceptance criteria, tier, assignee, "
-            "milestone. Only the fields you pass are changed. To change the board column "
+            "Edit an existing card's content: title, description, acceptance criteria, tier, "
+            "assignee, milestone. Only the fields you pass are changed. To change the board column "
             "use cfactory_move_card; to change ordering use cfactory_reprioritise_card."
         ),
         "inputSchema": {

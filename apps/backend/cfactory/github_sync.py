@@ -151,6 +151,8 @@ def sync_enabled(target: GitTarget) -> bool:
 def _issue_body(card: Card) -> str:
     """The issue body a card opens with: the plan, plus the card id to trace back."""
     lines = [f"_Planned on the CFactory board as `{card.card_key}`._"]
+    if card.description:
+        lines += ["", card.description]
     if card.acceptance_criteria:
         lines += ["", "## Acceptance Criteria", ""]
         lines += [f"- [ ] {ac}" for ac in card.acceptance_criteria]

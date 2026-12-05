@@ -27,6 +27,7 @@ Contract points covered:
 
 from __future__ import annotations
 
+import json
 import re
 
 import httpx
@@ -86,6 +87,10 @@ class FakeGitHub:
                 self.gets.append(request)
             if self.status_code != 200:
                 return httpx.Response(self.status_code, json={"message": "boom"})
+            # Only an issue-creation POST: the factory dispatch POSTs through the
+            # same transport and must not be mistaken for an issue.
+            if request.method == "POST" and request.url.path.endswith("/issues"):
+                self.issue = {**self.issue, "body": json.loads(request.content).get("body")}
             return httpx.Response(200, json=self.issue)
 
         return httpx.MockTransport(handler)
@@ -169,6 +174,27 @@ def test_ready_card_opens_an_issue_and_records_it(cards, ctx, github):
     assert card.issue_ref == f"{_REPO}#42"
     assert card.issue_state == "open"
     assert card.github_sync_error is None
+
+
+def test_a_new_issue_body_carries_the_description(cards, ctx, github):
+    """CFactory#585 D2: marker, then the description, then the criteria — and the
+    card comes back holding exactly the body the host saved."""
+    card = _make(cards, ctx, github, status="ready", description="## Why\n\nIt is slow.")
+
+    body = json.loads(github.posts[0].content)["body"]
+    assert body.startswith(f"_Planned on the CFactory board as `{card.card_key}`._\n\n## Why")
+    assert "It is slow." in body
+    assert body.index("It is slow.") < body.index("- [ ] p99 < 100ms")
+    assert card.description == body
+
+
+def test_a_new_issue_body_without_a_description_is_unchanged(cards, ctx, github):
+    card = _make(cards, ctx, github, status="ready")
+
+    assert json.loads(github.posts[0].content)["body"] == (
+        f"_Planned on the CFactory board as `{card.card_key}`._\n"
+        "\n## Acceptance Criteria\n\n- [ ] p99 < 100ms"
+    )
 
 
 def test_a_backlog_card_opens_nothing(cards, ctx, github):

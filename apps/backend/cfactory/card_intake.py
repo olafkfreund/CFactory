@@ -573,6 +573,12 @@ def _merge_run(stored: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]
     return {**fields, "revision": 1, "history": history[:_HISTORY_MAX]}
 
 
+def _entry(runs: dict[str, Any], name: str) -> dict[str, Any]:
+    """The stored record of one stage, or ``{}`` when it is missing or malformed."""
+    value = runs.get(name)
+    return value if isinstance(value, dict) else {}
+
+
 def _write_runs(
     store: CardStore,
     card: Card,
@@ -596,7 +602,7 @@ def _write_runs(
     def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
         applied = dropped = False
         for name, fields in updates.items():
-            stored = runs.get(name) if isinstance(runs.get(name), dict) else {}
+            stored = _entry(runs, name)
             saw = seen.get(name, {})
             stale = (stored.get("run_id"), stored.get("revision")) != (
                 saw.get("run_id"),
@@ -1074,7 +1080,7 @@ def stop_stage(  # noqa: PLR0913 — the four identity values plus the two test 
 
     def reserve(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
         nonlocal verdict
-        entry = runs.get(stage.value) if isinstance(runs.get(stage.value), dict) else {}
+        entry = _entry(runs, stage.value)
         verdict = _reserve_stop(entry, run_id, expected_revision, repository_id)
         if verdict[1] is None:
             return None
@@ -1127,7 +1133,7 @@ def _confirm_stop(
     have settled it first, and then there is nothing to write)."""
 
     def confirm(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        entry = runs.get(stage.value) if isinstance(runs.get(stage.value), dict) else {}
+        entry = _entry(runs, stage.value)
         if entry.get("run_id") != reserved.get("run_id") or entry.get("status") != STOPPING:
             return None
         runs[stage.value] = _merge_run(entry, {"status": STOPPED, "detail": detail})

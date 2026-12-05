@@ -314,7 +314,7 @@ def test_github_body_update_patches_the_issue_body():
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        body = json.loads(request.content)["body"]
+        body = json.loads(request.content)["body"] if request.method == "PATCH" else "old"
         return httpx.Response(
             200, json={"number": 7, "title": "t", "state": "open", "labels": [], "body": body}
         )
@@ -323,9 +323,27 @@ def test_github_body_update_patches_the_issue_body():
 
     saved = run_sync(update_issue_body(provider, "7", "new brief"))
 
-    assert [(r.method, r.url.path) for r in seen] == [("PATCH", f"/repos/{_PROJECT}/issues/7")]
-    assert json.loads(seen[0].content) == {"body": "new brief"}
+    path = f"/repos/{_PROJECT}/issues/7"
+    assert [(r.method, r.url.path) for r in seen] == [("GET", path), ("PATCH", path)]
+    assert json.loads(seen[1].content) == {"body": "new brief"}
     assert saved.body == "new brief"
+
+
+def test_github_body_update_refuses_a_pull_request():
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.method)
+        return httpx.Response(
+            200,
+            json={"number": 7, "title": "t", "state": "open", "labels": [], "pull_request": {}},
+        )
+
+    provider = HttpGitHubProvider(_PROJECT, _TEST_TOKEN, _transport=httpx.MockTransport(handler))
+
+    with pytest.raises(ValueError, match="pull request"):
+        run_sync(update_issue_body(provider, "7", "x"))
+    assert seen == ["GET"]
 
 
 def test_a_host_without_a_body_update_says_so():

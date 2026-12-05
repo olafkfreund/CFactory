@@ -634,6 +634,18 @@ def test_a_description_cannot_travel_with_a_link_change(
     assert len(audit.list()) == entries
 
 
+def test_adopting_an_issue_with_a_description_is_refused(cards, ctx, github, intake):
+    card = _make(cards, ctx, github)  # unlinked
+    before = cards.get(card.card_key).model_dump()
+
+    with pytest.raises(DescriptionNotSavedError) as refused:
+        _update(cards, ctx, github, card, description="new body", issue_ref=f"{_REPO}#42")
+
+    assert refused.value.code == "description_conflict"
+    assert github.methods == []
+    assert cards.get(card.card_key).model_dump() == before
+
+
 def test_a_store_failure_after_the_write_leaves_the_host_ahead_and_a_sync_heals_it(
     cards, ctx, github, intake, monkeypatch
 ):
@@ -649,7 +661,7 @@ def test_a_store_failure_after_the_write_leaves_the_host_ahead_and_a_sync_heals_
         with pytest.raises(RuntimeError, match="database is gone"):
             _update(cards, ctx, github, card, description="new body")
 
-    assert github.methods == ["GET", "PATCH"], "the mirror must not have run"
+    assert github.methods == ["GET", "GET", "PATCH"], "the mirror must not have run"
     assert intake == []
     assert cards.get(card.card_key).description == "old body"
     assert github.issue["body"] == "new body"

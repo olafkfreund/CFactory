@@ -385,10 +385,13 @@ class HttpGitHubProvider:
 
     async def update_issue_body(self, number: IssueRef, body: str) -> IssueData:
         """Replace the issue's whole body (CFactory#585). The caller checks first."""
+        path = f"/repos/{self._repo}/issues/{as_issue_int(number, 'GitHub')}"
         async with self._client() as client:
-            resp = await client.patch(
-                f"/repos/{self._repo}/issues/{as_issue_int(number, 'GitHub')}", json={"body": body}
-            )
+            probe = await client.get(path)
+            probe.raise_for_status()
+            if "pull_request" in probe.json():  # the issues endpoint would edit the PR
+                raise ValueError("refusing to rewrite a pull request body")
+            resp = await client.patch(path, json={"body": body})
             resp.raise_for_status()
             return self._parse_issue(resp.json())
 

@@ -171,7 +171,7 @@ The two-round cap was reached; no third review was run.
 
 ## Deviations
 
-None yet.
+- Step 3: `HttpGitHubProvider.update_issue_body` first GETs the issue and refuses a pull request (`pull_request` key) with `ValueError`, which `maybe_push_description` renders as `description_not_saved`. The issues endpoint would otherwise rewrite a PR body (diff review finding). The GitHub write is now GET, GET, PATCH.
 
 ## Evidence
 

@@ -8,15 +8,17 @@ typed attempt detail derived from stored events.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from cards_harness import Upstream, build_client
-from cfactory import card_intake, config, mcp
+from cfactory import card_intake, card_scope, config, mcp
 from cfactory.audit import AuditStore
 from cfactory.auth import reset_keystore
 from cfactory.cards import Card, CardCreate, CardStore
 from cfactory.config import Settings
 from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
-from cfactory.models import CompletionEvent
+from cfactory.models import CompletionEvent, TokenUsage, WorkerUsage
 from cfactory.store import WorkItemStore
 
 # Not a credential: the HMAC anchor for the temp audit chain in these tests.
@@ -67,7 +69,10 @@ def _restore_keystore():
 
 def _repos(cards: CardStore, *projects: str) -> list[int]:
     """One connection holding ``projects``; the FIRST becomes the tenant default."""
-    connection = cards.create_connection(GitConnectionCreate(provider="github"))
+    existing = cards.connections()
+    connection = (
+        existing[0] if existing else cards.create_connection(GitConnectionCreate(provider="github"))
+    )
     return [
         cards.create_repository(connection.id, GitRepositoryCreate(project=p)).id for p in projects
     ]
@@ -81,6 +86,42 @@ def _card(cards: CardStore, title: str, **fields) -> Card:
 
 def _run(stage: str, service: str, ref: str, status: str = "dispatched") -> dict:
     return {stage: {"service": service, "status": status, "ref": ref}}
+
+
+_T0 = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def _event(event_id: str, service: str, task_id: str, *, minute: int = 0, **fields):
+    """A completion event on key ``"5"`` unless told otherwise, at T0 + minute."""
+    fields.setdefault("correlation_key", "5")
+    fields.setdefault("status", "completed")
+    return CompletionEvent(
+        id=event_id,
+        service=service,
+        task_id=task_id,
+        time=_T0 + timedelta(minutes=minute),
+        **fields,
+    )
+
+
+def _two_claimants(cards: CardStore) -> tuple[Card, Card]:
+    """Two cards on key ``"5"`` in different repositories, each with its own code ref."""
+    one, two = _repos(cards, "acme/one", "acme/two")
+    first = _card(
+        cards,
+        "first",
+        correlation_key="5",
+        repository_id=one,
+        stage_runs=_run("code", "aifactory", "af-a1"),
+    )
+    second = _card(
+        cards,
+        "second",
+        correlation_key="5",
+        repository_id=two,
+        stage_runs=_run("code", "aifactory", "af-b1"),
+    )
+    return first, second
 
 
 # ── step 1: the correlation block on a completion event ───────────────────────
@@ -154,3 +195,179 @@ def test_joined_for_repository_filters_by_repository_and_join(cards):
     assert keys(one, include_unassigned=True) == [in_one.card_key, unassigned.card_key]
     assert keys(two, include_unassigned=False) == [in_two.card_key]
     assert cards.scoped("other").joined_for_repository(one, include_unassigned=True) == []
+
+
+# ── step 3: what one card sees of a shared work item ──────────────────────────
+
+
+def test_exclusive_key_returns_the_item_unchanged(cards, items):
+    (one,) = _repos(cards, "acme/one")
+    card = _card(
+        cards,
+        "only",
+        correlation_key="5",
+        repository_id=one,
+        stage_runs=_run("plan", "pfactory", "5"),
+    )
+    _card(cards, "same repository", correlation_key="5", repository_id=one)
+    item, _ = items.upsert_from_event(_event("e1", "pfactory", "5"))
+
+    view, filtered = card_scope.scoped_item(cards, card, item)
+
+    assert view is item
+    assert filtered is False
+
+
+def test_shared_key_keeps_only_owned_events(cards, items):
+    first, second = _two_claimants(cards)
+    items.upsert_from_event(_event("e1", "aifactory", "a1"))
+    item, _ = items.upsert_from_event(_event("e2", "aifactory", "b1", status="failed", minute=1))
+    stored = item.model_dump(mode="json")
+
+    view, filtered = card_scope.scoped_item(cards, first, item)
+    other, _ = card_scope.scoped_item(cards, second, item)
+
+    assert filtered is True
+    assert [e.id for e in view.timeline] == ["e1"]
+    assert view.title == "first"
+    assert view.aifactory.status == "completed"
+    assert [e.id for e in other.timeline] == ["e2"]
+    assert other.aifactory.status == "failed"
+    assert item.model_dump(mode="json") == stored  # the stored item is never mutated
+
+
+def test_rebuilt_slice_carries_nothing_of_the_other_run(cards, items):
+    first, _second = _two_claimants(cards)
+    items.upsert_from_event(_event("e1", "aifactory", "a1", usage=TokenUsage(cost_usd=1.0)))
+    theirs = TokenUsage(cost_usd=9.0, workers=[WorkerUsage(worker_id="w1", cost_usd=9.0)])
+    item, _ = items.upsert_from_event(_event("e2", "aifactory", "b1", minute=1, usage=theirs))
+    assert item.aifactory.workers  # the stored slice did merge the other run
+
+    view, _ = card_scope.scoped_item(cards, first, item)
+
+    assert view.aifactory.task_id == "a1"
+    assert view.aifactory.workers == {}
+    assert view.aifactory.usage.cost_usd == 1.0
+
+
+def test_same_ref_in_two_repositories_is_owned_by_nobody(cards, items):
+    one, two = _repos(cards, "acme/one", "acme/two")
+    run = _run("plan", "pfactory", "5")
+    first = _card(cards, "first", correlation_key="5", repository_id=one, stage_runs=run)
+    second = _card(cards, "second", correlation_key="5", repository_id=two, stage_runs=run)
+    item, _ = items.upsert_from_event(_event("e1", "pfactory", "5"))
+
+    for card in (first, second):
+        view, filtered = card_scope.scoped_item(cards, card, item)
+        assert filtered is True
+        assert view.timeline == []
+        assert view.pfactory.status is None
+
+
+def test_soft_deleted_claimant_still_filters_the_survivor(cards, items):
+    first, second = _two_claimants(cards)
+    items.upsert_from_event(_event("e1", "aifactory", "a1"))
+    item, _ = items.upsert_from_event(_event("e2", "aifactory", "b1", minute=1))
+    cards.delete(second.card_key)
+
+    view, filtered = card_scope.scoped_item(cards, first, item)
+
+    assert filtered is True
+    assert [e.id for e in view.timeline] == ["e1"]
+
+
+def test_typed_in_key_without_dispatch_evidence_sees_nothing(cards, items):
+    (one,) = _repos(cards, "acme/one")
+    card = _card(cards, "typed in", correlation_key="5", repository_id=one)
+    item, _ = items.upsert_from_event(_event("e1", "aifactory", "a1"))
+
+    view, filtered = card_scope.scoped_item(cards, card, item)
+
+    assert filtered is True
+    assert view.timeline == []
+    assert view.created_at is None
+    assert view.updated_at is None
+
+
+def test_a_ref_only_matches_events_of_its_own_service(cards, items):
+    first, _second = _two_claimants(cards)
+    items.upsert_from_event(_event("e1", "pfactory", "a1"))
+    item, _ = items.upsert_from_event(_event("e2", "aifactory", "a1", minute=1))
+
+    view, _ = card_scope.scoped_item(cards, first, item)
+
+    assert [e.id for e in view.timeline] == ["e2"]
+    assert view.pfactory.status is None
+
+
+def test_filtered_timestamps_come_from_owned_events(cards, items):
+    first, _second = _two_claimants(cards)
+    items.upsert_from_event(_event("e1", "aifactory", "a1", minute=1))
+    items.upsert_from_event(_event("e2", "aifactory", "a1", minute=2, status="running"))
+    item, _ = items.upsert_from_event(_event("e3", "aifactory", "b1", minute=30))
+
+    view, _ = card_scope.scoped_item(cards, first, item)
+
+    assert view.created_at == _T0 + timedelta(minutes=1)
+    assert view.updated_at == _T0 + timedelta(minutes=2)
+    assert view.aifactory.status == "running"
+
+
+def test_scalar_code_event_with_a_worker_payload_feeds_the_slice(cards, items):
+    first, _second = _two_claimants(cards)
+    event = _event(
+        "e1", "aifactory", "a1", status="running", phase="code", worker=WorkerUsage(worker_id="w1")
+    )
+    item, _ = items.upsert_from_event(event)
+
+    view, _ = card_scope.scoped_item(cards, first, item)
+
+    assert view.aifactory.status == "running"
+    assert view.aifactory.phase == "code"
+
+
+def test_worker_events_never_feed_the_rebuilt_slice(cards, items):
+    first, _second = _two_claimants(cards)
+    items.upsert_from_event(_event("e1", "aifactory", "a1", status="running"))
+    worker = _event(
+        "e2", "aifactory", "a1", minute=1, phase="worker", worker=WorkerUsage(worker_id="w1")
+    )
+    item, _ = items.upsert_from_event(worker)
+
+    view, _ = card_scope.scoped_item(cards, first, item)
+
+    assert [e.id for e in view.timeline] == ["e1", "e2"]
+    assert view.aifactory.status == "running"
+    assert view.aifactory.phase is None
+
+
+def test_rebuilt_slice_keeps_the_owned_events_annotations(cards, items):
+    first, _second = _two_claimants(cards)
+    item, _ = items.upsert_from_event(
+        _event("e1", "aifactory", "a1", verification={"achieved_level": "VAL-2"})
+    )
+
+    view, _ = card_scope.scoped_item(cards, first, item)
+
+    assert view.aifactory.extra == {"verification": {"achieved_level": "VAL-2"}}
+
+
+def test_effective_repository_follows_dispatch_resolution(cards):
+    assert card_scope.effective_repository_id(cards, _card(cards, "no repositories")) is None
+
+    (one,) = _repos(cards, "acme/one")
+    unpinned = _card(cards, "unpinned")
+    assert card_scope.effective_repository_id(cards, unpinned) == one
+
+    (two,) = _repos(cards, "acme/two")
+    by_id = _card(cards, "by id", repository_id=two)
+    by_issue = _card(cards, "by issue", issue_ref="acme/two#7")
+    elsewhere = _card(cards, "issue elsewhere", issue_ref="acme/unknown#7")
+    dangling = _card(cards, "dangling", repository_id=9999)
+
+    assert card_scope.effective_repository_id(cards, by_id) == two
+    assert card_scope.effective_repository_id(cards, by_issue) == two
+    # Two repositories: the default no longer says where an unpinned card ran.
+    assert card_scope.effective_repository_id(cards, unpinned) is None
+    assert card_scope.effective_repository_id(cards, elsewhere) is None
+    assert card_scope.effective_repository_id(cards, dangling) is None

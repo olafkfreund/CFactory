@@ -65,7 +65,12 @@ from .audit import get_audit_store
 from .auth import READ, WRITE, extract_key, get_keystore, secret_matches
 from .capabilities import capability_matrix
 from .card_intake import InvestigationCardError
-from .card_ops import CardNotFoundError, StageRefusedError, UnknownStageError
+from .card_ops import (
+    CardNotFoundError,
+    DescriptionNotSavedError,
+    StageRefusedError,
+    UnknownStageError,
+)
 from .cards import (
     CardCreate,
     CardStore,
@@ -1828,6 +1833,8 @@ _TOOL_ERRORS: tuple[tuple[type[Exception], Callable[[Any], dict[str, Any]]], ...
     (StageRefusedError, lambda exc: {"error": exc.message, "reason": exc.code}),
     # 422 over REST; only the run-identity tools take a stage argument (#584).
     (UnknownStageError, lambda exc: {"error": f"unknown stage {exc.args[0]!r}"}),
+    # A description its issue did not take (CFactory#585): 409 over REST.
+    (DescriptionNotSavedError, lambda exc: {"error": exc.message, "reason": exc.code}),
     # A rejected git configuration: 400 over REST, the same sentence here.
     (GitConfigError, lambda exc: {"error": str(exc)}),
     # A connection or repository this tenant does not have: 404 over REST. "Not

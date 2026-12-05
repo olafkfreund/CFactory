@@ -34,7 +34,13 @@ from .api_deps import action_transport_dep, audit_dep, cards_store_dep
 from .audit import AuditStore
 from .auth import require_scope
 from .card_intake import InvestigationCardError
-from .card_ops import AuditContext, CardNotFoundError, StageRefusedError, UnknownStageError
+from .card_ops import (
+    AuditContext,
+    CardNotFoundError,
+    DescriptionNotSavedError,
+    StageRefusedError,
+    UnknownStageError,
+)
 from .cards import (
     Card,
     CardCreate,
@@ -148,6 +154,10 @@ def create_card(
     409 if the tenant already holds that key."""
     try:
         return card_ops.create_card(store, AuditContext(audit, actor), req, transport=transport)
+    except DescriptionNotSavedError as exc:
+        raise HTTPException(
+            status_code=HTTPStatus.CONFLICT, detail={"reason": exc.code, "message": exc.message}
+        ) from None
     except DuplicateCardKeyError as exc:
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT, detail=f"card already exists: {exc.args[0]!r}"
@@ -298,6 +308,10 @@ def update_card(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; the
     except InvestigationCardError:
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT, detail={"reason": "investigation_card"}
+        ) from None
+    except DescriptionNotSavedError as exc:
+        raise HTTPException(
+            status_code=HTTPStatus.CONFLICT, detail={"reason": exc.code, "message": exc.message}
         ) from None
     except DuplicateIssueRefError as exc:
         raise HTTPException(

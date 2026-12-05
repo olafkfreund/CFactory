@@ -43,7 +43,13 @@ from .card_intake import (
 )
 from .cards import Card, CardCreate, CardList, CardStore, CardUpdate
 from .config import Settings, get_settings
-from .github_sync import maybe_sync, sync_card
+from .github_sync import (
+    DescriptionNotSavedError,
+    issue_sync_on,
+    maybe_push_description,
+    maybe_sync,
+    sync_card,
+)
 from .issue_import import import_issues
 
 # Audit rows carry a ``target_service``; a card mutation never leaves CFactory,
@@ -212,6 +218,20 @@ def _record_sync(ctx: AuditContext, card_key: str, result: dict[str, object]) ->
     )
 
 
+def _record_push(ctx: AuditContext, card_key: str, ok: bool) -> None:
+    """Audit one issue-body write (CFactory#585): ``ok=True`` only when the body
+    was written, ``ok=False`` when the push was refused or failed."""
+    ctx.audit.record(
+        actor=ctx.actor,
+        kind="push_card_description",
+        correlation_key=card_key,
+        target_service="git_provider",
+        endpoint=f"{ctx.endpoint}/{card_key}",
+        status_code=int(HTTPStatus.OK) if ok else 0,
+        ok=ok,
+    )
+
+
 def list_cards(
     store: CardStore,
     *,
@@ -343,6 +363,20 @@ def create_card(
     Propagates :class:`~cfactory.cards.DuplicateCardKeyError` when the key is
     taken.
     """
+    # On a linked card the description IS the issue body, so a card that adopts
+    # an issue cannot also bring its own (CFactory#585).
+    if (
+        data.description
+        and data.issue_ref
+        and issue_sync_on(
+            store, data.issue_ref, data.repository_id, actor=ctx.actor, audit=ctx.audit
+        )
+    ):
+        raise DescriptionNotSavedError(
+            "description_conflict",
+            "adopting an existing issue takes its body as the description; create the "
+            "card without a description, then update it",
+        )
     card = store.create(data)
     _record(ctx, kind="create_card", card_key=card.card_key, status_code=int(HTTPStatus.CREATED))
     return _intake(store, ctx, _github(store, ctx, card, transport), transport)
@@ -370,11 +404,62 @@ def update_card(
     card = get_card(store, card_key)
     if card.is_investigation:
         raise InvestigationCardError(InvestigationCardError.reason)
-    updated = store.update(card_key, changes.model_dump(exclude_unset=True))
+    fields = changes.model_dump(exclude_unset=True)
+    if "description" in fields:
+        fields["description"] = _saved_description(store, ctx, card, fields, transport)
+    updated = store.update(card_key, fields)
     if updated is None:
         raise CardNotFoundError(card_key)
     _record(ctx, kind="update_card", card_key=card_key, status_code=int(HTTPStatus.OK))
     return _intake(store, ctx, _github(store, ctx, updated, transport), transport)
+
+
+def _saved_description(
+    store: CardStore,
+    ctx: AuditContext,
+    card: Card,
+    fields: dict[str, Any],
+    transport: httpx.BaseTransport | None,
+) -> str | None:
+    """The description to store for an update that names one (CFactory#585).
+
+    On a card that tracks an issue the description IS the issue body, so it is
+    written to the issue first and what the host saved is what gets stored.
+    Raises :class:`DescriptionNotSavedError` before anything is stored when the
+    write is refused or fails, or when the same call also changes the link.
+    """
+    description: str | None = fields["description"]
+    new_ref = fields.get("issue_ref", card.issue_ref)
+    new_repo = fields.get("repository_id", card.repository_id)
+    if new_ref != card.issue_ref or new_repo != card.repository_id:
+        if any(
+            issue_sync_on(store, ref, repo, actor=ctx.actor, audit=ctx.audit)
+            for ref, repo in ((card.issue_ref, card.repository_id), (new_ref, new_repo))
+        ):
+            raise DescriptionNotSavedError(
+                "description_conflict",
+                "a description cannot be written while the card's issue link changes; "
+                "change the link and the description in separate calls",
+            )
+        return description
+    try:
+        result = maybe_push_description(
+            store,
+            card,
+            description,
+            transport=transport,
+            actor=ctx.actor,
+            audit=ctx.audit,
+        )
+    except DescriptionNotSavedError:
+        _record_push(ctx, card.card_key, ok=False)
+        raise
+    if result is None:
+        return description
+    if result["written"]:
+        _record_push(ctx, card.card_key, ok=True)
+    saved: str | None = result["description"]
+    return saved
 
 
 def sync_card_github(

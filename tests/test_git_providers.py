@@ -34,7 +34,7 @@ import httpx
 import pytest
 from cfactory import card_ops, github_sync
 from cfactory.card_ops import AuditContext
-from cfactory.cards import CardCreate, CardStore
+from cfactory.cards import CardCreate, CardStore, CardUpdate
 from cfactory.config import Settings
 from cfactory.git_config import target_from_settings
 from cfactory.git_providers import (
@@ -336,6 +336,29 @@ def test_a_host_without_a_body_update_says_so():
 
     with pytest.raises(NotImplementedError, match="azure_devops"):
         run_sync(update_issue_body(ado, "7", "x"))
+
+
+def test_a_gitlab_cards_description_is_put_to_its_issue(cards, ctx, gitlab):
+    card = _make(cards, ctx, status="ready")
+
+    updated = card_ops.update_card(
+        cards, ctx, card.card_key, CardUpdate(description="new brief")
+    )
+
+    assert len(gitlab.puts) == 1
+    assert json.loads(gitlab.puts[0].content) == {"description": "new brief"}
+    assert updated.description == "new brief"
+
+
+def test_a_stale_gitlab_body_is_a_conflict_and_nothing_is_put(cards, ctx, gitlab):
+    card = _make(cards, ctx, status="ready")
+    gitlab.issue["description"] = "edited in GitLab"
+
+    with pytest.raises(github_sync.DescriptionNotSavedError) as refused:
+        card_ops.update_card(cards, ctx, card.card_key, CardUpdate(description="new brief"))
+
+    assert refused.value.code == "description_conflict"
+    assert gitlab.puts == []
 
 
 def test_a_backlog_card_opens_nothing(cards, ctx, gitlab):

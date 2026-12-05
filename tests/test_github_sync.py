@@ -36,7 +36,7 @@ from cfactory import auth, card_ops, config, github_sync, mcp
 from cfactory.app import audit_dep, cards_store_dep, create_app
 from cfactory.audit import AuditStore
 from cfactory.card_ops import AuditContext
-from cfactory.cards import CardCreate, CardStore
+from cfactory.cards import CardCreate, CardStore, CardUpdate
 from cfactory.config import Settings
 from cfactory.github_sync import (
     DescriptionNotSavedError,
@@ -514,3 +514,207 @@ def test_push_is_not_an_event_without_an_issue_or_with_sync_off(
     assert maybe_push_description(cards, linked, "x", transport=github.transport()) is None
 
     assert github.methods == []
+
+
+# ── the same push, through the card write path (CFactory#585 step 5) ─────────
+
+
+@pytest.fixture
+def intake(monkeypatch):
+    """The intake hook, observed directly: every card it was asked about."""
+    seen: list[str] = []
+
+    def recorder(_store, card, **_kw):
+        seen.append(card.card_key)
+
+    monkeypatch.setattr(card_ops, "maybe_dispatch", recorder)
+    return seen
+
+
+def _pushes(audit):
+    return [e.ok for e in audit.list() if e.kind == "push_card_description"]
+
+
+def _update(cards, ctx, github, card, **changes):
+    return card_ops.update_card(
+        cards, ctx, card.card_key, CardUpdate(**changes), transport=github.transport()
+    )
+
+
+def test_updating_a_linked_cards_description_writes_the_issue(
+    cards, ctx, audit, github, intake
+):
+    card = _linked(cards, ctx, github)
+    intake.clear()
+
+    updated = _update(cards, ctx, github, card, description="new body")
+
+    assert len(github.patches) == 1
+    assert json.loads(github.patches[0].content) == {"body": "new body"}
+    assert updated.description == github.issue["body"] == "new body"
+    assert _pushes(audit) == [True]
+    assert intake == [card.card_key]
+
+
+def test_a_description_the_issue_already_has_is_stored_without_a_write(
+    cards, ctx, audit, github, intake
+):
+    card = _linked(cards, ctx, github)
+    github.issue |= {"body": "edited on the host"}
+
+    updated = _update(cards, ctx, github, card, description="edited on the host")
+
+    assert github.patches == []
+    assert updated.description == "edited on the host"
+    assert _pushes(audit) == []
+
+
+def test_a_null_description_clears_the_issue_body(cards, ctx, github, intake):
+    card = _linked(cards, ctx, github)
+
+    updated = _update(cards, ctx, github, card, description=None)
+
+    assert json.loads(github.patches[0].content) == {"body": ""}
+    assert updated.description is None
+
+
+def test_a_conflicting_description_refuses_the_whole_update(
+    cards, ctx, audit, github, intake
+):
+    card = _linked(cards, ctx, github, status="ready", tier="medium")
+    intake.clear()
+    github.issue |= {"body": "edited on the host"}
+    before = cards.get(card.card_key).model_dump()
+
+    with pytest.raises(DescriptionNotSavedError) as refused:
+        _update(cards, ctx, github, card, description="new body", title="also new")
+
+    assert refused.value.code == "description_conflict"
+    assert github.patches == []
+    # Nothing stored — not the description, not the title that rode along.
+    assert cards.get(card.card_key).model_dump() == before
+    assert intake == []
+    assert _pushes(audit) == [False]
+    assert "update_card" not in [e.kind for e in audit.list()]
+
+
+def test_a_failed_issue_write_refuses_the_whole_update(cards, ctx, audit, github, intake):
+    card = _linked(cards, ctx, github, status="ready", tier="medium")
+    intake.clear()
+    github.fail["PATCH"] = 502
+    before = cards.get(card.card_key).model_dump()
+
+    with pytest.raises(DescriptionNotSavedError) as failed:
+        _update(cards, ctx, github, card, description="new body")
+
+    assert failed.value.code == "description_not_saved"
+    assert cards.get(card.card_key).model_dump() == before
+    assert intake == []
+    assert _pushes(audit) == [False]
+
+
+@pytest.mark.parametrize(
+    "link_change",
+    [{"issue_ref": f"{_REPO}#43"}, {"issue_ref": None}, {"repository_id": 99}],
+    ids=["re-point", "clear", "move"],
+)
+def test_a_description_cannot_travel_with_a_link_change(
+    cards, ctx, audit, github, intake, link_change
+):
+    card = _linked(cards, ctx, github)
+    before = cards.get(card.card_key).model_dump()
+    entries = len(audit.list())
+
+    with pytest.raises(DescriptionNotSavedError) as refused:
+        _update(cards, ctx, github, card, description="new body", **link_change)
+
+    assert refused.value.code == "description_conflict"
+    assert github.methods == [], "neither the old nor the new issue may be called"
+    assert cards.get(card.card_key).model_dump() == before
+    assert len(audit.list()) == entries
+
+
+def test_a_store_failure_after_the_write_leaves_the_host_ahead_and_a_sync_heals_it(
+    cards, ctx, github, intake, monkeypatch
+):
+    """D10: the host is never behind the card."""
+    card = _linked(cards, ctx, github)
+    intake.clear()
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("database is gone")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(cards, "update", boom)
+        with pytest.raises(RuntimeError, match="database is gone"):
+            _update(cards, ctx, github, card, description="new body")
+
+    assert github.methods == ["GET", "PATCH"], "the mirror must not have run"
+    assert intake == []
+    assert cards.get(card.card_key).description == "old body"
+    assert github.issue["body"] == "new body"
+
+    card_ops.sync_card_github(cards, ctx, card.card_key, transport=github.transport())
+
+    assert cards.get(card.card_key).description == "new body"
+
+
+def test_creating_a_card_cannot_adopt_an_issue_and_bring_a_description(
+    cards, ctx, audit, github
+):
+    with pytest.raises(DescriptionNotSavedError) as refused:
+        _make(cards, ctx, github, issue_ref=f"{_REPO}#42", description="mine")
+
+    assert refused.value.code == "description_conflict"
+    assert cards.list() == []
+    assert github.methods == []
+    assert audit.list() == []
+
+
+def test_with_sync_off_an_adopting_card_keeps_its_local_description(
+    cards, ctx, github, monkeypatch
+):
+    monkeypatch.setattr(github_sync, "get_settings", Settings)
+
+    card = _make(cards, ctx, github, issue_ref=f"{_REPO}#42", description="mine")
+    updated = _update(cards, ctx, github, card, description="mine too")
+
+    assert card.description == "mine"
+    assert updated.description == "mine too"
+    assert github.methods == []
+
+
+def test_rest_and_mcp_refuse_a_conflicting_description_the_same_way(client, cards, github):
+    card = cards.create(
+        CardCreate(title="Widget throughput", issue_ref=f"{_REPO}#42", description="old body")
+    )
+    github.issue |= {"body": "edited on the host"}
+
+    rest = client.patch(f"/api/cards/{card.card_key}", json={"description": "new body"})
+    mcp = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "cfactory_update_card",
+                "arguments": {"card_key": card.card_key, "description": "new body"},
+            },
+        },
+    ).json()
+    created = client.post(
+        "/api/cards",
+        json={"title": "t", "issue_ref": f"{_REPO}#44", "description": "mine"},
+    )
+
+    assert rest.status_code == 409
+    assert rest.json()["detail"]["reason"] == "description_conflict"
+    assert rest.json()["detail"]["message"]
+    tool = json.loads(mcp["result"]["content"][0]["text"])
+    assert tool["reason"] == "description_conflict"
+    assert tool["error"] == rest.json()["detail"]["message"]
+    assert created.status_code == 409
+    assert created.json()["detail"]["reason"] == "description_conflict"
+    assert github.patches == []
+    assert cards.get(card.card_key).description == "old body"

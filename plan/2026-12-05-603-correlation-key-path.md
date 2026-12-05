@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 603
 spec: spec/2026-12-05-603-correlation-key-path.md
 coders:

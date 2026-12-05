@@ -5,11 +5,11 @@ spec: spec/2026-12-05-603-correlation-key-path.md
 coders:
   1: claude # Fable-only wave; the two route edits are independent of other work.
   2: claude # Fable-only wave; tests follow step 1 in the same worktree.
-  3: claude # Fable-only wave; verification and PR after steps 1 and 2.
+  # Step 3 (checks, push, PR) stays with the team lead, which is also Claude in this wave.
 tiers:
   1: "light — mechanical edit of two files, about 20 changed lines, covered by existing route tests"
   2: "standard — new regression tests, about 70 lines in two test files"
-  3: "light — run existing checks and open the PR; no file change expected"
+  3: "light — team lead runs existing checks and opens the PR; no file change expected"
 reviewers:
   - codex (plan) # Plan review before approval: route order and test design.
   - codex (diff) # Diff review by a provider other than the implementer.
@@ -39,6 +39,8 @@ Issue-intake work has correlation keys of the form `owner/repo#n`. Seven backend
 
 Line numbers are for `origin/dev` at d510f1d. If the branch has moved, find the lines by the route string.
 
+Who does what: the wave's implementer does steps 1 and 2 and, under this wave's owner-approved rules, commits each step in the team worktree (step 1 as its own commit, then step 2). The team lead does step 3: checks, evidence, push and PR. Nobody merges.
+
 Local commands use the main clone's virtualenv: `ln -sfn /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv apps/backend/.venv`, then `PY=apps/backend/.venv/bin/python`. Do not commit the symlink.
 
 ## Steps
@@ -49,6 +51,7 @@ Local commands use the main clone's virtualenv: `ln -sfn /mnt/code/Source-home/G
    - Put this comment directly above the evidence decorator: `# Order matters with the path converter (#603): evidence first (a file may be named "timeline" or "process"), bare detail last.` Put this comment directly above the bare detail decorator: `# Keep last: the path converter also matches every /api/workitems/<key>/<suffix> route above (#603).`
    - `apps/backend/cfactory/routes_live_agents.py:58`: `@router.websocket("/api/live-agents/{correlation_key:path}/ws")`. Do not touch `/api/live-agents` at line 24.
    - Self-check: `grep -c 'correlation_key:path' apps/backend/cfactory/routes_workitems.py` prints 6, `grep -c 'correlation_key}' apps/backend/cfactory/routes_workitems.py apps/backend/cfactory/routes_live_agents.py` prints 0 for both files, and `grep -n '@router.get("/api/workitems/' apps/backend/cfactory/routes_workitems.py` lists evidence, timeline, process, bare detail in that order.
+   Commit step 1 on its own before step 2 starts (`fix(api): accept correlation keys with a slash in work-item routes (#603)`); the red checks in `## Tests` restore files from `HEAD`.
    Deps: none
    Traps: The order is the fix. With the bare route first, `/api/workitems/100/timeline` returns 404 `no work item for '100/timeline'`; with evidence after timeline, `/api/workitems/100/evidence/screenshots/timeline` reaches `get_timeline` with key `100/evidence/screenshots` (both confirmed in a scratch copy). Do not reformat or reorder anything else in the file: other teams edit it in this wave. The ruff and mypy ratchets in `code-quality.yml` count violations per changed file against the base, so add no new violation.
 
@@ -64,7 +67,7 @@ Local commands use the main clone's virtualenv: `ln -sfn /mnt/code/Source-home/G
    Deps: 1
    Traps: Never write a raw `#` in a test URL: the client treats it as a fragment and the server sees only `o/r`. `tests/` has no package-relative imports for helpers; keep the new tests in the two existing files so `uncollected-tests-allowlist.toml` and the test-collection gate are not involved. Match the style of the surrounding tests; no new fixtures.
 
-3. **Contract, full checks and PR.** → verify by the commands in `## Tests`, all passing.
+3. **Contract, full checks and PR (team lead).** → verify by the commands in `## Tests`, all passing.
    - Run `PYTHONPATH=apps/backend $PY scripts/dump_api_contract.py --check`. Expected: `apps/frontend-web/src/api-contract.json is up to date with the backend.` Only if it reports drift: run it without `--check`, confirm the diff holds nothing but this change, commit the file, and record it under `## Deviations`.
    - Run the full backend suite and the lint commands in `## Tests`.
    - Confirm `git diff --name-only origin/dev...HEAD` lists only paths in `files:` and that `openapi.yaml` is unchanged.
@@ -101,7 +104,11 @@ Codex plan review (`codex exec --sandbox read-only`, 2026-12-05), round 1: NOT R
 
 Also confirmed by the reviewer: bare detail last fixes the plain-key timeline match; encoded and decoded slash forms reach the same handler; the WebSocket path matches; the OpenAPI path and method map is unchanged.
 
-Round 2: see below.
+Round 2: NOT READY, one finding; all round 1 fixes and the routing, WebSocket-match and OpenAPI claims CONFIRMED. The reviewer could not run the end-to-end checks in its sandbox (its pane-stream probe timed out), so the 131-pass baseline and the contract check stay UNVERIFIED by it; the planner ran both in a scratch copy.
+
+- F1 [blocker] CONFIRMED: the draft handed step 3 (checks, push, PR) to a worker. Fixed: step 3 stays with the team lead and is removed from `coders:`; step 1's commit before the red checks is now explicit.
+
+Two rounds is the limit for this wave. The plan was approved unseen under the owner's rule for this wave after these fixes; F2 of round 1 remains an accepted, recorded behaviour change.
 
 ## Deviations
 

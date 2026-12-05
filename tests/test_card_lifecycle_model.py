@@ -197,6 +197,7 @@ def test_named_initial_cases_are_distinct_engine_states() -> None:
         ("overlap: dispatched plan, no tier", 0, "no_tier"),
         ("overlap: dispatched test, no build", 2, "stage_already_running"),
         ("overlap: queued test, no build, no project", 2, "no_build_to_verify"),
+        ("build done and correlated, no project", 2, "no_intake_project"),
         ("full sequence, no project", 1, "no_intake_project"),
         ("build done, not correlated", 2, "no_build_to_verify"),
         ("correlated, no build", 2, "no_build_to_verify"),

@@ -105,6 +105,10 @@ INITIAL: dict[str, State] = {
     ),
     "overlap: dispatched test, no build": _start((None, None, "dispatched"), correlation=True),
     "overlap: queued test, no build, no project": _start((None, None, "queued"), project=False),
+    # Isolates the project guard for TEST: the build is done and correlated.
+    "build done and correlated, no project": _start(
+        (None, "done", "queued"), (None, "completed", None), project=False, correlation=True
+    ),
 }
 
 
@@ -208,6 +212,8 @@ def item_of(slices: Slots) -> WorkItem:
 
     return WorkItem(
         correlation_key=KEY,
+        created_at=MOMENT,
+        updated_at=MOMENT,
         **{
             STAGE_SERVICE[stage].value: ServiceState(status=status)
             for stage, status in zip(SEQUENCE, slices, strict=True)

@@ -146,6 +146,7 @@ async def handle_message(
                 apply_status,
                 cards,
                 work_item,
+                event=event,
                 on_dispatch=card_ops.dispatch_recorder(ctx),
             )
         )

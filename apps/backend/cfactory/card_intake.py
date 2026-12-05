@@ -51,11 +51,12 @@ from uuid import uuid4
 import httpx
 from factory_common.logsafe import sanitize_log
 
+from . import card_scope
 from .actions import STOP_TASK_ENDPOINT, PreparedAction, execute_action
 from .cards import Card, CardStore
 from .config import Settings, get_settings
 from .git_config import clone_url, qualify_repo
-from .models import Service, Stage, WorkItem
+from .models import CompletionEvent, Service, Stage, WorkItem
 from .status_taxonomy import is_done, is_failure_or_stuck, is_terminal
 
 logger = logging.getLogger(__name__)
@@ -1243,10 +1244,37 @@ def card_status_for(item: WorkItem, *, remaining: bool = False) -> str | None:
     return None
 
 
+def _card_for_event(cards: CardStore, key: str, event: CompletionEvent | None) -> Card | None:
+    """The card an event settles (#583 D4), or None when it cannot be told.
+
+    Cards in different repositories can share one key. A live card that owns the
+    event (its dispatch ref matches and no claimant elsewhere matches too) wins;
+    with no live match the oldest live card is chosen only when every claimant
+    sits in one verifiable repository (or is alone), as before.
+    """
+    live = cards.list_by_correlation_key(key)
+    if not live:
+        return None
+    every = card_scope.claimants(cards, key)
+    repos = {c.card_key: card_scope.effective_repository_id(cards, c) for c in every}
+    if event is not None and any(card_scope.matches_event(c, event) for c in live):
+        for card in live:
+            others = [(o, repos[o.card_key]) for o in every if o.card_key != card.card_key]
+            if card_scope.owns_event(card, event, others, repos[card.card_key]):
+                return card
+    else:
+        shared = set(repos.values())
+        if len(every) == 1 or (len(shared) == 1 and None not in shared):
+            return live[0]
+    logger.warning("no card settled for shared correlation key %s", sanitize_log(key))
+    return None
+
+
 def apply_status(
     cards: CardStore,
     item: WorkItem,
     *,
+    event: CompletionEvent | None = None,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
     on_dispatch: Callable[[str, dict[str, Any]], None] | None = None,
@@ -1259,11 +1287,14 @@ def apply_status(
     write-back keeps working across a sequence instead of only for a single stage.
 
     A no-op when no card is joined to this correlation key (the ordinary
-    GitHub-issue case) and nothing changed.
+    GitHub-issue case) and nothing changed. ``event`` picks the card when several
+    share the key (``_card_for_event``); the card is then settled against its own
+    scoped view of the item, never the runs of another repository's card.
     """
-    card = cards.get_by_correlation_key(item.correlation_key)
+    card = _card_for_event(cards, item.correlation_key, event)
     if card is None or card.is_investigation:
         return None
+    item = card_scope.scoped_item(cards, card, item)[0]
     settled = _settle(cards, card, item)
     advanced = _advance(
         cards, settled, settings=settings, transport=transport, on_dispatch=on_dispatch

@@ -164,6 +164,7 @@ The round-2 fixes were not re-reviewed (round limit). The diff review after impl
 - Step 3: `card_scope.py` also imports `GitResourceNotFoundError` from `git_connections` (where the class is defined; `cards` only re-imports it, which `mypy --strict` rejects as an implicit re-export). The rule that matters, no import of `card_intake` or `mcp`, holds.
 - Step 3: one extra public helper, `card_scope.other_claimants(cards, card, key)`, builds the `(claimant, effective repository)` list once so `scoped_item` and the step 4 write-back share it.
 - Step 3: `_repos` in the tests reuses the tenant's existing connection (a tenant may hold one GitHub connection per host), instead of one `create_connection` per call.
+- Step 4: in the "same repository, no ref match: the oldest settles" test both cards carry `ref` equal to the key. A ref that is neither the key nor any event's task id leaves the card with an empty scoped view (D1 exclusivity), so it cannot settle; the plan's own trap says so. Same-repository cards with the key as ref keep today's behaviour.
 
 ## Evidence
 

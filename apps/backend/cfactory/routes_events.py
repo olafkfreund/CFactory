@@ -61,6 +61,7 @@ async def ingest_event(
                 apply_status,
                 cards,
                 work_item,
+                event=event,
                 transport=transport,
                 on_dispatch=card_ops.dispatch_recorder(ctx),
             )

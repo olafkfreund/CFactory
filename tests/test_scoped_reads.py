@@ -371,3 +371,145 @@ def test_effective_repository_follows_dispatch_resolution(cards):
     assert card_scope.effective_repository_id(cards, unpinned) is None
     assert card_scope.effective_repository_id(cards, elsewhere) is None
     assert card_scope.effective_repository_id(cards, dangling) is None
+
+
+# ── step 4: write-back picks the card the event belongs to ────────────────────
+
+
+def _post(client, event_id: str, service: str, task_id: str, key: str = "5"):
+    body = {
+        "id": event_id,
+        "service": service,
+        "task_id": task_id,
+        "correlation_key": key,
+        "status": "completed",
+        "time": _T0.isoformat(),
+    }
+    assert client.post("/api/events", json=body).status_code == 200
+
+
+def _code_status(cards: CardStore, card: Card) -> str | None:
+    return (cards.get(card.card_key).stage_runs.get("code") or {}).get("status")
+
+
+def test_event_settles_only_the_card_whose_ref_matches(cards, client):
+    older, newer = _two_claimants(cards)  # refs af-a1 (older) and af-b1 (newer)
+
+    _post(client, "w1", "aifactory", "b1")
+
+    assert _code_status(cards, newer) != "dispatched"
+    assert _code_status(cards, older) == "dispatched"
+
+
+def test_event_matching_no_card_in_different_repositories_changes_nothing(cards, client):
+    older, newer = _two_claimants(cards)
+
+    _post(client, "w2", "aifactory", "zzz")
+
+    assert _code_status(cards, older) == "dispatched"
+    assert _code_status(cards, newer) == "dispatched"
+
+
+def test_same_ref_in_two_repositories_settles_neither(cards, client):
+    one, two = _repos(cards, "acme/one", "acme/two")
+    a = _card(
+        cards,
+        "a",
+        correlation_key="5",
+        repository_id=one,
+        stage_runs=_run("code", "aifactory", "5"),
+    )
+    b = _card(
+        cards,
+        "b",
+        correlation_key="5",
+        repository_id=two,
+        stage_runs=_run("code", "aifactory", "5"),
+    )
+
+    _post(client, "w3", "aifactory", "5")
+
+    assert _code_status(cards, a) == "dispatched"
+    assert _code_status(cards, b) == "dispatched"
+
+
+def test_same_repository_without_a_ref_match_settles_the_oldest(cards, client):
+    (one,) = _repos(cards, "acme/one")
+    a = _card(
+        cards,
+        "a",
+        correlation_key="5",
+        repository_id=one,
+        stage_runs=_run("code", "aifactory", "5"),
+    )
+    b = _card(
+        cards,
+        "b",
+        correlation_key="5",
+        repository_id=one,
+        stage_runs=_run("code", "aifactory", "5"),
+    )
+
+    _post(client, "w4", "aifactory", "other")
+
+    assert _code_status(cards, a) != "dispatched"
+    assert _code_status(cards, b) == "dispatched"
+
+
+def test_deleted_claimant_elsewhere_blocks_an_unmatched_event(cards, client):
+    one, two = _repos(cards, "acme/one", "acme/two")
+    live = _card(
+        cards,
+        "live",
+        correlation_key="5",
+        repository_id=one,
+        stage_runs=_run("code", "aifactory", "x"),
+    )
+    gone = _card(
+        cards,
+        "gone",
+        correlation_key="5",
+        repository_id=two,
+        stage_runs=_run("code", "aifactory", "y"),
+    )
+    cards.delete(gone.card_key)
+
+    _post(client, "w5", "aifactory", "other")
+
+    assert _code_status(cards, live) == "dispatched"
+
+
+def test_deleted_claimant_that_also_matches_blocks_the_live_card(cards, client):
+    one, two = _repos(cards, "acme/one", "acme/two")
+    live = _card(
+        cards,
+        "live",
+        correlation_key="5",
+        repository_id=one,
+        stage_runs=_run("code", "aifactory", "t1"),
+    )
+    gone = _card(
+        cards,
+        "gone",
+        correlation_key="5",
+        repository_id=two,
+        stage_runs=_run("code", "aifactory", "t1"),
+    )
+    cards.delete(gone.card_key)
+
+    _post(client, "w6", "aifactory", "t1")
+
+    assert _code_status(cards, live) == "dispatched"
+
+
+def test_ref_of_another_service_does_not_match(cards, client):
+    (one,) = _repos(cards, "acme/one")
+    card = _card(
+        cards,
+        "c",
+        correlation_key="5",
+        repository_id=one,
+        stage_runs=_run("code", "aifactory", "t9"),
+    )
+
+    assert card_scope.matches_event(card, _event("m1", "pfactory", "t9")) is False

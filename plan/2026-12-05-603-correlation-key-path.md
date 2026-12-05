@@ -112,7 +112,7 @@ Two rounds is the limit for this wave. The plan was approved unseen under the ow
 
 ## Deviations
 
-None yet.
+- Step 1: the comment above the evidence decorator is wrapped over two lines, with the same words. On one line it is 127 characters, and the blocking `ruff check` job fails with E501 (limit 100).
 
 ## Evidence
 

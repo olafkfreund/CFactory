@@ -141,3 +141,36 @@ allows two), so these two fixes are not re-reviewed.
 - codex-plan r2: 2 findings
 - codex-plan r2 F1 [blocker] Probe-only dispatched starts could fail the progress check => fixed (step 2 keeps their terminal transitions)
 - codex-plan r2 F2 The green run did not report its fairness assumption => fixed (step 2 report metadata, step 3 CLI and MCP check)
+
+### Diff review follow-up
+
+- Step 4, fixed: `.github/workflows/test.yml` supplies the PR head SHA and the
+  non-PR event SHA separately. A PR with no head SHA fails commit validation
+  even when the base and checked-out commit are valid. The regression in
+  `tests/test_card_lifecycle_model.py` resolves the workflow's environment
+  expressions before invoking its shell step.
+- Step 3, needs the owner: `verify/history.tsv` records runs at `1b0edd5` and
+  `8d08fac`. `git merge-base --is-ancestor <sha> HEAD` exited 1 for each, and
+  `git for-each-ref --contains <sha>` exited 0 with no refs for either. The
+  owner needs to decide how to publish the original commits or regenerate the
+  evidence sequence on reachable revisions while honoring the approved
+  append-only history requirement.
+
+Test evidence (using a disposable copy of the backend virtualenv with the
+plan's `factory-cli` pin installed):
+
+- Red before the workflow fix: `PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest -q tests/test_card_lifecycle_model.py::test_gate_refuses_a_missing_pull_request_head`
+  exited 1 with 1 failed and 1 warning. The workflow exited 0 and printed
+  `Verification ledger passed`. The same command after the fix exited 0
+  with 1 passed and 1 warning.
+- Green: `PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest -q tests/test_card_lifecycle_model.py tests/test_card_intake.py`
+  exited 0 with 65 passed and 1 warning.
+- `apps/backend/.venv/bin/ruff check tests/test_card_lifecycle_model.py` exited 0
+  with 0 findings.
+- `PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest -q` exited 1
+  with 2 failed, 1681 passed, 1 skipped and 2 warnings. Both failures were in
+  `tests/test_ratchet_foreign_errors.py` because the `mypy` on `PATH` could
+  not load `pydantic.mypy`.
+- `PATH="$PWD/apps/backend/.venv/bin:$PATH" PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest -q tests/test_ratchet_foreign_errors.py`
+  exited 0 with 3 passed and 1 warning. The full suite ran once.
+- `git diff --check` exited 0 with 0 findings.

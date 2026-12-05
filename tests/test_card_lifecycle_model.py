@@ -360,14 +360,21 @@ def _gate(repo: Path, event: str, head: str, base: str = "") -> subprocess.Compl
     """Run the workflow step's own script, as the Backend pytest job does."""
     workflow = yaml.safe_load((REPO / ".github/workflows/test.yml").read_text())
     step = next(s for s in workflow["jobs"]["backend"]["steps"] if s.get("name") == GATE)
-    assert set(step["env"]) == {"EVENT_NAME", "BASE_SHA", "HEAD_SHA"}
+    is_pr = event == "pull_request"
+    context = {
+        "github.event_name": event,
+        "github.event.pull_request.base.sha": base if is_pr else "",
+        "github.event.pull_request.head.sha": head if is_pr else "",
+        "github.event.before": "" if is_pr else base,
+        "github.sha": _git(repo, "rev-parse", "HEAD") if is_pr else head,
+    }
     env = {
         "PATH": os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]),
         "HOME": str(repo.parent),
-        "EVENT_NAME": event,
-        "BASE_SHA": base,
-        "HEAD_SHA": head,
     }
+    for name, expression in step["env"].items():
+        keys = expression.removeprefix("${{ ").removesuffix(" }}").split(" || ")
+        env[name] = next((context[key] for key in keys if context[key]), "")
     return subprocess.run(  # noqa: S603 - the repository's own workflow step
         ["bash", "-c", step["run"]],  # noqa: S607
         cwd=repo,
@@ -415,6 +422,14 @@ def test_gate_refuses_an_unresolved_pull_request_commit(
 ) -> None:
     repo, commit = evidence
     result = _gate(repo, "pull_request", head or commit, commit if base is None else base)
+    assert result.returncode == 1
+    assert "cannot resolve the pull request base or head" in result.stdout
+
+
+def test_gate_refuses_a_missing_pull_request_head(evidence: tuple[Path, str]) -> None:
+    repo, base = evidence
+    _commit(repo, "README.md", "the checked-out merge result\n")
+    result = _gate(repo, "pull_request", "", base)
     assert result.returncode == 1
     assert "cannot resolve the pull request base or head" in result.stdout
 

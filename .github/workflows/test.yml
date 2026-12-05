@@ -63,7 +63,8 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
@@ -72,7 +73,7 @@ jobs:
           }
 
           if [ "$EVENT_NAME" = pull_request ]; then
-            head="$HEAD_SHA"
+            head="$PR_HEAD_SHA"
             base="$BASE_SHA"
             if ! is_commit "$head" || ! is_commit "$base"; then
               fail "cannot resolve the pull request base or head commit"

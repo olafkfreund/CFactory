@@ -160,6 +160,7 @@ The round-2 fixes were not re-reviewed (round limit). The diff review after impl
 
 ## Deviations
 
+- Step 2: the two `CardStore` methods sit just above `CardStore.list`, not next to `get_by_correlation_key`: below `list`, a `list[Card]` annotation resolves to that method under `mypy --strict` and the ratchet counts it as two new errors.
 - Step 3: `card_scope.py` also imports `GitResourceNotFoundError` from `git_connections` (where the class is defined; `cards` only re-imports it, which `mypy --strict` rejects as an implicit re-export). The rule that matters, no import of `card_intake` or `mcp`, holds.
 - Step 3: one extra public helper, `card_scope.other_claimants(cards, card, key)`, builds the `(claimant, effective repository)` list once so `scoped_item` and the step 4 write-back share it.
 - Step 3: `_repos` in the tests reuses the tenant's existing connection (a tenant may hold one GitHub connection per host), instead of one `create_connection` per call.

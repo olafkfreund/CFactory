@@ -119,7 +119,9 @@ Two rounds is the limit for this wave. The plan was approved unseen under the ow
 - Neighbouring tests (workitems, live agent proxy, task process, tenant scoping, token gate, cost routing, workers): 138 passed, exit 0.
 - Red check for the fix (route files from origin/dev, `-k slash`): 5 failed (404 / WebSocket connect); restored, 17 passed.
 - `dump_api_contract.py --check`: up to date. `ruff format --check`: 72 files formatted. `ruff check`: passed. Ruff and mypy ratchets: no new violations.
-- Full `pytest -q` and the order red checks are left to CI (the Codex diff review reproduced the three order probes at route level).
+- Order red check 1 (`get_workitem` moved above `get_timeline`, `-k "not_swallowed or slash"`): 3 failed, including `test_plain_key_suffix_routes_not_swallowed` (404) and `test_slash_key_detail_timeline_process`; restored, 6 passed.
+- Order red check 2 (`get_evidence_media` moved below `get_process`): 1 failed, `test_evidence_named_like_a_suffix_route_not_swallowed`; restored, 6 passed. Both run by the manager.
+- Full `pytest -q` is left to CI.
 
 ## Review triage
 

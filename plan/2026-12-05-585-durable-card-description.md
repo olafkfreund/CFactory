@@ -1,0 +1,155 @@
+---
+status: draft
+issue: 585
+spec: spec/2026-12-05-585-durable-card-description.md
+coders:        # this wave is Fable-only: every step is done by a Claude team member
+  1: claude    # independent: schema-only edit with its own test
+  2: claude    # independent: one pure function with its own test
+  3: claude    # independent: provider write with its own provider-level tests
+  4: claude    # sequential after 3, same Claude team
+  5: claude    # sequential after 4, same Claude team
+  6: claude    # documentation, after 5
+  7: claude    # final verification
+tiers:
+  1: "light — two dict/text edits in one file, checked by an existing test module"
+  2: "light — one small pure function, checked by a new assertion on the request body"
+  3: "standard — new outbound write on two providers, each with a regression test"
+  4: "heavy — check-then-write against the record of truth; a wrong check overwrites someone's issue body"
+  5: "standard — local wiring in card_ops and two error renderers, with REST/MCP regression tests"
+  6: "light — documentation only"
+  7: "light — runs existing checks"
+reviewers:
+  - codex # plan review of this draft before approval
+  - codex # diff review after the last step, given only this plan, git diff and the reviewer contract
+files:
+  - intent/2026-12-05-585-durable-card-description.md
+  - spec/2026-12-05-585-durable-card-description.md
+  - plan/2026-12-05-585-durable-card-description.md
+  - apps/backend/cfactory/mcp.py
+  - apps/backend/cfactory/github_sync.py
+  - apps/backend/cfactory/git_providers.py
+  - apps/backend/cfactory/card_ops.py
+  - apps/backend/cfactory/routes_cards.py
+  - tests/test_mcp_board_tools.py
+  - tests/test_github_sync.py
+  - tests/test_git_providers.py
+  - docs/guides/planning-board.md
+  - docs/guides/github-card-sync.md
+  - apps/frontend-web/src/api-contract.json # only if step 7's contract check asks for a regeneration
+  - openapi.yaml # only if step 7's contract check asks for a regeneration
+dependencies: []
+---
+
+# Plan: Durable card description through MCP create/update and issue sync
+
+## Approved decisions (copied from the spec)
+
+- **Law kept**: on a card with an `issue_ref`, `description` IS the issue body. The host stays the record of truth.
+- **D1** `description` (`["string", "null"]`) joins `_CARD_FIELDS` in `mcp.py`; it feeds both the create and the update tool.
+- **D2** A new issue's body is: board marker, then the description (if set), then the acceptance criteria.
+- **D3** One coroutine `update_issue_body(provider, number, body) -> IssueData` in `git_providers.py`. GitHub: `PATCH /repos/{repo}/issues/{n}` `{"body": ...}`. GitLab: `PUT /api/v4/projects/{id}/issues/{iid}` `{"description": ...}`. Any other provider raises `NotImplementedError`. The `IssueProvider` protocol is NOT widened and nothing under `apps/backend/runners/` is edited.
+- **D4** Version check by body comparison, no new column, no migration. For a linked card on a sync-on tenant: fetch the issue; host body equals the supplied description → success without a write; host body differs from the card's stored description → `description_conflict`; otherwise write and return the body the host answered with. `None` and `""` are equal.
+- **D5** Failure is a refusal of the whole call, raised before `store.update`: `DescriptionNotSavedError(code, message)` with code `description_conflict` or `description_not_saved`. Nothing is stored, `_github` and `_intake` do not run. REST: `409 {"reason": code, "message": message}`. MCP: `{"error": message, "reason": code}`. An attempted host write is audited as `push_card_description` with `ok` true or false.
+- **D6** On a sync-on tenant, `create_card` with `issue_ref` and a non-empty `description`, and `update_card` that changes `issue_ref` and supplies `description`, are refused with `description_conflict` before anything is stored or sent.
+- **D7** `update_card` order: load, refuse investigation cards, D6 check, push, replace the supplied description by the saved body, `store.update`, audit, `_github`, `_intake`.
+- **D8** Sync-off tenants and unlinked cards keep today's behaviour. `issue_import.py` is not changed.
+
+## Steps
+
+1. `apps/backend/cfactory/mcp.py:184-219` (`_CARD_FIELDS`) and `:319-331` (`cfactory_update_card`): add after the `title` entry
+   `"description": {"type": ["string", "null"], "description": ...}`. The text says: free-form markdown brief; on a card that tracks an issue it is the issue body, the call writes it to the issue and is refused with reason `description_conflict` when the issue body changed since the card last synced; `null` clears it. In the update tool's description add `description` to the listed fields. Do not touch the handlers (`_tool_create_card` `:1359`, `_tool_update_card` `:1364`): they already pass every argument to `CardCreate` / `CardUpdate`.
+   Test in `tests/test_mcp_board_tools.py`: `tools/list` shows `description` in both tools' `inputSchema.properties`; create a card with a description over MCP and read it back over REST; update it over MCP and read it back (this module runs with sync off, so the value is stored locally).
+   → verify by `PYTHONPATH=apps/backend apps/backend/.venv/bin/pytest tests/test_mcp_board_tools.py -q`
+   Deps: none
+   Traps: `CardCreate`/`CardUpdate` are `extra="forbid"`; do not add a second validation layer. `cfactory_move_card` and `cfactory_reprioritise_card` have their own schemas and must not gain the field.
+
+2. `apps/backend/cfactory/github_sync.py:151-157` (`_issue_body`): after the marker line, when `card.description` is set, append a blank line and the description; then the existing acceptance-criteria block unchanged.
+   Test in `tests/test_github_sync.py`: a `ready` card with a description opens an issue whose POST body (`json.loads(github.posts[0].content)["body"]`) starts with the marker and contains the description and `- [ ] p99 < 100ms`; a card without a description produces the body it produces today.
+   → verify by `PYTHONPATH=apps/backend apps/backend/.venv/bin/pytest tests/test_github_sync.py -q`
+   Deps: none
+   Traps: `FakeGitHub` (`tests/test_github_sync.py:72-92`) answers every request with `self.issue`, which has no `body`, so the mirror clears the card's description after create. Assert on the request, or make the fake keep the posted body; do not assert on the card unless the fake returns the body.
+
+3. `apps/backend/cfactory/git_providers.py`:
+   - `HttpGitHubProvider`, after `fetch_issue` (`:378-382`): `async def update_issue_body(self, number: IssueRef, body: str) -> IssueData` — `PATCH /repos/{self._repo}/issues/{as_issue_int(number, 'GitHub')}` with `json={"body": body}`, `raise_for_status()`, return `self._parse_issue(resp.json())`. Same client and shape as `create_issue` (`:361-376`).
+   - Module level, before `build_provider` (`:979`): `async def update_issue_body(provider: IssueProvider, number: IssueRef, body: str) -> IssueData`. `isinstance(provider, HttpGitHubProvider)` → its method. `isinstance(provider, GitLabProvider)` (import from `runners.github.providers.gitlab_provider`) → `async with provider._client() as client: resp = await client.put(f"/api/v4/projects/{provider._project_id}/issues/{as_issue_int(number, 'GitLab')}", json={"description": body})`, `raise_for_status()`, return `provider._parse_issue_data(resp.json())`. Anything else → `raise NotImplementedError(f"{provider.provider_type.value}: issue body update is not supported")`.
+   - Add `update_issue_body` to `__all__` (`:80-88`).
+   Tests in `tests/test_git_providers.py`: extend `FakeGitLab.handler` (`:94-101`) to record `PUT` requests in a new `puts` list and apply the sent `description` to `self.issue`; assert the URL raw path is `/api/v4/projects/acme%2Fwidgets/issues/<iid>` (the IID, not the row id) and the returned `IssueData.body`. Add the same for GitHub with an `httpx.MockTransport` (PATCH path and JSON body).
+   → verify by `PYTHONPATH=apps/backend apps/backend/.venv/bin/pytest tests/test_git_providers.py -q`
+   Deps: none
+   Traps: never edit `apps/backend/runners/**` (vendored, drift-gated by `.github/workflows/factory-github-drift.yml`). Do not add the method to the `IssueProvider` protocol (`:111-165`): the vendored providers must keep satisfying it and tests assert that. The GitLab test seam is `monkeypatch.setattr(GitLabProvider, "_client", ...)` (`tests/test_git_providers.py:106-124`), so the helper must go through `provider._client()`. `FakeGitLab` treats every non-POST as a GET today; keep `gets` meaning GET only.
+
+4. `apps/backend/cfactory/github_sync.py` (new code after `_fetch_issue`, `:201-204`; docstring `:22-29`):
+   - `class DescriptionNotSavedError(Exception)` with `code` and `message` attributes, same shape as `card_ops.StageRefusedError` (`card_ops.py:69-81`).
+   - `def issue_sync_on(store, issue_ref, repository_id, *, settings=None, actor=SYSTEM_ACTOR, audit=None) -> bool`: `IssueRef.parse(issue_ref)` is `None` → `False`; else `sync_enabled(store.git_target_for(settings or get_settings(), repository_id=repository_id, project=ref.project, actor=actor, audit=audit))`.
+   - `def maybe_push_description(store, card, description, *, settings=None, transport=None, actor=SYSTEM_ACTOR, audit=None) -> dict[str, Any] | None`:
+     - `None` ("not a push event") when `card.is_investigation`, when `IssueRef.parse(card.issue_ref)` is `None`, or when `sync_enabled(store.git_target_for_card(card, settings, actor=actor, audit=audit))` is false.
+     - `want = description or ""`, `expected = card.description or ""`.
+     - Build the provider once (`_provider(ref.project, target, transport)`), `issue = run_sync(provider.fetch_issue(ref.number))`, `host = issue.body or ""`.
+     - `host == want` → return `{"written": False, "description": issue.body or None}`.
+     - `host != expected` → raise `DescriptionNotSavedError("description_conflict", "the issue body changed since this card last synced; sync the card and retry")`.
+     - else `saved = run_sync(update_issue_body(provider, ref.number, want))`, return `{"written": True, "description": saved.body or None}`.
+     - Any exception other than `DescriptionNotSavedError` from building the provider, the fetch or the write: `error_id = error_reference(logger, f"issue body update failed for {card.card_key}", exc)` and raise `DescriptionNotSavedError("description_not_saved", f"the issue body could not be saved (reference {error_id})") from None`. Same reasoning and `noqa: BLE001` as `sync_card` (`:315-331`).
+     - Above the write, one comment: `# shortcut: no conditional update on GitHub/GitLab issues, an edit between the fetch and the write is overwritten; upgrade when a host offers If-Match.`
+   - Update the module docstring's "card -> issue" bullet: there are now two writes, `create_issue` and the explicit, version-checked body update; a title edit is still not propagated.
+   Tests in `tests/test_github_sync.py` (extend `FakeGitHub`: record `PATCH` in `patches`, apply the sent `body` to `self.issue`, keep `gets` GET-only; allow a per-method failure status so a failing PATCH can be simulated after a good GET): equal body → no PATCH; changed-on-host body → `description_conflict` and no PATCH; happy path → one PATCH with the body and the saved body returned; PATCH 500 → `description_not_saved` whose message matches `_REFERENCE_RE` and contains no host name; sync off or no `issue_ref` → `None` and no request.
+   → verify by `PYTHONPATH=apps/backend apps/backend/.venv/bin/pytest tests/test_github_sync.py -q`; red evidence: run the new tests before writing the function and keep the failing output.
+   Deps: 3
+   Traps: this module never leaks exception text to a caller (CWE-209): only the reference id. Build the provider once — each `build_provider` call fetches the credential and writes an audit entry. `get_settings` is monkeypatched on `github_sync` in the tests, so resolve settings inside this module. Do not write `github_sync_error` on a refusal: the card must stay byte-identical. Do not use `updated_at`.
+
+5. Wiring.
+   - `apps/backend/cfactory/card_ops.py`: import `DescriptionNotSavedError`, `issue_sync_on`, `maybe_push_description` from `.github_sync` (`:44`). Add `_record_push(ctx, card_key, ok)` next to `_record_sync` (`:199-210`): `kind="push_card_description"`, `target_service="git_provider"`, `status_code` 200 or 0.
+   - `create_card` (`:328-346`), first statement: if `data.description and data.issue_ref and issue_sync_on(store, data.issue_ref, data.repository_id, actor=ctx.actor, audit=ctx.audit)` → raise `DescriptionNotSavedError("description_conflict", "adopting an existing issue takes its body as the description; create the card without a description, then update it")`. Nothing else changes in create.
+   - `update_card` (`:349-375`), after the investigation check and before `store.update` (`:371`): `fields = changes.model_dump(exclude_unset=True)`. When `"description" in fields`:
+     - if `"issue_ref" in fields` and `fields["issue_ref"] != card.issue_ref` and `issue_sync_on(store, fields["issue_ref"], fields.get("repository_id", card.repository_id), ...)` → raise the same `description_conflict` (message: adopt first, then update the description);
+     - else call `maybe_push_description(store, card, fields["description"], transport=transport, actor=ctx.actor, audit=ctx.audit)`; on `DescriptionNotSavedError` call `_record_push(ctx, card_key, ok=False)` and re-raise; on a dict result call `_record_push(ctx, card_key, ok=True)` and set `fields["description"] = result["description"]`; on `None` leave `fields` as supplied.
+     Then `store.update(card_key, fields)` and the rest unchanged.
+   - `apps/backend/cfactory/routes_cards.py`: import the error from `.card_ops` (`:35`); in `create_card` (`:111-135`) and `update_card` (`:248-283`) add `except DescriptionNotSavedError as exc: raise HTTPException(status_code=HTTPStatus.CONFLICT, detail={"reason": exc.code, "message": exc.message}) from None` — the shape used at `:79-83`.
+   - `apps/backend/cfactory/mcp.py`: import the error (`:68`) and add to `_TOOL_ERRORS` after the `StageRefusedError` row (`:1735`): `(DescriptionNotSavedError, lambda exc: {"error": exc.message, "reason": exc.code})`.
+   Tests:
+   - `tests/test_github_sync.py`: linked card, `update_card` with a new description → one PATCH, returned card's description equals the saved body, audit has `push_card_description` ok; host body edited behind the card's back → raises, no PATCH, `cards.get(key)` equals the card before the call (compare `model_dump()`), and a `ready` + `tier` card is not dispatched (`correlation_key` still `None`, no new POST); a non-description field sent in the same refused call is not stored; PATCH failure → `description_not_saved`, card unchanged, audit entry `ok=False`; `create_card` with `issue_ref` + description → raises and `cards.list()` is empty; the same create with sync off (re-patch `get_settings` as `test_sync_is_off_when_unconfigured` does, `:182`) stores the local description; REST `PATCH /api/cards/{key}` answers 409 with `detail.reason == "description_conflict"` and MCP `cfactory_update_card` answers the same `reason` (use the `client` fixture, `:114`).
+   - `tests/test_git_providers.py`: a GitLab-linked card updated through `card_ops.update_card` sends one PUT with `description` and returns the saved body; a stale GitLab body is a conflict with no PUT.
+   → verify by `PYTHONPATH=apps/backend apps/backend/.venv/bin/pytest tests/test_github_sync.py tests/test_git_providers.py tests/test_mcp_board_tools.py tests/test_board_parity.py -q`
+   Deps: 2, 4
+   Traps: one implementation for both transports — the logic lives in `card_ops`, the route and the MCP table only render. `ruff` forbids unused imports; `card_ops` must use what it imports. `tests/test_mcp_board_tools.py:236` pins that failed mutations on a missing card are not audited: the push audit entry is written only when the host was actually asked. `store.delete` leaves a tombstone that hides an issue from import, so there is no create-then-delete rollback. `store.git_target_for` may raise `GitResourceNotFoundError` for an unknown `repository_id`; let it propagate, both transports already render it. Other teams are editing `card_ops.py` and `mcp.py` in this wave (#574, #575): keep the hunks small and do not reformat neighbours.
+
+6. Docs.
+   - `docs/guides/planning-board.md:96` (field table, `description`): replace "a local edit to a card that tracks an issue is overwritten on the next sync" with the new rule (written to the issue when the body is unchanged since the last sync, otherwise 409 `description_conflict`; it replaces the whole issue body). `:256` (`cfactory_update_card` row): add `description`. `:1104` (failure table): take `description` out of the silently-overwritten list and add a row for the conflict.
+   - `docs/guides/github-card-sync.md:17-23` (ownership table): add a `description` row — owner GitHub; a board edit is pushed as an explicit, checked body update; conflict → refused.
+   → verify by `git diff --stat docs/` and the pre-commit hooks on commit.
+   Deps: 5
+   Traps: plain statements, no new headings; these guides feed `mkdocs.yml`/techdocs, so do not rename anchors.
+
+7. Verification run, no code unless a check fails:
+   `PYTHONPATH=apps/backend apps/backend/.venv/bin/pytest -q` (whole suite), `apps/backend/.venv/bin/ruff check apps/backend tests` and `ruff format --check`, `PYTHONPATH=apps/backend apps/backend/.venv/bin/python scripts/dump_api_contract.py --check`. If the contract check reports a difference, regenerate with the script's write mode and commit `apps/frontend-web/src/api-contract.json` (and `openapi.yaml` only if a check names it) in the same commit, and say why under `## Deviations`.
+   Deps: 1, 2, 3, 4, 5, 6
+   Traps: the worktree has no `apps/backend/.venv`; symlink it from the main clone (`ln -sfn /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv <worktree>/apps/backend/.venv`) and do not commit the link. Never skip hooks. `gh` watch commands need `--interval 60`. A CI failure shared by every PR (base image CVE) is reported as blocked, not polled.
+
+## Post-merge
+
+1. None on the cluster from this plan (no deploy, no Argo sync by agents). After the owner's normal release, RFactory#28 slice 2 can send `description` in create and update proposals.
+
+## Tests
+
+- `PYTHONPATH=apps/backend apps/backend/.venv/bin/pytest tests/test_mcp_board_tools.py tests/test_github_sync.py tests/test_git_providers.py tests/test_board_parity.py -q` → all pass, new tests included.
+- `PYTHONPATH=apps/backend apps/backend/.venv/bin/pytest -q` → no regression.
+- `PYTHONPATH=apps/backend apps/backend/.venv/bin/python scripts/dump_api_contract.py --check` → no difference.
+
+## Rollback
+
+Revert the PR. No migration, no stored data changes shape, no configuration. Issue bodies already written stay as written; they are ordinary issue edits.
+
+## Draft review
+
+Pending.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+None yet.
+
+## Review triage
+
+None yet.

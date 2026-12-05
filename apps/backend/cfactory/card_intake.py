@@ -43,7 +43,7 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
@@ -121,6 +121,10 @@ _HISTORY_MAX = 5  # earlier attempts kept per stage
 # A stop relay is not repeated within this window. It must exceed
 # ``execute_action``'s 10 s timeout, so a retry cannot overlap a relay in flight.
 _STOP_RELAY_GRACE_S = 15
+# A reserved relay is only SENT this soon after its reservation, so that even a
+# slow request has ended (10 s timeout) before the grace period lets a new
+# attempt start. A worker that was paused longer sends nothing; the caller retries.
+_STOP_RELAY_SEND_WINDOW_S = 5
 # AIFactory answers 404 "Task is not running" only once the task has ended, so
 # that is a confirmed stop. TFactory also answers 404 while its ingest planner is
 # still running, so there it proves nothing and the entry stays ``stopping``.
@@ -686,6 +690,18 @@ def _send(
         "run_id": entry["run_id"] if queued else str(uuid4()),
         "repository_id": store.repository_id_for_card(card),  # the dispatch-time value
     }
+    if _stop_in_flight(entry):
+        # The one place every dispatch path goes through (promotion to ready, a
+        # stage action, a sequence advancing): nothing is sent upstream while a
+        # stop relay for this stage may still be on its way (#584).
+        return {
+            "dispatched": False,
+            "ok": False,
+            "stage": stage.value,
+            "target_service": action.target_service,
+            "status_code": 0,
+            "reason": "superseded: the stage is being stopped",
+        }
     result = execute_action(action, settings=settings, transport=transport)
     if not result.get("ok"):
         # Fail-safe and truthful: a card that could NOT enter the factory must
@@ -1077,12 +1093,23 @@ def stop_stage(  # noqa: PLR0913 — the four identity values plus the two test 
     entry = _runs(reserved)[stage.value]
     reason: str | None = None
     relay: dict[str, Any] | None = None
-    if verdict[0] == "relay":
+    if verdict[0] == "relay" and _relay_due(
+        {"stop_relay_at": entry.get("stop_relay_at")},
+        datetime.now(UTC) + timedelta(seconds=_STOP_RELAY_GRACE_S - _STOP_RELAY_SEND_WINDOW_S),
+    ):
+        reason = "upstream_unconfirmed"  # reserved too long ago to send safely
+    elif verdict[0] == "relay":
         stopped, reason, relay = _relay_stop(
             card, entry, settings=settings or get_settings(), transport=transport
         )
         if stopped:
-            entry = _confirm_stop(store, card, stage, entry, reason)
+            _confirm_stop(store, card, stage, entry, reason)
+    # Answer from the entry as stored NOW: a completion event may have settled
+    # this attempt while the relay was out.
+    after = store.get(card.card_key)
+    current = _runs(after).get(stage.value, {}) if after else {}
+    if current.get("run_id") == entry.get("run_id"):
+        entry = current
     return {
         "outcome": "stopped" if entry.get("status") == STOPPED else "stop_accepted",
         "reason": reason,
@@ -1094,10 +1121,10 @@ def stop_stage(  # noqa: PLR0913 — the four identity values plus the two test 
 
 def _confirm_stop(
     store: CardStore, card: Card, stage: Stage, reserved: dict[str, Any], detail: str | None
-) -> dict[str, Any]:
+) -> None:
     """Write ``stopped`` for the reserved attempt in ONE locked call, re-checking
-    that it is still that attempt and still ``stopping``. Returns the entry as
-    stored (unchanged when a completion event settled it first)."""
+    that it is still that attempt and still ``stopping`` (a completion event may
+    have settled it first, and then there is nothing to write)."""
 
     def confirm(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
         entry = runs.get(stage.value) if isinstance(runs.get(stage.value), dict) else {}
@@ -1106,9 +1133,7 @@ def _confirm_stop(
         runs[stage.value] = _merge_run(entry, {"status": STOPPED, "detail": detail})
         return runs, {"status": "blocked"}
 
-    after = store.update_stage_runs(card.card_key, confirm)
-    current = _runs(after).get(stage.value, {}) if after else {}
-    return current if current.get("run_id") == reserved.get("run_id") else reserved
+    store.update_stage_runs(card.card_key, confirm)
 
 
 def _settle(store: CardStore, card: Card, item: WorkItem) -> Card:
@@ -1117,16 +1142,21 @@ def _settle(store: CardStore, card: Card, item: WorkItem) -> Card:
     The work-item slice IS the truth about whether a stage finished; this only
     projects it onto the card's dispatch record so the sequence knows what is left.
     """
+    seen = _runs(card)
 
     def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
         # Decided on the row's CURRENT records, under the lock: a stop reserved
         # after this event read the card must still be settled by it, or the run
         # would stay ``stopping`` for good (the event is not delivered twice).
+        # Only the attempt this event's handler saw: a replacement that appeared
+        # since is not what the event is about (the revision may differ).
         changed, card_fields = False, {}
         for stage in SEQUENCE:
             entry = runs.get(stage.value)
             status = getattr(item, STAGE_SERVICE[stage].value).status
             if not isinstance(entry, dict) or not status:
+                continue
+            if entry.get("run_id") != seen.get(stage.value, {}).get("run_id"):
                 continue
             update = None
             if entry.get("status") == STOPPING:

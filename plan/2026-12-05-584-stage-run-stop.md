@@ -539,6 +539,11 @@ From the diff review (details under Review triage):
 11. The MCP handlers pass `""` for an omitted `repository_id`, so it matches
     nothing instead of matching null.
 
+12. Round 3: `_send` sends nothing while a stop relay may be in flight
+    (`superseded`); a relay is sent only within 5 s of its reservation;
+    `_settle` settles only the `run_id` its caller saw; the stop answer is
+    built from the entry as stored after the relay.
+
 The three Draft review findings left open:
 
 - Round 1 finding 1 (no approval gate enforced by CFactory): not changed.
@@ -606,3 +611,24 @@ fixes 1, 2 and 4 confirmed.
    the row's current records inside the locked call. Test added.
 3. High, a `superseded` sequence start still committed its other queue
    writes: CONFIRMED, fixed. The queue write is all or nothing. Test extended.
+
+Codex diff review, round 3 (2026-12-05, the last round): NOT READY, 4
+findings; round 2 fixes 2 and 3 confirmed. The fixes below were NOT
+re-reviewed.
+
+1. Blocker, promotion to `ready` could dispatch a replacement during the stop
+   grace period (the locked merge rejected its record only after the intake
+   request had gone out): CONFIRMED, fixed. `_send`, the one function every
+   dispatch path goes through, sends nothing while a stop relay may be in
+   flight and answers `superseded`. Test added.
+2. High, a worker paused between the reservation and the relay could send the
+   stop after the grace period: CONFIRMED, fixed. A relay is sent only within
+   5 s of its reservation (15 s grace minus the 10 s request timeout);
+   otherwise nothing is sent and the answer is `stop_accepted`
+   `upstream_unconfirmed`. Test added.
+3. High, `_settle` could apply a completion to a replacement attempt that
+   appeared after the handler read the card: CONFIRMED, fixed. It settles
+   only the `run_id` the handler saw (any revision). Test added.
+4. Medium, the answer could say `stop_accepted` with the reservation's
+   revision after a completion settled the run during the relay: CONFIRMED,
+   fixed. The answer is built from the entry as stored after the relay.

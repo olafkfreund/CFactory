@@ -1053,12 +1053,65 @@ def test_a_completion_that_read_the_card_before_a_stop_still_settles_it(client, 
     act(client, key, "plan")
     before_stop = cards.get(key)
     stop(client, key, before_stop.stage_runs["plan"], "plan")  # plan: stays stopping
-    item = type("Item", (), {})()
-    for service in ("pfactory", "aifactory", "tfactory"):
-        setattr(item, service, type("Slice", (), {"status": None})())
-    item.pfactory.status = "completed"
 
-    card_intake._settle(cards, before_stop, item)
+    card_intake._settle(cards, before_stop, _plan_event())
 
     assert _entry(cards, key, "plan")["status"] == "stopped"
     assert cards.get(key).status == "blocked"
+
+
+def _plan_event(status: str = "completed"):
+    item = type("Item", (), {})()
+    for service in ("pfactory", "aifactory", "tfactory"):
+        setattr(item, service, type("Slice", (), {"status": None})())
+    item.pfactory.status = status
+    return item
+
+
+def test_promotion_to_ready_sends_nothing_while_a_stop_relay_may_be_in_flight(
+    client, cards, upstream
+):
+    """Diff review round 3: every dispatch path goes through `_send`, which holds."""
+    key, entry = _coded(client, cards)
+    assert stop(client, key, entry)["outcome"] == "stopped"
+    calls = list(upstream.paths)
+
+    result = card_intake.dispatch_card(
+        cards,
+        cards.get(key),
+        settings=Settings(intake_project_id="proj-1"),
+        transport=upstream.transport(),
+    )
+
+    assert result["dispatched"] is False
+    assert result["reason"].startswith("superseded")
+    assert upstream.paths == calls
+    assert _entry(cards, key)["run_id"] == entry["run_id"]
+
+
+def test_a_relay_reserved_too_long_ago_is_not_sent(client, cards, upstream, monkeypatch):
+    """Diff review round 3: a paused worker must not send a stop after the grace
+    period could have let a new attempt reuse the task id."""
+    key, entry = _coded(client, cards)
+    monkeypatch.setattr(card_intake, "_STOP_RELAY_SEND_WINDOW_S", -1)
+
+    answer = stop(client, key, entry)
+
+    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "upstream_unconfirmed")
+    assert STOP_PATH not in upstream.paths
+    assert _entry(cards, key)["status"] == "stopping"
+
+
+def test_a_completion_does_not_settle_an_attempt_it_never_saw(client, cards, upstream):
+    """Diff review round 3: the event's handler read attempt A; attempt B replaced
+    it meanwhile and must not be settled by A's completion."""
+    key = _card(client, tier="hard")["card_key"]
+    upstream.fail_at(PLAN_DOOR)
+    act(client, key, "plan")
+    saw_a = cards.get(key)
+    del upstream.overrides[PLAN_DOOR]
+    act(client, key, "plan")  # attempt B, dispatched
+
+    card_intake._settle(cards, saw_a, _plan_event())
+
+    assert _entry(cards, key, "plan")["status"] == "dispatched"

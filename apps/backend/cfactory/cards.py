@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import copy
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, cast
@@ -951,6 +951,42 @@ class CardStore:
         except IntegrityError as exc:
             raise DuplicateIssueRefError(changes.get("issue_ref")) from exc
 
+    def update_stage_runs(
+        self,
+        card_key: str,
+        mutate: Callable[[dict[str, Any]], tuple[dict[str, Any], dict[str, Any]] | None],
+    ) -> Card | None:
+        """One locked read-merge-write of ``stage_runs`` (#584).
+
+        Takes the row lock first (a no-op UPDATE, as :meth:`locked_investigation`),
+        re-reads the row and hands ``mutate`` a copy of its CURRENT ``stage_runs``,
+        so two stage writers cannot overwrite each other from stale cards.
+        ``mutate`` returns ``None`` for "write nothing" or ``(runs, card_fields)``.
+        Returns the card as stored afterwards, or ``None`` when no card matches.
+        ``mutate`` must not call the store: this transaction holds the lock.
+        """
+        with self._session.begin() as session:
+            lock = update(CardRow).where(CardRow.card_key == card_key, CardRow.deleted_at.is_(None))
+            if self._tenant is not None:
+                lock = lock.where(CardRow.tenant_id == self._tenant)
+            session.execute(
+                lock.values(updated_at=CardRow.updated_at).execution_options(
+                    synchronize_session=False
+                )
+            )
+            row = self._get_row(session, card_key)
+            if row is None:
+                return None
+            result = mutate(copy.deepcopy(dict(row.stage_runs or {})))
+            if result is not None:
+                runs, card_fields = result
+                row.stage_runs = runs  # a NEW dict: in-place JSON edits do not persist
+                for field, value in card_fields.items():
+                    setattr(row, field, value)
+                row.updated_at = _now()
+                session.flush()
+            return self._card(row)
+
     # ── Investigation cards (#561) ───────────────────────────────────────────
 
     def create_investigation_card(
@@ -1782,6 +1818,17 @@ class CardStore:
             actor=actor,
             audit=audit,
         )
+
+    def repository_id_for_card(self, card: Card) -> int | None:
+        """The id of the repository a card resolves to (as :meth:`git_target_for_card`
+        resolves it), or None when the tenant has no repository rows (#584)."""
+        try:
+            resolved = self.resolve_repository(
+                repository_id=card.repository_id, project=_issue_project(card.issue_ref)
+            )
+        except GitResourceNotFoundError:
+            return None
+        return resolved.repository.id if resolved else None
 
     def seed_git_config_from_env(self, settings: Settings | None = None) -> GitConfig | None:
         """Materialise this tenant's config from the legacy env vars. Once.

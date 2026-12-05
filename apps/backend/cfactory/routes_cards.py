@@ -20,12 +20,14 @@ mapping the domain errors onto status codes.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, StrictInt, StrictStr
 
 from . import card_ops
 from .api_deps import action_transport_dep, audit_dep, cards_store_dep
@@ -50,6 +52,27 @@ router = APIRouter(tags=["cards"])
 
 def _not_found(card_key: str) -> HTTPException:
     return HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=f"no card {card_key!r}")
+
+
+def _run_identity_call(card_key: str, call: Callable[[], dict[str, object]]) -> dict[str, object]:
+    """The error mapping of :func:`_stage_action`, for the run-identity routes."""
+    try:
+        return call()
+    except CardNotFoundError:
+        raise _not_found(card_key) from None
+    except InvestigationCardError:
+        raise HTTPException(
+            status_code=HTTPStatus.CONFLICT, detail={"reason": "investigation_card"}
+        ) from None
+    except StageRefusedError as exc:
+        raise HTTPException(
+            status_code=HTTPStatus.CONFLICT,
+            detail={"reason": exc.code, "message": exc.message},
+        ) from None
+    except UnknownStageError as exc:
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail=f"unknown stage {exc.args[0]!r}"
+        ) from None
 
 
 def _stage_action(
@@ -337,6 +360,16 @@ class StageActionDeps:
         )
 
 
+class StopStageBody(BaseModel):
+    """The full identity of the attempt to stop (#584). Strict types on purpose:
+    ``true`` and ``1.0`` must not pass for revision 1."""
+
+    repository_id: StrictInt | None  # required; null for a tenant with no repositories
+    stage: str
+    run_id: StrictStr
+    expected_revision: StrictInt
+
+
 @router.post("/api/cards/{card_key}/actions/plan")
 def plan_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dict[str, object]:
     """Send this card to PFactory for planning (RFC-0020 §3.7).
@@ -382,6 +415,54 @@ def run_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dict
     restarting it, and a failed stage stops the sequence with the card blocked.
     """
     return deps.run(card_key, None)
+
+
+@router.post("/api/cards/{card_key}/actions/stop")
+def stop_card_stage(
+    card_key: str, body: StopStageBody, deps: Annotated[StageActionDeps, Depends()]
+) -> dict[str, object]:
+    """Stop exactly one attempt of one stage, named by its full identity (#584).
+
+    `repository_id`, `stage`, `run_id` and `expected_revision` must all match the
+    attempt as stored, so a caller holding an old run stops nothing. A refusal is a
+    200 with `outcome: "refused"` and a `reason` code (`run_not_found`,
+    `revision_mismatch`, `already_terminal`, `stop_in_progress`, `not_stoppable`);
+    it writes nothing and sends nothing. Otherwise `outcome` is `stopped`, or
+    `stop_accepted` when the upstream has not confirmed the stop (see `reason`).
+    """
+    return _run_identity_call(
+        card_key,
+        lambda: card_ops.stop_card_stage(
+            deps.store,
+            AuditContext(deps.audit, deps.actor),
+            card_key,
+            repository_id=body.repository_id,
+            stage=body.stage,
+            run_id=body.run_id,
+            expected_revision=body.expected_revision,
+            transport=deps.transport,
+        ),
+    )
+
+
+@router.get("/api/cards/{card_key}/stages/{stage}/runs/{run_id}")
+def get_card_stage_run(
+    card_key: str,
+    stage: str,
+    run_id: str,
+    store: Annotated[CardStore, Depends(cards_store_dep)],
+    _scope: Annotated[str | None, Depends(require_scope("read"))],
+    repository_id: int | None = None,
+) -> dict[str, object]:
+    """Read one attempt of one stage by its identity (#584): the current attempt
+    or one kept in the stage's history (`current` says which). 409
+    `run_not_found` when no attempt has that identity."""
+    return _run_identity_call(
+        card_key,
+        lambda: card_ops.get_card_stage_run(
+            store, card_key, repository_id=repository_id, stage=stage, run_id=run_id
+        ),
+    )
 
 
 @router.delete("/api/cards/{card_key}")

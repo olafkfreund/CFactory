@@ -497,8 +497,63 @@ re-reviewed.
 
 ## Deviations
 
-None yet.
+Implementation (steps 1-6, one session):
+
+1. `find_run(card, stage, run_id, *, repository_id)` takes the repository too,
+   and both it and the reservation go through one helper `_find`, which applies
+   `_same_identity` to the current entry and to each `history` item. The plan
+   had `find_run` match on `run_id` and `card_ops` repeat the comparison; one
+   place is harder to get wrong.
+2. A new attempt starts from its own fields only (plus `revision` and
+   `history`). `ref`, `dispatched_at`, `upstream_id` and `stop_relay_at` of the
+   earlier attempt are not carried into the new entry; they stay on the
+   `history` item. Carrying `upstream_id` over would let a stop of a queued
+   attempt name the previous attempt's upstream task.
+3. `update_stage_runs` returns the stored card also when `mutate` returns
+   `None`, so `_send` can compare the stored entry with what it tried to write.
+   `stop_stage` also returns `service` (for the audit entry), and the
+   `superseded` answer also carries `status_code` (the audit entry reads it).
+4. `repository_id_for_card` answers `None` when the card names a repository
+   that no longer exists, instead of raising inside `_send`.
+5. `mcp.py` maps `UnknownStageError` to an error payload (it was unmapped
+   because no tool took a stage argument before), and `routes_cards.py` has
+   one helper `_run_identity_call` with the error mapping of `_stage_action`.
+6. `# noqa` with a reason on `_reserve_stop` (`PLR0911`, one return per table
+   row) and on `stop_stage` / `stop_card_stage` (`PLR0913`, the identity is
+   four values).
+7. Tests: the completion-during-stop interleaving stops a second in-flight
+   stage (plan) while the code completion is handled; `stage_stopping` is
+   asserted for `plan` and `run`.
+
+The three Draft review findings left open:
+
+- Round 1 finding 1 (no approval gate enforced by CFactory): not changed.
+  Spec decision D4, approved by the owner: write scope plus an audit entry, as
+  for the existing stage tools; the person's approval is taken on the RFactory
+  page. The stop route and tool require the write scope (in the write-scope
+  test list) and every stop that is not refused writes one `stop_card_stage`
+  audit entry (tested).
+- Round 2 finding 1 (a relay the upstream processes late can reach a newer
+  run that reuses the task id): not closed, and it cannot be closed in
+  CFactory alone, because the upstream stop route takes only a task id. What
+  is implemented: every relay is reserved under the lock with `stop_relay_at`
+  and a revision bump, a retry within 15 s is refused, new attempts are
+  refused while the entry is `stopping`, and a new attempt does not inherit
+  `upstream_id` (deviation 2). The remaining window needs an upstream stop
+  that names the attempt; that belongs with #617 or an AIFactory issue.
+- Round 2 finding 6 (TFactory answers 409 when a stopped test stage is
+  ingested again): not changed. Upstream behaviour that a re-run of a failed
+  test stage already meets today; Post-merge 3 opens the TFactory issue.
 
 ## Evidence
+
+- `pytest tests -q` (whole backend suite, 2026-12-05): 1632 passed, 1 skipped,
+  1 failed; the failure was `test_api_contract_gate` run before the contract
+  was regenerated, and it passes after (`pytest tests/test_api_contract_gate.py
+  tests/test_card_stage_actions.py tests/test_board_parity.py` → 62 passed).
+- `scripts/dump_api_contract.py --check` → exit 0.
+- `ruff check apps/backend/cfactory` and `ruff format --check` → clean.
+- Frontend: `npm run typecheck` → exit 0; `vitest run src/cards.test.tsx
+  src/apiContract.test.ts` → 114 passed.
 
 ## Review triage

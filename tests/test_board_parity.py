@@ -96,6 +96,16 @@ BOARD_OPERATIONS: tuple[BoardOperation, ...] = (
     BoardOperation("code", "POST", "/api/cards/{card_key}/actions/code", "cfactory_code_card"),
     BoardOperation("test", "POST", "/api/cards/{card_key}/actions/test", "cfactory_test_card"),
     BoardOperation("run", "POST", "/api/cards/{card_key}/actions/run", "cfactory_run_card"),
+    # #584: stop one exact stage attempt, and read one by its identity.
+    BoardOperation(
+        "stop", "POST", "/api/cards/{card_key}/actions/stop", "cfactory_stop_card_stage"
+    ),
+    BoardOperation(
+        "stage_run",
+        "GET",
+        "/api/cards/{card_key}/stages/{stage}/runs/{run_id}",
+        "cfactory_get_card_stage_run",
+    ),
     # Tenant git configuration (RFC-0020 §3.3, #363). One route per tool here:
     # reading a configuration, replacing it and proving it reaches its project
     # are three different capabilities, not three ergonomics for one call.

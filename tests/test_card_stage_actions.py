@@ -243,8 +243,9 @@ def test_testing_a_card_that_was_never_built_is_refused(client, upstream):
 
     assert resp.status_code == 409, resp.text
     assert resp.json()["detail"]["reason"] == "no_build_to_verify"
-    assert "never built" in resp.json()["detail"]["message"] or "completed build" in (
-        resp.json()["detail"]["message"]
+    assert (
+        "never built" in resp.json()["detail"]["message"]
+        or "completed build" in (resp.json()["detail"]["message"])
     )
     assert upstream.calls == [], "a refused transition must not reach any upstream"
 
@@ -522,3 +523,461 @@ def test_a_stage_dispatched_over_mcp_is_visible_over_rest(client, cards):
     assert over_rest["stage_runs"]["code"]["status"] == "dispatched"
     assert over_rest["stage_runs"]["code"]["service"] == "aifactory"
     assert over_rest["correlation_key"] == "task-7"
+
+
+# ── run identity and the exact-run stop (#584) ────────────────────────────────
+
+STOP_PATH = "/api/tasks/task-7/stop"
+
+
+def _entry(cards, card_key: str, stage: str = "code") -> dict:
+    return cards.get(card_key).stage_runs[stage]
+
+
+def _identity(entry: dict, stage: str = "code", **over) -> dict:
+    return {
+        "repository_id": entry.get("repository_id"),
+        "stage": stage,
+        "run_id": entry["run_id"],
+        "expected_revision": entry["revision"],
+        **over,
+    }
+
+
+def stop(client, card_key: str, entry: dict, stage: str = "code", **over) -> dict:
+    resp = client.post(f"/api/cards/{card_key}/actions/stop", json=_identity(entry, stage, **over))
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def call_mcp(client, name: str, arguments: dict) -> dict:
+    resp = client.post(
+        "/mcp",
+        headers=MCP_AUTH,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    return json.loads(resp.json()["result"]["content"][0]["text"])
+
+
+def _coded(client, cards, **card) -> tuple[str, dict]:
+    """A card whose code stage is dispatched, and that entry."""
+    key = _card(client, **card)["card_key"]
+    act(client, key, "code")
+    return key, _entry(cards, key)
+
+
+def test_update_stage_runs_is_a_locked_read_merge_write(client, cards):
+    key = _card(client)["card_key"]
+    before = cards.get(key)
+
+    assert cards.update_stage_runs(key, lambda _runs: None) == before
+    assert cards.update_stage_runs("FCT-404", lambda runs: (runs, {})) is None
+
+    cards.update(key, {"stage_runs": {"plan": {"status": "queued"}}})
+    seen = {}
+
+    def mutate(runs):
+        seen.update(runs)  # the row's CURRENT value, not the stale `before`
+        return {**runs, "code": {"status": "queued"}}, {"status": "blocked"}
+
+    after = cards.update_stage_runs(key, mutate)
+    assert seen == {"plan": {"status": "queued"}}
+    assert set(after.stage_runs) == {"plan", "code"}
+    assert cards.get(key).status == "blocked"
+
+
+def test_a_dispatched_stage_carries_its_run_identity(client, cards):
+    _, entry = _coded(client, cards)
+
+    assert entry["status"] == "dispatched"
+    assert entry["run_id"]
+    assert entry["revision"] == 1
+    assert entry["upstream_id"] == "task-7"
+    assert entry["repository_id"] is None, "this tenant has no repository rows"
+
+
+def test_run_gives_each_stage_its_own_run_and_keeps_it_through_dispatch(client, cards, upstream):
+    key = _card(client, tier="hard")["card_key"]
+    upstream.fail_at(PLAN_DOOR)
+    act(client, key, "run")
+    failed = cards.get(key).stage_runs
+    assert len({failed[s]["run_id"] for s in ("plan", "code", "test")}) == 3
+    # queued (revision 1) -> failed is the SAME attempt at a higher revision.
+    assert failed["plan"]["status"] == "failed"
+    assert failed["plan"]["revision"] == 2
+    del upstream.overrides[PLAN_DOOR]
+
+    act(client, key, "run")
+    plan = _entry(cards, key, "plan")
+    assert plan["run_id"] != failed["plan"]["run_id"]
+    assert plan["status"] == "dispatched"
+    assert plan["revision"] == 2
+    assert plan["history"][0]["run_id"] == failed["plan"]["run_id"]
+    assert plan["history"][0]["status"] == "failed"
+
+
+def test_history_keeps_five_attempts_and_never_nests(client, cards, upstream):
+    key = _card(client)["card_key"]
+    upstream.fail_at(CODE_DOOR)
+    for _ in range(7):
+        act(client, key, "code")
+
+    entry = _entry(cards, key)
+    assert entry["revision"] == 1
+    assert len(entry["history"]) == 5
+    assert all("history" not in item for item in entry["history"])
+
+
+def test_a_stale_writer_changes_nothing(client, cards, upstream):
+    key = _card(client)["card_key"]
+    upstream.fail_at(CODE_DOOR)
+    act(client, key, "code")
+    stale = cards.get(key)
+    act(client, key, "code")  # another attempt replaces the entry
+    current = cards.get(key)
+
+    card_intake._write_runs(cards, stale, {"code": {"status": "done"}}, status="done")
+
+    assert cards.get(key) == current
+
+
+def test_an_entry_without_a_run_id_still_settles(client, cards):
+    key = _card(client)["card_key"]
+    legacy = {"service": "aifactory", "status": "dispatched", "ref": "task-7"}
+    cards.update(key, {"stage_runs": {"code": legacy}, "correlation_key": "task-7"})
+
+    complete(client, "aifactory", "ev-legacy")
+
+    entry = _entry(cards, key)
+    assert entry["status"] == "done"
+    assert "revision" not in entry
+
+
+def _dispatch_code(client, cards, upstream, stale):
+    return card_intake.dispatch_stage(
+        cards,
+        stale,
+        card_intake.Stage.CODE,
+        settings=Settings(intake_project_id="proj-1"),
+        transport=upstream.transport(),
+    )
+
+
+def test_a_dispatch_that_read_the_card_before_a_stop_is_superseded(client, cards, upstream):
+    key = _card(client)["card_key"]
+    before_queue = cards.get(key)
+    act(client, key, "run")  # low tier still runs the full sequence: plan dispatched
+    queued = cards.get(key)
+    entry = queued.stage_runs["code"]
+    assert stop(client, key, entry)["outcome"] == "stopped"
+
+    for stale in (before_queue, queued):  # read before the queue; read while queued
+        result = _dispatch_code(client, cards, upstream, stale)
+        assert result["dispatched"] is False
+        assert result["ok"] is False
+        assert result["reason"].startswith("superseded")
+        assert _entry(cards, key)["status"] == "stopped"
+        assert cards.get(key).status == "blocked"
+
+
+def test_the_dispatch_time_repository_is_recorded(client, cards, upstream):
+    from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate  # noqa: PLC0415
+
+    connection = cards.create_connection(GitConnectionCreate(provider="github"))
+    one, two = (
+        cards.create_repository(
+            connection.id, GitRepositoryCreate(project=p, aifactory_project_id="proj-1")
+        ).id
+        for p in ("o/one", "o/two")
+    )
+    key = _card(client)["card_key"]
+    act(client, key, "run")
+    assert _entry(cards, key)["repository_id"] == one, "the tenant default at queue time"
+
+    cards.update(key, {"repository_id": two})
+    complete(client, "pfactory", "ev-plan")  # advances: code is dispatched now
+    assert _entry(cards, key)["status"] == "dispatched"
+    assert _entry(cards, key)["repository_id"] == two
+
+    cards.update(key, {"repository_id": one})
+    assert _entry(cards, key)["repository_id"] == two, "a dispatched entry does not move"
+    # The stop is matched against the attempt's repository, not the card's.
+    entry = _entry(cards, key)
+    assert stop(client, key, entry, repository_id=one)["reason"] == "run_not_found"
+    assert stop(client, key, entry)["outcome"] == "stopped"
+
+    # A card that names no repository resolves through its issue's project.
+    other = _card(client, issue_ref="o/two#9")["card_key"]
+    assert cards.repository_id_for_card(cards.get(other)) == two
+
+
+def test_stopping_a_running_plan_holds_the_rest_of_the_sequence(client, cards, upstream):
+    key = _card(client, tier="hard")["card_key"]
+    act(client, key, "run")
+    answer = stop(client, key, _entry(cards, key, "plan"), "plan")
+    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "upstream_stop_unsupported")
+    assert upstream.paths == [PLAN_DOOR], "plan sessions have no stop route: nothing is sent"
+
+    for action in ("plan", "run"):
+        refused = act(client, key, action)
+        assert refused.status_code == 409
+        assert refused.json()["detail"]["reason"] == "stage_stopping"
+
+    complete(client, "pfactory", "ev-stuck", status="stuck")
+    assert _entry(cards, key, "plan")["status"] == "stopping", "stuck is not an end"
+
+    complete(client, "pfactory", "ev-plan")
+    row = cards.get(key)
+    assert row.stage_runs["plan"]["status"] == "stopped"
+    assert row.stage_runs["plan"]["detail"] == "upstream ended: completed"
+    assert row.stage_runs["code"]["status"] == "queued"
+    assert row.status == "blocked"
+    assert upstream.paths == [PLAN_DOOR], "a stopped sequence must not advance"
+
+
+def test_a_late_completion_does_not_revive_a_stopped_stage(client, cards):
+    key, entry = _coded(client, cards)
+    assert stop(client, key, entry)["outcome"] == "stopped"
+
+    complete(client, "aifactory", "ev-late")
+
+    row = cards.get(key)
+    assert row.stage_runs["code"]["status"] == "stopped"
+    assert row.status == "blocked"
+
+
+def test_a_stop_landing_during_a_completion_event_is_not_overwritten(
+    client, cards, upstream, monkeypatch
+):
+    """The status write checks for a stop in the same locked call (#584)."""
+    key = _card(client)["card_key"]
+    act(client, key, "code")
+    act(client, key, "plan")  # a second stage in flight, the one stopped mid-event
+    plan = _entry(cards, key, "plan")
+    advance = card_intake._advance
+
+    def advance_then_stop(store, card, **kwargs):
+        result = advance(store, card, **kwargs)
+        card_intake.stop_stage(
+            store,
+            result,
+            card_intake.Stage.PLAN,
+            plan["run_id"],
+            plan["revision"],
+            repository_id=None,
+            transport=upstream.transport(),
+        )
+        return result
+
+    monkeypatch.setattr(card_intake, "_advance", advance_then_stop)
+    complete(client, "aifactory", "ev-code")
+
+    row = cards.get(key)
+    assert row.stage_runs["plan"]["status"] == "stopping"
+    assert row.status != "done"
+
+
+def test_stop_of_a_dispatched_run_relays_once_and_blocks_the_card(client, cards, upstream, audit):
+    key, entry = _coded(client, cards)
+
+    answer = stop(client, key, entry)
+
+    assert answer == {
+        "repository_id": None,
+        "card_key": key,
+        "stage": "code",
+        "run_id": entry["run_id"],
+        "revision": entry["revision"] + 2,  # reserved, then confirmed
+        "outcome": "stopped",
+        "reason": None,
+    }
+    assert upstream.paths.count(STOP_PATH) == 1
+    row = cards.get(key)
+    assert row.stage_runs["code"]["status"] == "stopped"
+    assert row.status == "blocked"
+    recorded = [e for e in audit.list() if e.kind == "stop_card_stage"]
+    assert [e.target_service for e in recorded] == ["aifactory"]
+
+
+@pytest.mark.parametrize(
+    ("over", "reason"),
+    [
+        ({"run_id": "not-this-run"}, "run_not_found"),
+        ({"repository_id": 7}, "run_not_found"),
+        ({"expected_revision": 0}, "revision_mismatch"),
+        ({"expected_revision": 99}, "revision_mismatch"),
+    ],
+)
+def test_a_stale_identity_stops_nothing_on_either_surface(  # noqa: PLR0913 — fixtures
+    client, cards, upstream, audit, over, reason
+):
+    key, entry = _coded(client, cards)
+    before, calls = cards.get(key), list(upstream.paths)
+
+    rest = stop(client, key, entry, **over)
+    over_mcp = call_mcp(
+        client, "cfactory_stop_card_stage", {"card_key": key, **_identity(entry, **over)}
+    )
+
+    assert rest == over_mcp
+    assert (rest["outcome"], rest["reason"]) == ("refused", reason)
+    assert upstream.paths == calls
+    assert cards.get(key) == before
+    assert "stop_card_stage" not in {e.kind for e in audit.list()}, "a refusal is not audited"
+
+
+@pytest.mark.parametrize("revision", [True, 1.0, "1"])
+def test_a_wrong_typed_revision_stops_nothing(client, cards, upstream, revision):
+    key, entry = _coded(client, cards)
+    assert entry["revision"] == 1
+    calls = list(upstream.paths)
+    body = _identity(entry, expected_revision=revision)
+
+    direct = card_intake.stop_stage(
+        cards, cards.get(key), card_intake.Stage.CODE, entry["run_id"], revision, repository_id=None
+    )
+    over_mcp = call_mcp(client, "cfactory_stop_card_stage", {"card_key": key, **body})
+    rest = client.post(f"/api/cards/{key}/actions/stop", json=body)
+
+    assert direct["outcome"] == "refused"
+    assert over_mcp.get("outcome", "refused") == "refused"
+    assert rest.status_code == 422
+    assert upstream.paths == calls
+    assert _entry(cards, key)["status"] == "dispatched"
+
+
+def test_stop_of_a_queued_run_needs_no_relay(client, cards, upstream):
+    key = _card(client)["card_key"]
+    act(client, key, "run")
+
+    answer = stop(client, key, _entry(cards, key, "test"), "test")
+
+    assert (answer["outcome"], answer["reason"]) == ("stopped", None)
+    assert _entry(cards, key, "test")["detail"] == "stopped before dispatch"
+    assert cards.get(key).status == "blocked"
+    assert STOP_PATH not in upstream.paths
+
+
+def test_an_unconfirmed_stop_stays_stopping_and_is_retried_only_after_the_grace(
+    client, cards, upstream
+):
+    key, entry = _coded(client, cards)
+    upstream.fail_at(STOP_PATH)
+
+    first = stop(client, key, entry)
+    assert (first["outcome"], first["reason"]) == ("stop_accepted", "upstream_unconfirmed")
+    stopping = _entry(cards, key)
+    assert stopping["status"] == "stopping"
+    assert first["revision"] == stopping["revision"]
+
+    again = stop(client, key, stopping)
+    assert (again["outcome"], again["reason"]) == ("refused", "stop_in_progress")
+    assert upstream.paths.count(STOP_PATH) == 1
+
+    aged = {**stopping, "stop_relay_at": "2020-01-01T00:00:00+00:00"}
+    cards.update(key, {"stage_runs": {"code": aged}})
+    del upstream.overrides[STOP_PATH]
+    assert stop(client, key, stopping)["outcome"] == "stopped"
+    late = stop(client, key, stopping)  # a second caller reusing that revision
+    assert (late["outcome"], late["reason"]) == ("refused", "revision_mismatch")
+    assert upstream.paths.count(STOP_PATH) == 2
+
+
+def test_not_running_confirms_a_code_stop_but_not_a_test_stop(client, cards, upstream):
+    upstream.overrides[STOP_PATH] = (404, {"detail": "Task is not running"})
+    key, entry = _coded(client, cards)
+
+    code = stop(client, key, entry)
+    assert (code["outcome"], code["reason"]) == ("stopped", "upstream_not_running")
+    assert _entry(cards, key)["detail"] == "upstream_not_running"
+
+
+def test_not_running_does_not_confirm_a_test_stop(client, cards, upstream):
+    """TFactory answers 404 while its ingest planner still runs, so it proves nothing."""
+    key, _ = _coded(client, cards)
+    complete(client, "aifactory", "ev-code")
+    act(client, key, "test")
+    upstream.overrides[STOP_PATH] = (404, {"detail": "Task is not running"})
+
+    answer = stop(client, key, _entry(cards, key, "test"), "test")
+
+    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "upstream_not_running")
+    assert _entry(cards, key, "test")["status"] == "stopping"
+
+
+def test_a_run_with_no_upstream_id_is_reserved_without_a_request(client, cards, upstream):
+    upstream.overrides[CODE_DOOR] = (200, {"spec_id": "003-x", "correlation_key": "o/r#42"})
+    key, entry = _coded(client, cards)
+    assert entry["upstream_id"] is None
+
+    answer = stop(client, key, entry)
+
+    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "no_upstream_id")
+    assert upstream.paths == [CODE_DOOR]
+    assert _entry(cards, key)["status"] == "stopping"
+
+
+def test_a_stopped_attempt_stays_readable_after_a_newer_one(client, cards, upstream):
+    """`stopped` is not `done`: `run` starts a new attempt, and the stopped one
+    is still readable by its identity over both surfaces."""
+    key, entry = _coded(client, cards)
+    stopped = stop(client, key, entry)
+    act(client, key, "run")
+    newer = _entry(cards, key)
+    assert newer["run_id"] != entry["run_id"]
+    assert newer["status"] == "queued"
+    calls = list(upstream.paths)
+
+    old = stop(client, key, entry, expected_revision=stopped["revision"])
+    assert (old["outcome"], old["reason"]) == ("refused", "already_terminal")
+    assert upstream.paths == calls
+
+    arguments = {"repository_id": None, "card_key": key, "stage": "code", "run_id": entry["run_id"]}
+    rest = client.get(f"/api/cards/{key}/stages/code/runs/{entry['run_id']}")
+    assert rest.status_code == 200, rest.text
+    assert rest.json() == call_mcp(client, "cfactory_get_card_stage_run", arguments)
+    assert rest.json() == {
+        **arguments,
+        "revision": stopped["revision"],
+        "status": "stopped",
+        "service": "aifactory",
+        "dispatched_at": entry["dispatched_at"],
+        "detail": None,
+        "current": False,
+    }
+    current = client.get(f"/api/cards/{key}/stages/code/runs/{newer['run_id']}").json()
+    assert current["current"] is True
+
+    wrong = client.get(f"/api/cards/{key}/stages/code/runs/{entry['run_id']}?repository_id=7")
+    assert wrong.status_code == 409
+    assert wrong.json()["detail"]["reason"] == "run_not_found"
+    assert (
+        call_mcp(client, "cfactory_get_card_stage_run", {**arguments, "repository_id": 7})["reason"]
+        == "run_not_found"
+    )
+    assert client.get(f"/api/cards/{key}/stages/nope/runs/x").status_code == 422
+
+
+def test_mcp_stop_answers_exactly_as_rest_does(client, cards, upstream, audit):
+    key, entry = _coded(client, cards)
+
+    answer = call_mcp(client, "cfactory_stop_card_stage", {"card_key": key, **_identity(entry)})
+
+    assert (answer["outcome"], answer["reason"]) == ("stopped", None)
+    assert set(answer) == {
+        "repository_id",
+        "card_key",
+        "stage",
+        "run_id",
+        "revision",
+        "outcome",
+        "reason",
+    }
+    assert upstream.paths.count(STOP_PATH) == 1
+    assert [e.kind for e in audit.list()].count("stop_card_stage") == 1

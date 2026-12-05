@@ -49,10 +49,16 @@
     "/api/cards/{card_key}/actions/run": [
       "post"
     ],
+    "/api/cards/{card_key}/actions/stop": [
+      "post"
+    ],
     "/api/cards/{card_key}/actions/test": [
       "post"
     ],
     "/api/cards/{card_key}/comments": [
+      "get"
+    ],
+    "/api/cards/{card_key}/stages/{stage}/runs/{run_id}": [
       "get"
     ],
     "/api/cards/{card_key}/sync-github": [

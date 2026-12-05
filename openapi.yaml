@@ -1402,7 +1402,12 @@ components:
           type: object
           description: >-
             Per-stage dispatch records keyed by stage (`plan`/`code`/`test`),
-            each `{service, status, dispatched_at, ref, detail}`. Read-only on
+            each `{service, status, dispatched_at, ref, detail}` plus the
+            attempt's identity (#584): `run_id` (one per attempt); `revision`
+            (1 for a new attempt and +1 on every change to it); `upstream_id`;
+            `repository_id`; `stop_relay_at`; and `history` (at most five
+            earlier attempts - newest first). `status` is one of `queued`
+            `dispatched` `done` `failed` `stopping` `stopped`. Read-only on
             the wire: it records what the factory was actually ASKED to do, so a
             caller must not be able to assert a dispatch that never happened.
             This is where per-stage idempotency lives, because `correlation_key`

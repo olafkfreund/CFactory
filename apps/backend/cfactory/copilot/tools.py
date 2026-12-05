@@ -47,6 +47,10 @@ def summarize_timeline(store: WorkItemStore, correlation_key: str) -> dict | Non
     wi = store.get(correlation_key)
     if wi is None:
         return None
+    return summarize_item(wi)
+
+
+def summarize_item(wi: WorkItem) -> dict:
     timeline = sorted(
         ((stamp, event) for event in wi.timeline if (stamp := event.updated_at) is not None),
         key=lambda entry: entry[0],
@@ -72,9 +76,9 @@ def summarize_timeline(store: WorkItemStore, correlation_key: str) -> dict | Non
     }
 
 
-def rollups(store: WorkItemStore) -> dict:
+def rollups(store: WorkItemStore, items: list[WorkItem] | None = None) -> dict:
     """Aggregate counts + latency + cost across the board (RFC-0001 usage)."""
-    items = store.list()
+    items = store.list() if items is None else items
     by_stage = {"plan": 0, "code": 0, "test": 0}
     by_status: Counter[str] = Counter()
     spans: list[float] = []

@@ -1270,7 +1270,7 @@ def _card_for_event(cards: CardStore, key: str, event: CompletionEvent | None) -
     return None
 
 
-def apply_status(
+def apply_status(  # noqa: PLR0913
     cards: CardStore,
     item: WorkItem,
     *,

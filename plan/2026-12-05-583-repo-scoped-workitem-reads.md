@@ -165,10 +165,11 @@ The round-2 fixes were not re-reviewed (round limit). The diff review after impl
 - Step 3: one extra public helper, `card_scope.other_claimants(cards, card, key)`, builds the `(claimant, effective repository)` list once so `scoped_item` and the step 4 write-back share it.
 - Step 3: `_repos` in the tests reuses the tenant's existing connection (a tenant may hold one GitHub connection per host), instead of one `create_connection` per call.
 - Step 4: in the "same repository, no ref match: the oldest settles" test both cards carry `ref` equal to the key. A ref that is neither the key nor any event's task id leaves the card with an empty scoped view (D1 exclusivity), so it cannot settle; the plan's own trap says so. Same-repository cards with the key as ref keep today's behaviour.
+- Step 6: the tenant test keeps `mcp.cards_store_dep` stubbed (returning `cards.scoped("a")`, header ignored) rather than the real seam; it sets `CFACTORY_MULTI_TENANT` and writes the item through `items.scoped("b")`, and fails when `_scoped_items` returns the unscoped store (checked). The "own stage stale still reported stuck" case is not tested over MCP: `now=` is not an MCP argument, and `detect_anomalies(items=)` is the unchanged per-item detector.
 
 ## Evidence
 
-None yet.
+- `just test`: 1640 passed, 1 skipped. `dump_api_contract.py --check`: 0 (only `"correlation": null` added). ruff format/check clean; ratchet (ruff and mypy) PASSED.
 
 ## Review triage
 

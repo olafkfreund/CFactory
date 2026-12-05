@@ -8,6 +8,7 @@ typed attempt detail derived from stored events.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -502,7 +503,7 @@ def test_deleted_claimant_that_also_matches_blocks_the_live_card(cards, client):
     assert _code_status(cards, live) == "dispatched"
 
 
-def test_ref_of_another_service_does_not_match(cards, client):
+def test_ref_of_another_service_does_not_match(cards):
     (one,) = _repos(cards, "acme/one")
     card = _card(
         cards,
@@ -513,3 +514,225 @@ def test_ref_of_another_service_does_not_match(cards, client):
     )
 
     assert card_scope.matches_event(card, _event("m1", "pfactory", "t9")) is False
+
+
+# ── step 5: typed attempts ────────────────────────────────────────────────────
+
+
+def test_attempts_of_an_empty_item_are_three_empty_lists(items):
+    item, _ = items.upsert_from_event(_event("a0", "pfactory", "p1", phase="x"))
+    assert card_scope.attempts(item.model_copy(update={"timeline": []}))["code"] == []
+    assert set(card_scope.attempts(item)) == {"plan", "code", "test"}
+
+
+def test_attempt_reads_status_branch_pr_and_tests(items):
+    traceability = [
+        {"status": "passed", "tests": ["t1", "t2", "t1"]},
+        {"status": "failed", "tests": ["t9", "t3"]},
+        "junk",
+    ]
+    items.upsert_from_event(
+        _event(
+            "a1",
+            "tfactory",
+            "t-1",
+            status="failed",
+            verification={"traceability": traceability},
+            correlation={"branch": "feat/x", "pr_number": 12},
+        )
+    )
+    item, _ = items.upsert_from_event(_event("a2", "tfactory", "t-1", minute=1, status="passed"))
+
+    (attempt,) = card_scope.attempts(item)["test"]
+
+    assert attempt.status == "passed"
+    assert attempt.observed_at == _T0 + timedelta(minutes=1)
+    assert (attempt.branch, attempt.pr_ref) == ("feat/x", "12")
+    assert (attempt.tests_passed, attempt.tests_failed) == (2, 2)
+    assert attempt.failing_tests == ["t3", "t9"]
+
+
+def test_attempt_plan_findings_and_pending_approval(items):
+    review = {"lenses": [{"lens": "risk", "findings": [{"id": 1}, "bad"]}, "bad"]}
+    item, _ = items.upsert_from_event(
+        _event("a3", "pfactory", "p-1", status="human_review", review=review)
+    )
+
+    (attempt,) = card_scope.attempts(item)["plan"]
+
+    assert attempt.plan_findings == [{"lens": "risk", "id": 1}]
+    assert attempt.approval_pending is True
+
+
+def test_attempt_ignores_malformed_blocks(items):
+    item, _ = items.upsert_from_event(
+        _event("a4", "aifactory", "c-1", correlation={"branch": [], "pr_number": {}})
+    )
+
+    (attempt,) = card_scope.attempts(item)["code"]
+
+    assert (attempt.branch, attempt.pr_ref) == (None, None)
+    assert attempt.tests_passed is None and attempt.failing_tests == []
+
+
+def test_scalar_code_event_with_a_worker_appears_as_an_attempt(items):
+    item, _ = items.upsert_from_event(
+        _event("a5", "aifactory", "c-2", phase="code", worker=WorkerUsage(worker_id="w1"))
+    )
+
+    assert [a.task_id for a in card_scope.attempts(item)["code"]] == ["c-2"]
+
+
+# ── step 6: scoped reads over MCP ─────────────────────────────────────────────
+
+
+def _mcp(client, name: str, **arguments) -> dict:
+    resp = client.post(
+        "/mcp",
+        headers={"Authorization": "Bearer scoped-secret"},
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    return json.loads(resp.json()["result"]["content"][0]["text"])
+
+
+def _miss(card_key: str, rid: int) -> dict:
+    return {"error": f"no work item for card '{card_key}' in repository {rid}"}
+
+
+def test_scoped_reads_show_each_card_only_its_own_run(cards, items, client):
+    first, second = _two_claimants(cards)
+    items.upsert_from_event(_event("m1", "aifactory", "a1", title="shared"))
+    items.upsert_from_event(_event("m2", "aifactory", "b1", minute=1))
+
+    for card, own in ((first, "a1"), (second, "b1")):
+        rid = card.repository_id
+        item = _mcp(client, "cfactory_get_workitem", repository_id=rid, card_key=card.card_key)
+        assert [e["task_id"] for e in item["timeline"]] == [own]
+        assert item["title"] == card.title
+        assert (item["filtered"], item["card_key"], item["repository_id"]) == (
+            True,
+            card.card_key,
+            rid,
+        )
+        assert [a["task_id"] for a in item["attempts"]["code"]] == [own]
+        line = _mcp(client, "cfactory_get_timeline", repository_id=rid, card_key=card.card_key)
+        assert line["event_count"] == 1 and line["filtered"] is True
+
+
+def test_every_miss_reads_the_same(cards, items, client):
+    first, second = _two_claimants(cards)
+    bare = _card(cards, "no key", repository_id=first.repository_id)
+    keyed = _card(cards, "no item", correlation_key="9", repository_id=first.repository_id)
+    items.upsert_from_event(_event("m3", "aifactory", "a1"))
+    rid = first.repository_id
+
+    for key, repo in (
+        (first.card_key, second.repository_id),  # wrong repository
+        ("FCT-999", rid),  # unknown card
+        (bare.card_key, rid),  # no correlation key
+        (keyed.card_key, rid),  # no work item
+    ):
+        assert _mcp(client, "cfactory_get_workitem", repository_id=repo, card_key=key) == _miss(
+            key, repo
+        )
+        assert _mcp(client, "cfactory_get_timeline", repository_id=repo, card_key=key) == _miss(
+            key, repo
+        )
+
+
+def test_unpinned_card_needs_the_only_repository(cards, items, client):
+    (one,) = _repos(cards, "acme/one")
+    card = _card(cards, "loose", correlation_key="5", stage_runs=_run("code", "aifactory", "5"))
+    items.upsert_from_event(_event("m4", "aifactory", "5"))
+
+    ok = _mcp(client, "cfactory_get_workitem", repository_id=one, card_key=card.card_key)
+    assert ok["filtered"] is False
+
+    (two,) = _repos(cards, "acme/two")
+    for rid in (one, two):
+        assert _mcp(
+            client, "cfactory_get_workitem", repository_id=rid, card_key=card.card_key
+        ) == _miss(card.card_key, rid)
+
+
+def test_half_specified_arguments_get_the_pairing_error(cards, client):
+    (one,) = _repos(cards, "acme/one")
+    expected = {"error": "pass repository_id and card_key together, or correlation_key alone"}
+
+    assert _mcp(client, "cfactory_get_workitem", repository_id=one) == expected
+    assert _mcp(client, "cfactory_get_timeline", card_key="FCT-1") == expected
+
+
+def test_unscoped_call_keeps_its_shape(items, client):
+    items.upsert_from_event(_event("m5", "aifactory", "a1"))
+
+    got = _mcp(client, "cfactory_get_workitem", correlation_key="5")
+
+    assert set(got) == {
+        "correlation_key",
+        "title",
+        "pfactory",
+        "aifactory",
+        "tfactory",
+        "timeline",
+        "created_at",
+        "updated_at",
+    }
+
+
+def test_anomalies_and_rollups_exclude_the_other_repository(cards, items, client):
+    one, two = _repos(cards, "acme/one", "acme/two")
+    _card(
+        cards,
+        "ok",
+        correlation_key="1",
+        repository_id=one,
+        stage_runs=_run("code", "aifactory", "1"),
+    )
+    _card(
+        cards,
+        "bad",
+        correlation_key="2",
+        repository_id=two,
+        stage_runs=_run("code", "aifactory", "2"),
+    )
+    items.upsert_from_event(_event("m6", "aifactory", "1", correlation_key="1"))
+    items.upsert_from_event(_event("m7", "aifactory", "2", correlation_key="2", status="failed"))
+
+    mine = _mcp(client, "cfactory_get_anomalies", repository_id=one)
+    theirs = _mcp(client, "cfactory_get_anomalies", repository_id=two)
+    assert mine["count"] == 0 and mine["repository_id"] == one
+    assert theirs["count"] >= 1
+    assert _mcp(client, "cfactory_get_rollups", repository_id=one)["total_work_items"] == 1
+    assert _mcp(client, "cfactory_get_rollups")["total_work_items"] == 2
+
+
+def test_scoped_reads_stay_inside_the_callers_tenant(cards, items, client, monkeypatch):
+    monkeypatch.setenv("CFACTORY_MULTI_TENANT", "true")
+    config.reset_settings()
+    monkeypatch.setattr(mcp, "cards_store_dep", lambda _tenant=None: cards.scoped("a"))
+    mine = cards.scoped("a")
+    (one,) = _repos(mine, "acme/one")
+    card = _card(
+        mine,
+        "mine",
+        correlation_key="5",
+        repository_id=one,
+        stage_runs=_run("code", "aifactory", "t1"),
+    )
+    items.scoped("b").upsert_from_event(_event("m8", "aifactory", "t1", status="failed"))
+
+    assert _mcp(
+        client, "cfactory_get_workitem", repository_id=one, card_key=card.card_key
+    ) == _miss(card.card_key, one)
+    assert _mcp(
+        client, "cfactory_get_timeline", repository_id=one, card_key=card.card_key
+    ) == _miss(card.card_key, one)
+    assert _mcp(client, "cfactory_get_anomalies", repository_id=one)["count"] == 0
+    assert _mcp(client, "cfactory_get_rollups", repository_id=one)["total_work_items"] == 0

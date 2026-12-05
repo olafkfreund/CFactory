@@ -577,7 +577,8 @@
               "injection_scan": null,
               "dependency_review": null,
               "votes": null,
-              "review": null
+              "review": null,
+              "correlation": null
             },
             {
               "id": "seed-aifactory",
@@ -636,7 +637,8 @@
               "injection_scan": null,
               "dependency_review": null,
               "votes": null,
-              "review": null
+              "review": null,
+              "correlation": null
             },
             {
               "id": "seed-tfactory",
@@ -695,7 +697,8 @@
               "injection_scan": null,
               "dependency_review": null,
               "votes": null,
-              "review": null
+              "review": null,
+              "correlation": null
             }
           ],
           "created_at": "1970-01-01T00:00:00Z",
@@ -1033,7 +1036,8 @@
           "injection_scan": null,
           "dependency_review": null,
           "votes": null,
-          "review": null
+          "review": null,
+          "correlation": null
         },
         {
           "id": "seed-aifactory",
@@ -1092,7 +1096,8 @@
           "injection_scan": null,
           "dependency_review": null,
           "votes": null,
-          "review": null
+          "review": null,
+          "correlation": null
         },
         {
           "id": "seed-tfactory",
@@ -1151,7 +1156,8 @@
           "injection_scan": null,
           "dependency_review": null,
           "votes": null,
-          "review": null
+          "review": null,
+          "correlation": null
         }
       ],
       "created_at": "1970-01-01T00:00:00Z",

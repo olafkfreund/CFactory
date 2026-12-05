@@ -108,10 +108,11 @@ def detect_anomalies(
     *,
     now: datetime | None = None,
     stale_seconds: int = _DEFAULT_STALE_SECONDS,
+    items: list[WorkItem] | None = None,
 ) -> list[dict]:
     now = now or datetime.now(UTC)
     out: list[Anomaly] = []
-    for wi in store.list():
+    for wi in store.list() if items is None else items:
         out.extend(_detect_for_item(wi, now, stale_seconds))
     return [asdict(a) for a in out]
 

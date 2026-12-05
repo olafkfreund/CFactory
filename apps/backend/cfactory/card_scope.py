@@ -13,10 +13,14 @@ Must not import ``card_intake`` or ``mcp``: both import this module.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
+
+from pydantic import BaseModel
 
 from .cards import Card, CardStore, _issue_project
 from .git_connections import GitResourceNotFoundError
 from .models import CompletionEvent, Service, ServiceState, WorkItem
+from .status_taxonomy import is_review
 from .store import _ANNOTATION_FIELDS, _is_worker_event, _is_worker_progress_event
 
 
@@ -152,3 +156,105 @@ def scoped_item(cards: CardStore, card: Card, item: WorkItem) -> tuple[WorkItem,
         }
     )
     return view, True
+
+
+class AttemptDetail(BaseModel):
+    """One run of a stage, read from stored data only (#583 D3). No source is null."""
+
+    task_id: str
+    status: str | None = None
+    observed_at: datetime | None = None
+    branch: str | None = None
+    pr_ref: str | None = None
+    tests_passed: int | None = None
+    tests_failed: int | None = None
+    failing_tests: list[str] = []
+    plan_findings: list[dict[str, Any]] = []
+    approval_pending: bool = False
+
+
+_STAGE_SERVICE = {
+    "plan": Service.PFACTORY,
+    "code": Service.AIFACTORY,
+    "test": Service.TFACTORY,
+}
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+def _test_counts(verification: dict[str, Any] | None) -> tuple[int | None, int | None, list[str]]:
+    rows = (verification or {}).get("traceability")
+    if not isinstance(rows, list):
+        return None, None, []
+
+    def names(status: str) -> set[str]:
+        found: set[str] = set()
+        for row in _dicts(rows):
+            if row.get("status") == status and isinstance(row.get("tests"), list):
+                found.update(t for t in row["tests"] if isinstance(t, str))
+        return found
+
+    passed, failed = names("passed"), names("failed")
+    return len(passed), len(failed), sorted(failed)
+
+
+def _findings(review: dict[str, Any] | None) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for lens in _dicts((review or {}).get("lenses")):
+        out.extend({"lens": lens.get("lens"), **f} for f in _dicts(lens.get("findings")))
+    return out
+
+
+def _attempt(task_id: str, events: list[CompletionEvent], state: ServiceState) -> AttemptDetail:
+    newest = max(reversed(events), key=_event_time) if events else None
+
+    def newest_with(field: str) -> dict[str, Any] | None:
+        carrying = [e for e in events if isinstance(getattr(e, field, None), dict)]
+        return getattr(max(reversed(carrying), key=_event_time), field) if carrying else None
+
+    own_slice = state.task_id == task_id
+    extra = state.extra if own_slice and isinstance(state.extra, dict) else {}
+    verification = newest_with("verification") or (
+        extra.get("verification") if isinstance(extra.get("verification"), dict) else None
+    )
+    review = newest_with("review") or (
+        extra.get("review") if isinstance(extra.get("review"), dict) else None
+    )
+    correlation = newest_with("correlation") or {}
+    branch = correlation.get("branch")
+    pr = correlation.get("pr_number")
+    pr_ref = (
+        str(pr)
+        if (isinstance(pr, int) and not isinstance(pr, bool)) or (isinstance(pr, str) and pr)
+        else None
+    )
+    passed, failed, failing = _test_counts(verification)
+    return AttemptDetail(
+        task_id=task_id,
+        status=newest.status if newest else state.status,
+        observed_at=_event_time(newest) if newest else None,
+        branch=branch if isinstance(branch, str) and branch else None,
+        pr_ref=pr_ref,
+        tests_passed=passed,
+        tests_failed=failed,
+        failing_tests=failing,
+        plan_findings=_findings(review),
+        approval_pending=own_slice and is_review(state.status or ""),
+    )
+
+
+def attempts(item: WorkItem) -> dict[str, list[AttemptDetail]]:
+    """Per-stage attempts, grouped by task id in first-seen order."""
+    result: dict[str, list[AttemptDetail]] = {}
+    for stage, service in _STAGE_SERVICE.items():
+        state: ServiceState = getattr(item, service.value)
+        groups: dict[str, list[CompletionEvent]] = {}
+        for event in item.timeline:
+            if event.service == service and _is_scalar(event) and event.task_id:
+                groups.setdefault(event.task_id, []).append(event)
+        result[stage] = [_attempt(tid, evs, state) for tid, evs in groups.items()]
+        if state.task_id and state.task_id not in groups:
+            result[stage].append(_attempt(state.task_id, [], state))
+    return result

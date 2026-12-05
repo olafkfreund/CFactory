@@ -48,13 +48,15 @@ Line numbers are for `origin/dev` at `d510f1d`. Backend paths are under
 #617): re-locate by function name if the lines have moved, and change nothing
 this plan does not name.
 
-## Approved decisions (copied from the spec)
+## Decisions (copied from the spec)
 
 **Entry shape.** A plan/code/test entry of `cards.stage_runs` gains optional
 keys: `run_id` (uuid4 string, one per attempt), `revision` (int, 1 for a new
 attempt, +1 on every change to that entry), `upstream_id` (the intake
-response's `task_id`, or null) and `history` (at most 5 earlier attempts,
-newest first, each without its own `history`). `ref` is unchanged. Entries
+response's `task_id`, or null), `repository_id` (id of the repository the
+card resolved to when the attempt was issued, or null; never rewritten) and
+`history` (at most 5 earlier attempts, newest first, each without its own
+`history`). `ref` is unchanged. Entries
 without `run_id` stay valid and still settle. No migration.
 
 **New attempt.** `start_sequence` issues a new `run_id` for every stage it
@@ -66,7 +68,9 @@ dispatched record.
 
 **Write path.** Every stage write goes through one locked
 read-merge-write, `CardStore.update_stage_runs`. In the merge, per entry:
-a different `run_id` moves the stored entry (if it has a `run_id`) to
+when the stored `run_id` is not the `run_id` the caller's copy of the card
+had for that stage, the update is dropped (stale writer; null equals null,
+so entries without `run_id` still settle); a different `run_id` moves the stored entry (if it has a `run_id`) to
 `history` and sets `revision` 1; the same attempt gets `revision + 1`
 (no revision for entries without `run_id`); an update to a `stopping` or
 `stopped` entry is dropped unless it carries a different `run_id` or itself
@@ -76,7 +80,7 @@ sets `stopping`/`stopped`.
 
 | Stored entry | Result |
 | ------------ | ------ |
-| `repository_id` is not the card's (or the tenant default's when the card names none) | refused `run_not_found` |
+| `repository_id` is not the one recorded on the attempt (when none is recorded: not what the card resolves to now) | refused `run_not_found` |
 | `run_id` not current and not in `history`, or the entry has no `run_id` | refused `run_not_found` |
 | `run_id` only in `history` | refused `already_terminal` |
 | `revision` differs from `expected_revision` | refused `revision_mismatch` |
@@ -100,14 +104,20 @@ through `execute_action`.
 Answer: `{repository_id, card_key, stage, run_id, revision, outcome, reason}`,
 `revision` as stored after the call (the caller's `expected_revision` on a
 refusal). A refusal is an HTTP 200 answer, writes nothing, calls nothing and
-is not audited.
+is not audited. `run_id` and `expected_revision` are compared as given: a
+wrong type or range does not match, on both surfaces. The gate is the write
+scope plus the audit entry, as for the existing stage tools; the person's
+approval is taken on the RFactory page.
 
 **Guards.** `_settle` turns a `stopping` entry into `stopped`
 (`detail: "upstream ended: <status>"`, card `blocked`) when the upstream
-slice is terminal, and otherwise leaves `stopping`/`stopped` alone.
+slice satisfies `is_terminal` (done or failed; `stuck` is not enough), and
+otherwise leaves `stopping`/`stopped` alone.
 `_advance` dispatches nothing while any stage is `stopping` or `stopped`.
 `apply_status` does not map the work item's status onto the card while any
-stage is `stopping` or `stopped`. `refuse_reason` (that stage) and
+stage is `stopping` or `stopped`, checked in the same locked call that writes
+the status. A `_send` whose record was dropped answers `dispatched: false`,
+`ok: false`, reason `superseded`. `refuse_reason` (that stage) and
 `start_sequence` (any stage) refuse with `stage_stopping`. `dispatch_card`
 treats `stopping` like `dispatched`. `stopped` is not `done`: the existing
 tools start a new attempt and skip `done` stages.
@@ -125,8 +135,10 @@ revision, status, service, dispatched_at, detail, current}`. No match:
 | read | `GET /api/cards/{card_key}/stages/{stage}/runs/{run_id}?repository_id=` | `cfactory_get_card_stage_run` | read |
 
 **Out of scope.** Matching a completion event to the exact attempt or
-repository (#583). A dispatch reservation that closes the window between
-`_advance` reading a card and `_send` writing it (#617). A PFactory stop
+repository (#583). A dispatch reservation taken before the upstream call
+(#617): until then a dispatch that read the card before a stop still reaches
+the upstream; its record is dropped and the stop stands, but that upstream
+task is not tracked. A PFactory stop
 route for plan sessions. CSS for the two new chips.
 
 ## Steps
@@ -145,6 +157,12 @@ route for plan sessions. CSS for the two new chips.
    and `stage_runs` unchanged; a `mutate` that returns a merged dict persists
    and sees the row's current value, not a stale copy.
    Deps: none
+   Also add `repository_id_for_card(self, card) -> int | None` beside
+   `git_target_for_card` (:1763-1784): `resolve_repository(repository_id=
+   card.repository_id, project=_issue_project(card.issue_ref))` (:1640) and
+   return `.repository.id`, or `None` when nothing resolves. One test: a card
+   with no `repository_id` whose `issue_ref` is in a non-default repository
+   resolves to that repository's id.
    Traps: SQLAlchemy does not see an in-place edit of a JSON column (see
    `write_investigation` :1025-1030); always assign a new dict. Keep the
    `IntegrityError` handling of `update` out: this method never sets
@@ -156,8 +174,10 @@ route for plan sessions. CSS for the two new chips.
      the entry-shape comment at :462-466.
    - `_write_runs` (:487-495): replace the body with a call to
      `store.update_stage_runs(card.card_key, mutate)` where `mutate` merges
-     `updates` into the row's runs with the three merge rules above and
-     returns `(runs, card_fields)`. Put the per-entry merge in a small helper
+     `updates` into the row's runs with the four merge rules above and
+     returns `(runs, card_fields)`. The stale-writer rule compares the row's
+     `run_id` for the stage with `_runs(card)[stage].get("run_id")` from the
+     `card` argument, so no caller passes anything new. Put the per-entry merge in a small helper
      `_merge_run(stored, fields) -> dict | None` (`None` = dropped by the stop
      guard). When every update is dropped and there are no `card_fields`,
      return `None`. When updates are dropped, drop `card_fields` too (a stale
@@ -169,14 +189,28 @@ route for plan sessions. CSS for the two new chips.
      Add `"run_id": run_id` to both the failed (:568) and the dispatched
      (:588-596) record, and `"upstream_id"` to the dispatched one:
      `str(body["task_id"])` when the response body is a dict with a truthy
-     `task_id`, else `None`.
-   - `start_sequence` (:761-769): add `"run_id": str(uuid4())` to each queued
+     `task_id`, else `None`. When `run_id` is newly issued here, also add
+     `"repository_id": store.repository_id_for_card(card)`. After the
+     dispatched write, if the returned card's entry does not carry this
+     `run_id` (the write was dropped), return `{"dispatched": False, "ok":
+     False, "stage": ..., "target_service": ..., "reason": "superseded: the
+     stage changed while it was being dispatched"}` instead of the success
+     shape.
+   - `start_sequence` (:761-769): add `"run_id": str(uuid4())` and
+     `"repository_id": store.repository_id_for_card(card)` to each queued
      record.
    → verify by new tests: a dispatched stage has `run_id`, `revision` and
    `upstream_id == "task-7"`; `run` gives each queued stage its own `run_id`,
    and the first stage keeps its `run_id` from queued to dispatched with a
    higher revision; a second attempt after a failure has a new `run_id`,
-   `revision == 1`, and the failed attempt is `history[0]`; an entry written
+   `revision == 1`, and the failed attempt is `history[0]`; after seven
+   attempts `history` has five items and none has a `history` key; a
+   `_write_runs` call given a stale `Card` (read before another attempt
+   replaced the entry) changes nothing; a `_send` given a card read before the
+   stage was queued and stopped leaves the entry `stopped` and answers
+   `superseded` (interleave by calling `card_intake` functions directly with
+   the earlier `cards.get(...)` result); the recorded `repository_id` stays
+   the same after the card's `repository_id` is changed; an entry written
    directly with `cards.update` without `run_id` still settles to `done` on
    `complete(...)`. Then `just test tests/test_card_stage_actions.py
    tests/test_card_intake.py` (or the intake test file that exists) → pass.
@@ -195,21 +229,26 @@ route for plan sessions. CSS for the two new chips.
      the first stage that is `STOPPING`.
    - `_settle` (:775-792): keep the `!= DISPATCHED` skip for everything except
      `STOPPING`. For a `STOPPING` entry whose slice status satisfies
-     `is_failure_or_stuck` or `is_done`, write
+     `is_terminal` (import it from `.status_taxonomy`, :57), write
      `{"status": STOPPED, "detail": f"upstream ended: {status}"}` and pass
      `status="blocked"` to `_write_runs`.
    - `_advance` (:806-813): after the `DISPATCHED` check, return `card` when
      any stage's status is in `_STOP_STATES`.
-   - `apply_status` (:870-877): after `_advance`, when any stage of `advanced`
-     is in `_STOP_STATES`, return `advanced if advanced != card else None`
-     without calling `card_status_for`.
+   - `apply_status` (:870-879): replace the final `cards.update(...,
+     {"status": status})` with `cards.update_stage_runs(card.card_key,
+     mutate)` where `mutate(runs)` returns `None` when any plan/code/test
+     entry's status is in `_STOP_STATES`, else `(runs, {"status": status})`.
+     When it wrote nothing, return `advanced if advanced != card else None`.
    → verify by new tests (they need step 4's stop to set the state; until
    then set it with `cards.update`): after a stop of the running plan stage of
    a `run`, `complete(client, "pfactory", ...)` leaves code `queued`, sends
    nothing to `CODE_DOOR`, and the card is not `done`; a late
    `complete(client, "aifactory", ...)` leaves a `stopped` code entry
-   `stopped`; a `stopping` entry becomes `stopped` on a terminal event; plan,
-   code and run answer 409 `stage_stopping` while `stopping`.
+   `stopped`; a `stopping` entry becomes `stopped` on a terminal event and
+   stays `stopping` on a `stuck` event; plan, code and run answer 409
+   `stage_stopping` while `stopping`; with `card_intake._advance` wrapped
+   (monkeypatch) so that a stop is committed just after it returns, the
+   completion event leaves the card `blocked`, not `done`.
    Deps: 2
    Traps: `refuse_reason` and `start_sequence` are near the ruff branch and
    return ceilings (`PLR0911`, `PLR0912`); if the linter objects, fold the new
@@ -222,12 +261,15 @@ route for plan sessions. CSS for the two new chips.
    - `card_intake.py`, after `start_sequence`: `find_run(card, stage, run_id)
      -> tuple[dict, bool] | None` (entry, is-current) reading the current
      entry then `history`; and `stop_stage(store, card, stage, run_id,
-     expected_revision, *, settings=None, transport=None) -> dict` returning
+     expected_revision, *, repository_id, settings=None, transport=None) -> dict` returning
      `{"outcome", "reason", "revision", "relay"}` (`relay` is the
      `execute_action` result or `None`, for the audit entry). The reservation
      is a `mutate` closure passed to `store.update_stage_runs` that applies
      the reserve table to the row's current entry and records its verdict in a
-     local. The relay builds
+     local. The repository row of the table is checked there too, against the
+     entry's `repository_id`, or `store.repository_id_for_card(card)` when the
+     entry has none. Compare `run_id` and `expected_revision` with `==` and no
+     coercion. The relay builds
      `PreparedAction(kind="stop_stage", correlation_key=card.correlation_key or card.card_key, target_service=<entry service>, method="POST", endpoint=STOP_TASK_ENDPOINT.format(task_id=quote(upstream_id, safe=":")), rationale=...)`
      and calls `execute_action`. The final `stopped` write goes through
      `_write_runs` (the stop guard lets a `stopped` update through) inside a
@@ -242,7 +284,11 @@ route for plan sessions. CSS for the two new chips.
    second stop with the new revision → `stopped`; an override of
    `(404, {"detail": "Task is not running"})` → `stopped`
    `upstream_not_running`; a dispatched plan run → `stop_accepted`
-   `upstream_stop_unsupported`, no request; `find_run` returns the stopped
+   `upstream_stop_unsupported`, no request; a dispatched code run whose
+   intake answer had no `task_id` (override `CODE_DOOR` with
+   `{"spec_id": "003-x", "correlation_key": "o/r#42"}`) → `stop_accepted`
+   `no_upstream_id`, no request; a stop naming a `run_id` that is only in
+   `history` → `refused` `already_terminal`, no request; `find_run` returns the stopped
    attempt with `current False` after `run` started a newer one, and that
    `run` skipped `done` stages and issued a new `run_id`.
    Deps: 3
@@ -261,11 +307,10 @@ route for plan sessions. CSS for the two new chips.
      `get_card_stage_run(store, card_key, *, repository_id, stage, run_id)
      -> dict`. Both: `parse_stage` (else `UnknownStageError`), `get_card`
      (raises `CardNotFoundError`; an investigation card raises
-     `InvestigationCardError`), then the repository check:
-     `card.repository_id`, or `store.default_repository()`'s repository id
-     when the card has none (:1627-1638; read `ResolvedRepository` for the
-     attribute name). A mismatch is `run_not_found` (stop: a refused answer;
-     read: `StageRefusedError`). `stop_card_stage` builds the answer from
+     `InvestigationCardError`). The repository check is in `card_intake`
+     (step 4) for the stop; the read applies the same comparison to the entry
+     or history item `find_run` returned and raises
+     `StageRefusedError("run_not_found", ...)` on a mismatch. `stop_card_stage` builds the answer from
      `card_intake.stop_stage` and, when the outcome is not `refused`, calls
      `ctx.audit.record(actor=ctx.actor, kind="stop_card_stage",
      correlation_key=card.correlation_key or card_key, target_service=<entry
@@ -279,7 +324,8 @@ route for plan sessions. CSS for the two new chips.
      Map errors as `_stage_action` does (:70-87); unknown stage is 422.
    - `mcp.py`: tool schemas after `cfactory_run_card` (:423-440), both
      requiring every argument (`repository_id` uses `_REPOSITORY_ID_PROP`,
-     `expected_revision` is an integer ≥ 1); `TOOL_SCOPES` (:1141-1145):
+     `expected_revision` is `{"type": "integer"}` with no minimum, matching
+     the REST body); `TOOL_SCOPES` (:1141-1145):
      stop `WRITE`, read `READ`; handlers in `_TOOL_HANDLERS` (:1671-1674),
      using `_repository_id(args)` (:1446) for the id.
    - `tests/test_board_parity.py` :95-98: two `BoardOperation` lines.
@@ -287,7 +333,10 @@ route for plan sessions. CSS for the two new chips.
      add the tool names where those lists enumerate tools (the stop to the
      write-scope list with valid arguments).
    → verify by new tests: the stop and the read over MCP give the same
-   payload as over REST; a wrong `repository_id` is `run_not_found` on both;
+   payload as over REST, including the read of a stopped attempt through the
+   GET route and the MCP tool after `run` started a newer one (`current` is
+   false); a wrong `repository_id` is `run_not_found` on both;
+   `expected_revision` 0 is `revision_mismatch` on both;
    a stop writes one audit entry of kind `stop_card_stage` and a refusal
    writes none. Then `just test tests/test_board_parity.py tests/test_mcp.py
    tests/test_mcp_board_tools.py tests/test_card_stage_actions.py` → pass.
@@ -344,6 +393,41 @@ readers treat it as neither running nor done, so `run` re-queues it, and the
 old cockpit schema rejects the card until the entry is rewritten. Before a
 rollback, resume or clear such entries (list cards whose `stage_runs` contain
 `stopping` or `stopped`).
+
+## Draft review
+
+Codex plan review (`codex exec --sandbox read-only`, 2026-12-05), round 1:
+NOT READY, 6 findings.
+
+1. Blocker, "no enforceable human approval gate" (AGENTS.md:91): REFUTED as a
+   plan defect, kept for the owner. The existing stage tools
+   (`cfactory_plan_card` … `cfactory_run_card`, `cfactory_investigation_stop`)
+   write upstream on the write scope plus an audit entry, and the issue places
+   the person's approval on the RFactory page. The decision is now stated in
+   the spec (D4) and above. If the owner wants CFactory to verify an approval
+   token, that is a spec change.
+2. Blocker, a stale dispatch can replace a stopped run: CONFIRMED, fixed. New
+   stale-writer merge rule, `_send` answers `superseded`, interleaving tests
+   in steps 2 and 4.
+3. Blocker, a completion can still write `done` after a stop: CONFIRMED,
+   fixed. `apply_status` checks and writes in one locked call (step 3), with
+   an interleaving test.
+4. Blocker, the repository check can reject the repository that ran the
+   task: CONFIRMED, fixed. `repository_id` is recorded on the attempt through
+   `resolve_repository` and compared from there (steps 1, 2, 4).
+5. High, `stuck` treated as ended: CONFIRMED, fixed. `is_terminal` (step 3),
+   with a test.
+6. High, verification gaps: CONFIRMED, fixed. Tests added for the historical
+   read over both surfaces, a stop of a historical id, `no_upstream_id` and
+   the history cap; `expected_revision` has no minimum on either surface.
+
+Claims: "approved decisions" while the spec is a draft, CONFIRMED, heading
+renamed. Upstream stop routes UNVERIFIED by the reviewer: checked in the
+sibling clones, `POST /api/tasks/{task_id}/stop` exists in AIFactory, PFactory
+and TFactory (`apps/web-server/server/routes/execution.py`), answers 404
+`Task is not running` and `{"success": true, ...}`; PFactory plan sessions
+have approve, reject and process only. Only the current attempt is ever
+relayed, so a reused upstream `task_id` cannot reach an older attempt.
 
 ## Deviations
 

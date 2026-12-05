@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 583
 intent: intent/2026-12-05-583-repo-scoped-workitem-reads.md
 ---

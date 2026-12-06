@@ -567,6 +567,7 @@ The three Draft review findings left open:
 - Commit the stop audit entry with the reservation and save the signed relay result on the same row (post-merge review).
 - Stamp each dispatched attempt with the repository ID from its prepared target (post-merge review).
 - Read the named attempt from current state or history after the relay (post-merge review).
+- Files outside `files:` for this follow-up: `apps/backend/cfactory/audit.py` (relay result column and signature), migration `a61fbc2d849e_stop_audit_relay_result.py`, `tests/test_notes_publication_store.py` (expected Alembic head), and `apps/frontend-web/package-lock.json` (cross-spawn 7.1.0 → 7.1.2 for CVE-2026-137197, which failed the Trivy check on dev).
 
 ## Evidence
 

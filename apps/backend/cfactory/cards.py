@@ -955,6 +955,8 @@ class CardStore:
         self,
         card_key: str,
         mutate: Callable[[dict[str, Any]], tuple[dict[str, Any], dict[str, Any]] | None],
+        *,
+        on_update: Callable[[Session, Card], None] | None = None,
     ) -> Card | None:
         """One locked read-merge-write of ``stage_runs`` (#584).
 
@@ -964,6 +966,7 @@ class CardStore:
         ``mutate`` returns ``None`` for "write nothing" or ``(runs, card_fields)``.
         Returns the card as stored afterwards, or ``None`` when no card matches.
         ``mutate`` must not call the store: this transaction holds the lock.
+        ``on_update`` runs in the same transaction, only when the card was changed.
         """
         with self._session.begin() as session:
             lock = update(CardRow).where(CardRow.card_key == card_key, CardRow.deleted_at.is_(None))
@@ -985,7 +988,10 @@ class CardStore:
                     setattr(row, field, value)
                 row.updated_at = _now()
                 session.flush()
-            return self._card(row)
+            card = self._card(row)
+            if result is not None and on_update is not None:
+                on_update(session, card)
+            return card
 
     # ── Investigation cards (#561) ───────────────────────────────────────────
 

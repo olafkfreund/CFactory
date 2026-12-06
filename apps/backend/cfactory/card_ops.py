@@ -30,9 +30,11 @@ from http import HTTPStatus
 from typing import Any
 
 import httpx
+from sqlalchemy.orm import Session
 
 from .audit import AuditStore
 from .card_intake import (
+    STOPPED,
     InvestigationCardError,
     dispatch_stage,
     find_run,
@@ -498,6 +500,25 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
     confirmed, see ``reason``), and the call is audited.
     """
     card, parsed = _stage_card(store, card_key, stage)
+    pending_audit_id: int | None = None
+
+    def audit_reservation(session: Session, reserved: Card) -> None:
+        nonlocal pending_audit_id
+        entry = reserved.stage_runs[parsed.value]
+        stopped = entry["status"] == STOPPED
+        recorded = ctx.audit.record(
+            actor=ctx.actor,
+            kind="stop_card_stage",
+            correlation_key=reserved.correlation_key or card_key,
+            target_service=str(entry.get("service") or _SELF),
+            endpoint=f"{ctx.endpoint}/{card_key}",
+            status_code=0,
+            ok=stopped,
+            session=session,
+        )
+        if not stopped:
+            pending_audit_id = recorded.id
+
     result = stop_stage(
         store,
         card,
@@ -506,15 +527,12 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
         expected_revision,
         repository_id=repository_id,
         transport=transport,
+        on_reserve=audit_reservation,
     )
     relay = result["relay"]
-    if result["outcome"] != "refused":
-        ctx.audit.record(
-            actor=ctx.actor,
-            kind="stop_card_stage",
-            correlation_key=card.correlation_key or card_key,
-            target_service=str(result["service"] or _SELF),
-            endpoint=f"{ctx.endpoint}/{card_key}",
+    if pending_audit_id is not None:
+        ctx.audit.finish_stop(
+            pending_audit_id,
             status_code=int(relay.get("status_code", 0)) if relay else 0,
             ok=bool(relay is None or relay.get("ok")),
         )

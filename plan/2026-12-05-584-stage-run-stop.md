@@ -564,6 +564,10 @@ The three Draft review findings left open:
   ingested again): not changed. Upstream behaviour that a re-run of a failed
   test stage already meets today; Post-merge 3 opens the TFactory issue.
 
+- Commit the stop audit entry with the reservation and save the signed relay result on the same row (post-merge review).
+- Stamp each dispatched attempt with the repository ID from its prepared target (post-merge review).
+- Read the named attempt from current state or history after the relay (post-merge review).
+
 ## Evidence
 
 - `pytest tests -q` (whole backend suite, 2026-12-05): 1632 passed, 1 skipped,

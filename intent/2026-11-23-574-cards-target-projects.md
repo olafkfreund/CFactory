@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 574
 author: olafkfreund
 parent: olafkfreund/Factory#3857 (phase 3, CFactory slice)
@@ -86,8 +86,8 @@ Today none of that holds:
   Repo.
 - CFactory#575: project/team authorization inside the tenant, so the picker
   never widens what a user can see.
-- This intent stays draft until both are approved; the review findings of
-  2026-11-23 are carried into the spec:
+- Both landed by 2026-12-07 (AIFactory#2305 merged; CFactory#575 in PR
+  #624). The review findings of 2026-11-23 are carried into the spec:
   - the registry auth and tenant → org mapping;
   - legacy cards resolved from their issue evidence;
   - the target locked once an issue exists, enforced server-side;
@@ -114,17 +114,17 @@ Today none of that holds:
   - A failed provider call leaves the card's `github_sync_error` set and
     retries, never a half state.
   - Card writes never trigger a provider write loop with the mirror.
-- **Visibility.** CFactory has no team/project authorization yet (#3857
-  phase 2 for CFactory, not built). Release 1 lists every project in the
-  tenant. Team filtering follows CFactory project authorization.
+- **Visibility.** The picker and every new route obey CFactory#575's
+  `CardAccess`: a person sees only projects they hold a role on, and
+  setting or changing a card's target needs member on the destination.
 - **AIFactory's registry is read, never written, by CFactory** in this
   task.
 
 ## Open questions
 
-1. **Team filtering.** The picker shows all tenant projects in release 1.
-   Is that acceptable until CFactory team/project authorization exists?
-   Default: yes, and open a tracked follow-up.
+1. **Team filtering.** Settled (2026-12-07): CFactory#575 (PR #624) adds
+   project authorization; the picker lists only projects the caller may
+   see (`CardAccess.project_visible`), all of them in tenant mode.
 2. **Conflict rule for issue updates.** Settled: status write-back only,
    so there is no field conflict.
 3. **Adding a repo from CFactory itself.** Default: CFactory's "add

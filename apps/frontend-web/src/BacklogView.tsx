@@ -129,6 +129,7 @@ export default function BacklogView({
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   const [target, setTarget] = useState<CardTarget>({ projectId: "", repositoryId: null });
+  const [explicitCreateTarget, setExplicitCreateTarget] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const projectCards = filterCardsForProject(cards, project ?? null, defaultRepo);
@@ -150,6 +151,7 @@ export default function BacklogView({
     } else {
       setTarget({ projectId: repoProject?.id ?? "", repositoryId: repoId });
     }
+    setExplicitCreateTarget(card === "create" && project != null);
     setError(null);
   }
 
@@ -173,7 +175,9 @@ export default function BacklogView({
       if (editing === "create") {
         await createCard({
           ...fields,
-          ...(target.repositoryId !== null ? { repository_id: target.repositoryId } : {}),
+          ...(explicitCreateTarget && target.repositoryId !== null
+            ? { repository_id: target.repositoryId }
+            : {}),
         });
         reload(); // a create changes the list, not one card — refetch
       } else if (editCard) {
@@ -218,6 +222,7 @@ export default function BacklogView({
               disabled={busy}
               onChange={(e) => {
                 const next = activeProjects.find((candidate) => candidate.id === e.target.value);
+                setExplicitCreateTarget(next !== undefined);
                 setTarget(next ? targetForProject(next) : {
                   projectId: "",
                   repositoryId: defaultRepo ?? null,
@@ -237,6 +242,7 @@ export default function BacklogView({
               value={repositories.length > 0 ? (target.repositoryId ?? "") : ""}
               disabled={busy || !repositories.length}
               onChange={(e) => {
+                setExplicitCreateTarget(true);
                 setTarget({ ...target, repositoryId: Number(e.target.value) });
               }}
             >

@@ -105,13 +105,22 @@ def _record(
     )
 
 
-def get_git_config(store: CardStore, settings: Settings | None = None) -> dict[str, Any]:
+def get_git_config(
+    store: CardStore, settings: Settings | None = None, *, access: CardAccess = TENANT_ACCESS
+) -> dict[str, Any]:
     """This tenant's git configuration, with its derived status.
 
     Never a 404: a tenant that has never configured anything has a well-defined
     answer (``status: unconfigured``), and the panel needs somewhere to render.
     """
-    return config_view(store.git_target(settings or get_settings())).model_dump(mode="json")
+    target = store.git_target(settings or get_settings())
+    config = config_view(target).model_dump(mode="json")
+    if not access.project_visible(target.aifactory_project_id):
+        # A provider verification error can also contain the hidden path.
+        config.update(
+            project=None, intake_project=None, aifactory_project_id=None, verify_error=None
+        )
+    return config
 
 
 def set_git_config(store: CardStore, ctx: AuditContext, update: GitConfigUpdate) -> dict[str, Any]:

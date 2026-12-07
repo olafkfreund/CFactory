@@ -291,6 +291,8 @@ reached; the per-PR diff reviews are the backstop.
 
 Step A3: connections with a mount prefix are not reconciled (reported as unsupported_mount_prefix), because the existing clone and API URL builders drop or repeat the prefix (git_config.py:378); fixing them is CFactory#626.
 
+Step A4: git-config read also filtered (diff review)
+
 Step A5 (manager decision): with an empty projects response the
 add-repository form keeps its free-text field (no registry project to pick,
 so no binding flag is added). Repository reasons are shown in Backlog and

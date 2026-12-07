@@ -536,8 +536,12 @@ describe("mounted project controls", () => {
     expect(host.querySelector('a[href*="/p/"]')).toBeNull();
   });
 
-  it("creates a scoped backlog card in the project repository", async () => {
-    dom.window.history.replaceState({}, "", "/p/beta/backlog");
+  it.each([
+    { path: "/p/beta/backlog", selectedProject: "beta", choose: false, expected: 2 },
+    { path: "/backlog", selectedProject: "alpha", choose: false, expected: undefined },
+    { path: "/backlog", selectedProject: "alpha", choose: true, expected: 2 },
+  ])("creates a card from $path with repository $expected", async ({ path, selectedProject, choose, expected }) => {
+    dom.window.history.replaceState({}, "", path);
     await mount(<App />);
     await click(
       must(
@@ -546,15 +550,24 @@ describe("mounted project controls", () => {
         ),
       ),
     );
-    expect(host.querySelector<HTMLSelectElement>(".card-form select")?.value).toBe("beta");
-    expect(host.querySelectorAll<HTMLSelectElement>(".card-form select")[1]?.value).toBe("2");
+    const project = must(host.querySelector<HTMLSelectElement>(".card-form select"));
+    expect(project.value).toBe(selectedProject);
+    expect(host.querySelectorAll<HTMLSelectElement>(".card-form select")[1]?.value)
+      .toBe(selectedProject === "beta" ? "2" : "1");
+    if (choose) {
+      await act(async () => {
+        project.value = "beta";
+        project.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+        await Promise.resolve();
+      });
+    }
     const title = must(host.querySelector<HTMLInputElement>('input[placeholder="Title"]'));
     await act(async () => {
       title.focus();
       const setter = must(
         Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")?.set?.bind(title),
       );
-      setter("New beta card");
+      setter("New card title");
       title.dispatchEvent(new dom.window.KeyboardEvent("keyup", { key: "d", bubbles: true }));
       title.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
       await Promise.resolve();
@@ -564,9 +577,13 @@ describe("mounted project controls", () => {
         [...host.querySelectorAll("button")].find((button) => button.textContent.includes("Save")),
       ),
     );
-    expect(api.createCard).toHaveBeenCalledWith(
-      expect.objectContaining({ repository_id: 2, title: "New beta card" }),
-    );
+    expect(api.createCard).toHaveBeenCalledWith(expect.objectContaining({ title: "New card title" }));
+    const payload: unknown = api.createCard.mock.calls[0]?.[0];
+    if (expected === undefined) {
+      expect(payload).not.toHaveProperty("repository_id");
+    } else {
+      expect(payload).toHaveProperty("repository_id", expected);
+    }
   });
 
   it("lists a remote-less registry project in navigation using the server slug", async () => {

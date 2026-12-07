@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .registry import RegistryProject, RegistryRepository
 
 ConnectionIndex = Mapping[tuple[str, str], Sequence[tuple[int, str]]]
+RepositoryIndex = dict[tuple[int, str], GitRepositoryRow | None]
 _REPOSITORY_PATH_MAX = 256
 _PROJECT_ID_MAX = 128
 
@@ -52,7 +53,16 @@ def match_repository(repo: RegistryRepository, hosts: ConnectionIndex) -> tuple[
         or not project_is_addressable(path, repo.provider)
     ):
         return "invalid_repository_path"
-    return roots[0], path
+    return roots[0], path.casefold()
+
+
+def repository_index(rows: Iterable[GitRepositoryRow]) -> RepositoryIndex:
+    index: RepositoryIndex = {}
+    for row in rows:
+        key = row.connection_id, row.project.casefold()
+        # Case-only duplicates can already exist. Leave their bindings alone.
+        index[key] = None if key in index else row
+    return index
 
 
 def reconcile_registry(
@@ -62,12 +72,11 @@ def reconcile_registry(
     connections: Sequence[GitConnectionRow],
 ) -> None:
     hosts = connection_index(connections)
-    repositories = {
-        (row.connection_id, row.project): row
-        for row in session.scalars(
+    repositories = repository_index(
+        session.scalars(
             select(GitRepositoryRow).where(GitRepositoryRow.tenant_id == tenant).with_for_update()
         )
-    }
+    )
     for project in projects:
         if not project.archived and 0 < len(project.id) <= _PROJECT_ID_MAX:
             _link_project(session, tenant, project, hosts, repositories)
@@ -78,23 +87,22 @@ def _link_project(
     tenant: str,
     project: RegistryProject,
     hosts: ConnectionIndex,
-    repositories: dict[tuple[int, str], GitRepositoryRow],
+    repositories: RepositoryIndex,
 ) -> None:
     for repo in project.repositories:
         match = match_repository(repo, hosts)
         if isinstance(match, str):
             continue
         row = repositories.get(match)
-        if row is None:
-            connection_id, path = match
+        if match not in repositories:
             row = repositories[match] = GitRepositoryRow(
                 tenant_id=tenant,
-                connection_id=connection_id,
-                project=path,
+                connection_id=match[0],
+                project=repo.namespace,
                 aifactory_project_id=project.id,
                 import_enabled=False,
                 source="registry",
             )
             session.add(row)
-        elif row.aifactory_project_id is None:
+        elif row is not None and row.aifactory_project_id is None:
             row.aifactory_project_id = project.id

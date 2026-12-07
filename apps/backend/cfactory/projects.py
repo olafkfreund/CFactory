@@ -11,8 +11,14 @@ from typing import Any, TypedDict
 from .access import TENANT_ACCESS, CardAccess
 from .cards import CardStore
 from .config import Settings
-from .git_connections import GitRepositoryRow, repository_view
-from .reconcile import ConnectionIndex, connection_index, match_repository
+from .git_connections import repository_view
+from .reconcile import (
+    ConnectionIndex,
+    RepositoryIndex,
+    connection_index,
+    match_repository,
+    repository_index,
+)
 from .registry import RegistryProject, registry_projects
 
 
@@ -132,7 +138,7 @@ class _ProjectRepository(TypedDict):
 def _registry_project_view(
     project: RegistryProject,
     hosts: ConnectionIndex,
-    rows: dict[tuple[int, str], GitRepositoryRow],
+    rows: RepositoryIndex,
 ) -> dict[str, Any]:
     repositories: list[_ProjectRepository] = []
     issues = []
@@ -149,7 +155,12 @@ def _registry_project_view(
                 }
             )
         elif not project.archived:
-            reason = match if isinstance(match, str) else ("conflict" if row else "not_linked")
+            if isinstance(match, str):
+                reason = match
+            elif row is None:
+                reason = "ambiguous" if match in rows else "not_linked"
+            else:
+                reason = "conflict"
             issues.append({"path": repo.namespace, "provider": repo.provider, "reason": reason})
     return {
         "id": project.id,
@@ -185,14 +196,14 @@ def list_projects(
     manual = [
         repository_view(row).model_dump(mode="json")
         for row in repositories
-        if not bound or (row.source == "manual" and row.aifactory_project_id not in registry_ids)
+        if row.aifactory_project_id not in registry_ids
     ]
     projects = derive_projects(manual)
     if bound:
         for project in projects:
             project["registry"] = False
         hosts = connection_index(store.connections())
-        rows = {(row.connection_id, row.project): row for row in repositories}
+        rows = repository_index(repositories)
         projects.extend(_registry_project_view(project, hosts, rows) for project in snapshot)
     slugs = project_slugs(projects)
     project_ids = registry_ids | {

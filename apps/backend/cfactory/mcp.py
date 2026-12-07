@@ -978,6 +978,10 @@ BOARD_TOOLS: list[dict[str, Any]] = [
                     "description": "Test command an investigation runs: one line, at most "
                     "1000 characters; empty or null clears it.",
                 },
+                "import_enabled": {
+                    "type": "boolean",
+                    "description": "Scheduled issue import. Requires org admin in grants mode.",
+                },
             },
         },
     },
@@ -1375,6 +1379,7 @@ def _tool_get_anomalies() -> dict[str, Any]:
 # so the trail records which surface an agent used.
 _MCP_ENDPOINT = "/mcp"
 _PROJECT_CATALOG_TOOLS = {
+    "cfactory_get_git_config",
     "cfactory_list_git_connections",
     "cfactory_list_git_repositories",
     "cfactory_list_projects",
@@ -1474,7 +1479,7 @@ def _tool_delete_card(args: dict[str, Any], ctx: ToolContext) -> Any:
 
 
 def _tool_get_git_config(_args: dict[str, Any], ctx: ToolContext) -> Any:
-    return git_config_ops.get_git_config(ctx.cards)
+    return git_config_ops.get_git_config(ctx.cards, access=ctx.access)
 
 
 def _tool_set_git_config(args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1972,6 +1977,10 @@ def _tool_call_error(tool_name: str, exc: Exception, rpc_id: Any) -> dict[str, A
         if isinstance(exc, HTTPException):
             raise exc
         logger.warning("[cfactory-mcp] notes publication setup failed tool=%s", tool_name)
+    elif isinstance(exc, HTTPException):
+        error = _error(-32000, str(exc.detail), rpc_id)
+        error["error"]["data"] = {"status": exc.status_code}
+        return error
     else:
         logger.exception("[cfactory-mcp] tool call failed tool=%s", sanitize_log(tool_name))
     return _error(-32603, "Internal error", rpc_id)
@@ -2041,10 +2050,19 @@ async def mcp_endpoint(request: Request) -> Response:  # noqa: PLR0911
             )
         _require_tool_scope(tool_name, granted)
         catalog_read = tool_name in _PROJECT_CATALOG_TOOLS
-        access = (
-            await run_in_threadpool(_catalog_access, request) if catalog_read else TENANT_ACCESS
+        import_toggle = (
+            tool_name == "cfactory_update_git_repository"
+            and isinstance(arguments, dict)
+            and "import_enabled" in arguments
         )
         try:
+            access = (
+                await run_in_threadpool(_catalog_access, request)
+                if catalog_read or import_toggle
+                else TENANT_ACCESS
+            )
+            if import_toggle:
+                access.require_org_admin()
             cards_override = (
                 _notes_publication_cards(request) if tool_name in _NOTES_PUBLICATION_NAMES else None
             )

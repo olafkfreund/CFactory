@@ -11,6 +11,7 @@ from cfactory.cards import CardStore
 from cfactory.config import Settings
 from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
 from cfactory.models import Service, ServiceState
+from cfactory.projects import list_projects, resolve_project
 from cfactory.registry import RegistryProject, RegistryRepository
 from cfactory.store import WorkItemStore
 from fastapi.testclient import TestClient
@@ -296,3 +297,55 @@ def test_unbound_catalog_keeps_legacy_shape(store):
             "repo_paths": ["acme/widgets"],
         }
     ]
+
+
+@pytest.mark.parametrize("preexisting_duplicate", [False, True])
+def test_registry_matches_repository_paths_case_insensitively(
+    store, monkeypatch, preexisting_duplicate
+):
+    gh = store.create_connection(GitConnectionCreate(provider="github"))
+    manual = store.create_repository(gh.id, GitRepositoryCreate(project="Org/Repo"))
+    if preexisting_duplicate:
+        store.create_repository(gh.id, GitRepositoryCreate(project="org/repo"))
+    snapshot = (_project("live", _repo("org/repo")),)
+    settings = Settings(
+        aifactory_registry="org:registry-key", aifactory_grants_url="https://registry.test"
+    )
+    monkeypatch.setattr(registry, "_snapshots", {})
+    monkeypatch.setattr(registry, "fetch_registry", lambda *_args, **_kwargs: snapshot)
+
+    views = {project["id"]: project for project in list_projects(store, settings=settings)}
+    if preexisting_duplicate:
+        assert len(store.repositories()) == 2
+        assert all(row.aifactory_project_id is None for row in store.repositories())
+        assert views["live"]["repository_issues"][0]["reason"] == "ambiguous"
+    else:
+        (row,) = store.repositories()
+        assert (row.id, row.project, row.source, row.aifactory_project_id) == (
+            manual.id,
+            "Org/Repo",
+            "manual",
+            "live",
+        )
+        assert views["live"]["repositories"][0]["path"] == "Org/Repo"
+        assert views["live"]["repository_ids"] == [manual.id]
+
+
+def test_registry_repository_stays_listed_when_its_project_leaves_the_snapshot(store, monkeypatch):
+    store.create_connection(GitConnectionCreate(provider="github"))
+    store.apply_registry([_project("removed", _repo("acme/still-tracked"))])
+    (repo,) = store.repositories()
+    assert repo.source == "registry"
+    settings = Settings(
+        aifactory_registry="org:registry-key", aifactory_grants_url="https://registry.test"
+    )
+    monkeypatch.setattr(registry, "_snapshots", {})
+    monkeypatch.setattr(registry, "fetch_registry", lambda *_args, **_kwargs: (_project("live"),))
+
+    listing = {project["id"]: project for project in list_projects(store, settings=settings)}
+    assert listing["live"]["registry"] is True
+    removed = listing["removed"]
+    assert removed["registry"] is False
+    assert removed["repository_ids"] == [repo.id]
+    assert resolve_project(store, removed["slug"], settings=settings) == {"project": removed}
+    assert store.repository(repo.id).source == "registry"

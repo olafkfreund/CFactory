@@ -586,6 +586,8 @@ paths:
         dispatched card is built in. `status` is derived, never stored. No
         credential is ever returned — credentials stay deployment-level until
         RFC-0020 phase 3. Never 404s: an unconfigured tenant is a state.
+        In grants mode, repository paths, the AIFactory project ID and the
+        verification error are null when the default project is hidden.
       responses:
         "200":
           description: The configuration, with its derived status.

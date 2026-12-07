@@ -104,6 +104,7 @@ def get_git_config(
     _tenant: Annotated[str, Depends(tenant_dep)],
     store: Annotated[CardStore, Depends(cards_store_dep)],
     _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> dict[str, object]:
     """This tenant's git configuration (RFC-0020 §3.3).
 
@@ -116,7 +117,7 @@ def get_git_config(
     while it is still falling back to the deployment's legacy environment
     variables. No credential is ever returned.
     """
-    return git_config_ops.get_git_config(store)
+    return git_config_ops.get_git_config(store, access=access)
 
 
 @router.put("/api/tenants/{tenant}/git-config", dependencies=[Depends(org_admin_dep)])

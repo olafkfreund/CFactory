@@ -197,6 +197,22 @@ rules replace the text above where they differ.
   disables polling for `source=registry` rows and deletes only those with no
   cards; referenced rows stay.
 
+### Owner decisions after review round 2 (2026-12-07)
+
+- **B16. Write-back needs its own confirmation.** A status change only
+  records the intent (B5, B12); nothing is written upstream. The issue is
+  closed or reopened only by a dedicated action,
+  `POST /api/cards/{key}/actions/issue-state` (write scope, member on the
+  card's project in grants mode, attributed through `identity_dep`, recorded
+  in the HITL audit trail like `/api/actions/execute`). The cockpit shows a
+  "Close issue on <provider>?" / "Reopen issue?" confirm button on cards with
+  a pending intent. MCP does not expose the action. This replaces B5's
+  "after commit" delivery; B12's revision rules apply to the action.
+- **B17. Two pull requests.** PR A: D1-D4, D7, B1-B3, B7-B11, B14-B15
+  (registry, reconciler, projects and board, picker, target lock, grants on
+  repository reads). PR B: D5, D6, B4-B6, B12, B13, B16 (provider
+  close/reopen, intents and the confirm action, lost-response-safe create).
+
 ## Alternatives rejected
 
 - **A local registry table synced from AIFactory**: an in-memory snapshot is

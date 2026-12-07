@@ -10,9 +10,9 @@ from typing import Annotated, Literal
 import httpx
 from fastapi import Depends, Header, HTTPException
 
-from .api_deps import action_transport_dep
+from .api_deps import action_transport_dep, cards_store_dep
 from .auth import COCKPIT, KeyStore, extract_key, keystore_dep
-from .cards import Card
+from .cards import Card, CardStore
 from .config import get_settings, resolve_tenant, warn_unbound_grants_tenant
 from .enterprise import email_from_verified_claims, verified_oidc_claims
 from .grants import GrantsUnavailable, Role, fetch_grants
@@ -32,11 +32,24 @@ class CardAccess:
     def project_visible(self, project_id: str | None) -> bool:
         return self._allows(project_id, "viewer")
 
+    def require_project(self, project_id: str | None, min_role: Role) -> None:
+        if not self._allows(project_id, min_role):
+            raise HTTPException(
+                status_code=HTTPStatus.FORBIDDEN, detail="Insufficient project role"
+            )
+
+    def require_org_admin(self) -> None:
+        if self.mode == "grants" and not self.org_admin:
+            raise HTTPException(status_code=HTTPStatus.FORBIDDEN, detail="Org admin required")
+
     def _allows(self, project_id: str | None, min_role: Role) -> bool:
         if self.mode == "tenant" or self.org_admin:
             return True
         role = self.roles.get(project_id) if project_id is not None else None
         return role is not None and _RANK[role] >= _RANK[min_role]
+
+
+TENANT_ACCESS = CardAccess()
 
 
 def card_access_dep(  # noqa: PLR0913 — FastAPI dependency and header declarations
@@ -49,7 +62,7 @@ def card_access_dep(  # noqa: PLR0913 — FastAPI dependency and header declarat
 ) -> CardAccess:
     settings = get_settings()
     if not settings.oidc_issuer or keystore.open:
-        return CardAccess()
+        return TENANT_ACCESS
     scopes = keystore.scopes_for(extract_key(authorization, x_api_key)) or set()
     claims = verified_oidc_claims(x_forwarded_id_token, settings)
     if claims is None:
@@ -59,11 +72,11 @@ def card_access_dep(  # noqa: PLR0913 — FastAPI dependency and header declarat
                 detail="Verified ID token required",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        return CardAccess()
+        return TENANT_ACCESS
     tenant = resolve_tenant(x_tenant_id, settings)
     if settings.grants_binding(tenant) is None:
         warn_unbound_grants_tenant(tenant)
-        return CardAccess()
+        return TENANT_ACCESS
     email = email_from_verified_claims(claims)
     if email is None:
         return CardAccess(mode="grants")
@@ -75,3 +88,14 @@ def card_access_dep(  # noqa: PLR0913 — FastAPI dependency and header declarat
             detail="Authorization service unavailable",
         ) from None
     return CardAccess(mode="grants", roles=grants.roles, org_admin=grants.org_admin)
+
+
+def org_admin_dep(access: Annotated[CardAccess, Depends(card_access_dep)]) -> None:
+    access.require_org_admin()
+
+
+def authorized_cards_store(
+    store: Annotated[CardStore, Depends(cards_store_dep)],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
+) -> CardStore:
+    return store.scoped(store.tenant) if access.mode == "grants" else store

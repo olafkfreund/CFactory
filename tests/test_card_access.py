@@ -1,17 +1,35 @@
-"""Step 3 project-authorization tests using signed ID tokens and fake grants."""
+"""Project-authorization tests using signed ID tokens and fake grants."""
 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Annotated
 
 import httpx
 import pytest
-from cfactory import access, config, enterprise, grants, routes_services
-from cfactory.api_deps import action_transport_dep
+from cfactory import (
+    access,
+    app as app_module,
+    card_intake,
+    config,
+    enterprise,
+    github_sync,
+    grants,
+    issue_import,
+    mcp,
+    routes_connect,
+    routes_git_config,
+    routes_investigations,
+    routes_services,
+)
+from cfactory.api_deps import action_transport_dep, audit_dep, cards_store_dep
+from cfactory.audit import AuditStore
 from cfactory.auth import KeyStore, keystore_dep, parse_api_keys
-from cfactory.cards import Card
+from cfactory.cards import Card, CardCreate, CardStore
 from cfactory.config import Settings
+from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
+from cfactory.models import Stage
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from test_enterprise import _OTHER_KEY, ISSUER, _id_token, _stub_jwks
@@ -289,3 +307,423 @@ def test_service_url_edits_and_redirects_do_not_move_grants(monkeypatch, tmp_pat
     assert client.get("/access", headers=headers).status_code == 503
     assert client.get("/access", headers=headers).status_code == 503
     assert requests == ["grants.test", "grants.test", "grants.test"]
+
+
+@dataclass
+class _Board:
+    client: TestClient
+    store: CardStore
+    repos: dict[str, int]
+    other_requests: list[httpx.Request]
+    connection_id: int
+
+
+def _person(email="member") -> dict[str, str]:
+    return _headers(token=_id_token(email=f"{email}@example.com"))
+
+
+@pytest.fixture
+def board(monkeypatch, tmp_path):
+    settings = _settings(
+        workspace_root=str(tmp_path),
+        investigations="on",
+        github_token="fake-provider-key",  # noqa: S106 — fake provider
+        mcp_secret=_COCKPIT,
+        mcp_legacy_secret_mode="allow",  # noqa: S106 — legacy mode flag, not a secret
+    )
+    _stub_jwks(monkeypatch)
+    keystore = KeyStore(parse_api_keys(settings.api_keys))
+    for module in (
+        access,
+        config,
+        app_module,
+        enterprise,
+        mcp,
+        github_sync,
+        issue_import,
+        routes_connect,
+        routes_git_config,
+        routes_investigations,
+        routes_services,
+    ):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    monkeypatch.setattr(app_module, "get_keystore", lambda: keystore)
+    monkeypatch.setattr(mcp, "get_keystore", lambda: keystore)
+    monkeypatch.setattr(routes_services, "build_adapters", list)
+
+    def make(name: str, *, seed: bool = True) -> _Board:
+        store = CardStore(f"sqlite:///{tmp_path / (name + '-cards.db')}")
+        audit = AuditStore(
+            f"sqlite:///{tmp_path / (name + '-audit.db')}",
+            hmac_secret="test-access",  # noqa: S106
+        )
+        connection = store.create_connection(
+            GitConnectionCreate(provider="github", base_url="https://gh.test")
+        )
+        projects = (
+            ("editable", "visible", "managed", "alternate", "private")
+            if seed
+            else (
+                "editable",
+                "visible",
+                "managed",
+                "alternate",
+            )
+        )
+        repos = {
+            project: store.create_repository(
+                connection.id,
+                GitRepositoryCreate(project=f"acme/{project}", aifactory_project_id=project),
+            ).id
+            for project in projects
+        }
+        if seed:
+            store.create(
+                CardCreate(card_key="PRIVATE", title="hidden", repository_id=repos["private"]),
+                project_id="private",
+            )
+            store.create_investigation_card(
+                title="investigation",
+                description="Inspect the build",
+                repository_id=repos["private"],
+                binding={
+                    "aifactory_project_id": "private",
+                    "repo": "acme/private",
+                    "repository_id": repos["private"],
+                },
+            )
+        other_requests: list[httpx.Request] = []
+
+        def respond(request):
+            if request.url.host == "grants.test":
+                email = json.loads(request.content)["email"]
+                return httpx.Response(
+                    200,
+                    json=_RESPONSE
+                    | {
+                        "org_admin": email.startswith("owner@"),
+                        "projects": []
+                        if email.startswith("outsider@")
+                        else [*_RESPONSE["projects"], {"id": "alternate", "role": "member"}],
+                    },
+                )
+            other_requests.append(request)
+            if request.url.path == "/repos/acme/editable":
+                return httpx.Response(200, json={"default_branch": "main"})
+            if request.url.path == "/repos/acme/editable/commits/main":
+                return httpx.Response(200, json={"sha": "a" * 40})
+            return httpx.Response(500)
+
+        transport = httpx.MockTransport(respond)
+        app = app_module.create_app()
+        app.dependency_overrides[keystore_dep] = lambda: keystore
+        app.dependency_overrides[action_transport_dep] = lambda: transport
+        app.dependency_overrides[cards_store_dep] = lambda: store
+        app.dependency_overrides[audit_dep] = lambda: audit
+        return _Board(TestClient(app), store, repos, other_requests, connection.id)
+
+    return make
+
+
+_CARD_ROUTES = [
+    ("GET", "/api/cards", None),
+    ("POST", "/api/cards", {"title": "new"}),
+    ("POST", "/api/cards/import", None),
+    ("GET", "/api/cards/sync-state", None),
+    ("GET", "/api/cards/{card_key}", None),
+    ("GET", "/api/cards/{card_key}/comments", None),
+    ("PATCH", "/api/cards/{card_key}", {"title": "edited"}),
+    ("DELETE", "/api/cards/{card_key}", None),
+    ("POST", "/api/cards/{card_key}/sync-github", None),
+    ("POST", "/api/cards/{card_key}/actions/plan", None),
+    ("POST", "/api/cards/{card_key}/actions/code", None),
+    ("POST", "/api/cards/{card_key}/actions/test", None),
+    ("POST", "/api/cards/{card_key}/actions/run", None),
+    (
+        "POST",
+        "/api/cards/{card_key}/actions/stop",
+        {
+            "repository_id": None,
+            "stage": "code",
+            "run_id": "run",
+            "expected_revision": 1,
+        },
+    ),
+    ("GET", "/api/cards/{card_key}/stages/{stage}/runs/{run_id}", None),
+    ("POST", "/api/investigations/cards", {"request": "Inspect the build", "repository_id": 1}),
+    (
+        "POST",
+        "/api/cards/{key}/actions/investigate",
+        {
+            "request": "Inspect the build",
+            "sha": "a" * 40,
+            "test_command": None,
+        },
+    ),
+    ("GET", "/api/cards/{key}/investigate", None),
+    ("GET", "/api/cards/{key}/investigate/{run_id}", None),
+    ("GET", "/api/cards/{key}/investigate/{run_id}/logs", None),
+    ("POST", "/api/cards/{key}/investigate/{run_id}/lease", None),
+    ("POST", "/api/cards/{key}/investigate/{run_id}/stop", None),
+    ("GET", "/api/tenants/{tenant}/projects", None),
+    ("GET", "/api/tenants/{tenant}/projects/resolve", None),
+]
+
+
+def test_route_sweep_matches_invisible_and_missing(board):
+    hidden = board("hidden")
+    missing = board("missing", seed=False)
+    mounted = {
+        (method, route.path)
+        for route in hidden.client.app.routes
+        if hasattr(route, "methods")
+        and route.path.startswith(
+            ("/api/cards", "/api/investigations/cards", "/api/tenants/{tenant}/projects")
+        )
+        for method in route.methods
+    }
+    assert mounted == {(method, path) for method, path, _ in _CARD_ROUTES}
+    headers = _person("outsider")
+    for method, path, payload in _CARD_ROUTES:
+        url = path.format(
+            card_key="PRIVATE", key="FCT-1", stage="code", run_id="run", tenant="default"
+        )
+        if url.endswith("/resolve"):
+            url += "?ref=private"
+        a = hidden.client.request(method, url, json=payload, headers=headers)
+        b = missing.client.request(method, url, json=payload, headers=headers)
+        actual, baseline = a.json(), b.json()
+        if path.endswith("sync-state"):
+            actual.pop("now")
+            baseline.pop("now")
+        assert (a.status_code, actual) == (b.status_code, baseline), (method, url, a.text, b.text)
+        if path == "/api/cards/{key}/actions/investigate":
+            assert (a.status_code, a.json()) == (
+                409,
+                {"detail": {"reason": "not_investigation_card"}},
+            )
+        elif "{key}" in path or "{card_key}" in path:
+            assert a.status_code == 404
+        elif method == "POST":
+            assert a.status_code == 403
+        elif path == "/api/cards":
+            assert a.json() == {"count": 0, "cards": []}
+        elif path.endswith("sync-state"):
+            assert a.json()["repositories"] == []
+        elif path.endswith("resolve"):
+            assert a.json() == {"error": "unknown"}
+        else:
+            assert a.json() == []
+    assert hidden.other_requests == missing.other_requests == []
+
+
+def test_card_roles_and_explicit_project_assignment(board):
+    env = board("roles")
+    for project in ("visible", "editable", "managed"):
+        env.store.create(
+            CardCreate(
+                card_key=project,
+                title=project,
+                repository_id=env.repos[project],
+                issue_ref="acme/managed#1" if project == "managed" else None,
+            ),
+            project_id=project,
+        )
+    env.store.scoped("other").create(
+        CardCreate(card_key="other-tenant", title="other tenant"), project_id="editable"
+    )
+    headers = _person()
+    listing = env.client.get("/api/cards", headers=headers).json()
+    assert listing["count"] == 3
+    assert {card["card_key"] for card in listing["cards"]} == {"visible", "editable", "managed"}
+    assert env.client.get("/api/cards/other-tenant", headers=headers).status_code == 404
+    assert env.client.get("/api/cards/visible", headers=headers).status_code == 200
+    assert (
+        env.client.patch("/api/cards/visible", json={"title": "no"}, headers=headers).status_code
+        == 403
+    )
+    assert (
+        env.client.patch("/api/cards/editable", json={"title": "yes"}, headers=headers).status_code
+        == 200
+    )
+    denied = env.client.patch("/api/cards/managed", json={"project_id": None}, headers=headers)
+    assert (denied.status_code, denied.json()) == (403, {"detail": "Org admin required"})
+    assigned = env.client.patch(
+        "/api/cards/managed", json={"project_id": "private"}, headers=_person("owner")
+    )
+    assert assigned.status_code == 200 and assigned.json()["project_id"] == "private"
+    assert assigned.json()["issue_ref"] == "acme/managed#1"
+    assert env.client.get("/api/cards/managed", headers=headers).status_code == 404
+    assert env.client.delete("/api/cards/editable", headers=headers).status_code == 403
+    env.store.create(CardCreate(card_key="to-delete", title="t"), project_id="managed")
+    assert env.client.delete("/api/cards/to-delete", headers=headers).status_code == 200
+    visible = env.client.get("/api/tenants/default/projects", headers=headers).json()
+    assert {project["id"] for project in visible} == {"visible", "editable", "managed", "alternate"}
+    assert env.other_requests == []
+
+
+def test_member_can_create_and_read_investigation(board):
+    env = board("investigation")
+    body = {"request": "Inspect the build", "repository_id": env.repos["editable"]}
+    created = env.client.post("/api/investigations/cards", json=body, headers=_person())
+    assert created.status_code == 200, created.text
+    card = created.json()
+    assert card["project_id"] == "editable"
+    read = env.client.get(f"/api/cards/{card['card_key']}", headers=_person())
+    assert read.status_code == 200 and read.json()["project_id"] == card["project_id"]
+    body["repository_id"] = env.repos["visible"]
+    assert (
+        env.client.post("/api/investigations/cards", json=body, headers=_person()).status_code
+        == 403
+    )
+    assert len(env.other_requests) == 2
+
+
+def test_retarget_checks_destination_before_writing(board):
+    env = board("retarget")
+    card = env.store.create(
+        CardCreate(title="work", repository_id=env.repos["editable"]), project_id="editable"
+    )
+    url = f"/api/cards/{card.card_key}"
+    headers = _person()
+    denied = env.client.patch(url, json={"repository_id": env.repos["visible"]}, headers=headers)
+    assert denied.status_code == 403
+    assert env.store.get(card.card_key).project_id == "editable"
+    changed = env.client.patch(url, json={"repository_id": env.repos["alternate"]}, headers=headers)
+    assert changed.status_code == 200 and changed.json()["project_id"] == "alternate"
+    assert env.other_requests == []
+
+
+def test_dispatch_promotion_and_sync_reject_before_upstream(board):
+    env = board("dispatch")
+    card = env.store.create(
+        CardCreate(title="work", repository_id=env.repos["private"], tier="low"),
+        project_id="editable",
+    )
+    base = f"/api/cards/{card.card_key}"
+    for path in ("/actions/code", "/actions/run", "/sync-github"):
+        assert env.client.post(base + path, headers=_person()).status_code == 403
+    assert env.client.patch(base, json={"status": "ready"}, headers=_person()).status_code == 403
+    assert env.store.get(card.card_key).status == "backlog"
+    assert not env.store.get(card.card_key).stage_runs
+    assert env.other_requests == []
+
+
+def test_queued_stage_cannot_dispatch_after_project_reassignment(board):
+    env = board("queued")
+    card = env.store.create(
+        CardCreate(title="work", repository_id=env.repos["editable"], tier="low"),
+        project_id="editable",
+    )
+    queued = env.store.update(
+        card.card_key,
+        {
+            "stage_runs": {
+                "code": {
+                    "status": "queued",
+                    "repository_id": env.repos["alternate"],
+                    "authorized_project_id": "alternate",
+                }
+            }
+        },
+    )
+    assert queued is not None
+    outcome = card_intake.dispatch_stage(
+        env.store,
+        queued,
+        Stage.CODE,
+        transport=httpx.MockTransport(
+            lambda request: pytest.fail(f"unexpected request to {request.url}")
+        ),
+    )
+    assert outcome["refused"] == "repository_project_changed"
+
+
+def test_sync_create_patch_and_import_reject_mismatched_issue_project(board):
+    env = board("issue-project")
+    repository_id = env.repos["editable"]
+    card = env.store.create(
+        CardCreate(title="work", repository_id=repository_id, issue_ref="acme/private#1"),
+        project_id="editable",
+    )
+    base = f"/api/cards/{card.card_key}"
+    headers = _person()
+    assert env.client.post(base + "/sync-github", headers=headers).status_code == 422
+    assert (
+        env.client.patch(base, json={"issue_ref": "acme/private#2"}, headers=headers).status_code
+        == 422
+    )
+    assert (
+        env.client.post(
+            "/api/cards",
+            json={
+                "title": "new",
+                "repository_id": repository_id,
+                "issue_ref": "acme/private#3",
+                "status": "ready",
+                "tier": "low",
+            },
+            headers=headers,
+        ).status_code
+        == 422
+    )
+    assert (
+        env.client.post(
+            "/api/cards/import",
+            params={
+                "repository_id": repository_id,
+                "project": "acme/private",
+            },
+            headers=headers,
+        ).status_code
+        == 422
+    )
+    assert env.other_requests == []
+
+
+def test_cockpit_cannot_get_credentials_or_use_legacy_mcp(board):
+    env = board("handoff")
+    for path in ("/api/settings/token", "/connect/vscode?redirect=vscode://an.extension&state=ok"):
+        assert env.client.get(path, headers=_person(), follow_redirects=False).status_code == 403
+        assert env.client.get(
+            path, headers=_headers(_SERVICE), follow_redirects=False
+        ).status_code in (200, 302)
+    body = {"method": "tools/list", "id": 1, "jsonrpc": "2.0"}
+    assert env.client.post("/mcp", json=body, headers=_headers()).status_code == 403
+    assert env.client.post("/mcp", json=body, headers=_headers(_SERVICE)).status_code == 200
+
+
+def test_git_and_service_mutations_require_org_admin_in_grants_mode(board):
+    env = board("settings")
+    mutators = {
+        (method, route.path)
+        for route in env.client.app.routes
+        if hasattr(route, "methods") and "git-config" in getattr(route, "tags", ())
+        for method in route.methods - {"GET"}
+    }
+    assert len(mutators) == 16
+    for method, path in sorted(mutators):
+        url = path.format(
+            tenant="default",
+            connection_id=env.connection_id,
+            repository_id=env.repos["editable"],
+        )
+        response = env.client.request(method, url, headers=_person())
+        assert (response.status_code, response.json()) == (403, {"detail": "Org admin required"}), (
+            method,
+            url,
+            response.text,
+        )
+    service = "/api/services/aifactory"
+    payload = {"url": "https://new.test"}
+    denied = env.client.put(service, json=payload, headers=_person())
+    assert (denied.status_code, denied.json()) == (403, {"detail": "Org admin required"})
+    repo = f"/api/tenants/default/git-repositories/{env.repos['editable']}"
+    for headers in (_person("owner"), _headers(_SERVICE)):
+        assert (
+            env.client.patch(
+                repo, json={"default_labels": ["managed"]}, headers=headers
+            ).status_code
+            == 200
+        )
+        assert env.client.put(service, json=payload, headers=headers).status_code == 200

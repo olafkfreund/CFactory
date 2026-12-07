@@ -31,6 +31,8 @@ files:
   - apps/backend/cfactory/routes_investigations.py
   - apps/backend/cfactory/routes_projects.py
   - apps/backend/cfactory/routes_connect.py # A2
+  - apps/backend/cfactory/routes_git_config.py # Step 4 deviation
+  - apps/backend/cfactory/routes_services.py # Step 4 deviation
   - apps/backend/cfactory/investigations.py # A6, A7
   - apps/backend/cfactory/routes_investigations.py
   - tests/test_connect_vscode.py # A2
@@ -224,3 +226,5 @@ redeploy of code.
 Step 2: the A6 member create-then-read test moves to step 4, where roles exist; step 2 checks that investigation cards store and return the binding's project_id.
 
 Step 3: grants use a deployment-only CFACTORY_AIFACTORY_GRANTS_URL, not aifactory_api_url, because a write key can change the latter through PUT /api/services/aifactory (routes_services.py:114) and would receive the grants key.
+
+Step 4: Git configuration and service endpoint mutations require org admin in grants mode, because A3/A3b depend on repository bindings a write key could otherwise change (routes_git_config.py:644, routes_services.py:114).

@@ -6,6 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends
 
+from .access import CardAccess, card_access_dep
 from .api_deps import cards_store_dep
 from .auth import require_scope
 from .cards import CardStore
@@ -20,8 +21,9 @@ def projects_list(
     _tenant: Annotated[str, Depends(tenant_dep)],
     store: Annotated[CardStore, Depends(cards_store_dep)],
     _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> list[dict[str, Any]]:
-    return list_projects(store)
+    return list_projects(store, access)
 
 
 @router.get("/api/tenants/{tenant}/projects/resolve")
@@ -30,5 +32,6 @@ def projects_resolve(
     _tenant: Annotated[str, Depends(tenant_dep)],
     store: Annotated[CardStore, Depends(cards_store_dep)],
     _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> dict[str, Any]:
-    return resolve_project(store, ref)
+    return resolve_project(store, ref, access)

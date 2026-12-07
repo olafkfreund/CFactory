@@ -30,8 +30,10 @@ from http import HTTPStatus
 from typing import Any
 
 import httpx
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from .access import TENANT_ACCESS, CardAccess
 from .audit import AuditStore
 from .card_intake import (
     STOPPED,
@@ -45,7 +47,9 @@ from .card_intake import (
 )
 from .cards import Card, CardCreate, CardList, CardStore, CardUpdate
 from .config import Settings, get_settings
-from .github_sync import maybe_sync, sync_card
+from .git_config import GitTarget
+from .github_sync import IssueRef, maybe_sync, sync_card
+from .grants import Role
 from .issue_import import import_issues
 
 # Audit rows carry a ``target_service``; a card mutation never leaves CFactory,
@@ -214,17 +218,22 @@ def _record_sync(ctx: AuditContext, card_key: str, result: dict[str, object]) ->
     )
 
 
-def list_cards(
+def list_cards(  # noqa: PLR0913 — independent authorization and operation inputs
     store: CardStore,
     *,
     status: str | None = None,
     milestone: str | None = None,
     assignee: str | None = None,
     tier: str | None = None,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, object]:
     """The backlog: this tenant's cards, highest priority first, optionally
     narrowed to a board column / release / owner / difficulty tier."""
-    cards = store.list(status=status, milestone=milestone, assignee=assignee, tier=tier)
+    cards = [
+        card
+        for card in store.list(status=status, milestone=milestone, assignee=assignee, tier=tier)
+        if access.can(card, "viewer")
+    ]
     # Built through CardList rather than as a literal dict so the envelope has a
     # model the hub's conformance gate can compare `$defs.card_list` against
     # (Factory#554). `model_dump(mode="json")` renders byte-identically to the
@@ -233,7 +242,9 @@ def list_cards(
     return envelope
 
 
-def sync_state(store: CardStore, settings: Settings | None = None) -> dict[str, object]:
+def sync_state(
+    store: CardStore, settings: Settings | None = None, *, access: CardAccess = TENANT_ACCESS
+) -> dict[str, object]:
     """How current this board is, per repository (#374).
 
     The answer to "is what I am looking at up to date?", which before this existed
@@ -261,8 +272,12 @@ def sync_state(store: CardStore, settings: Settings | None = None) -> dict[str, 
     # A tenant with no stored repositories still has one poll target: the project
     # the deployment's environment names (RFC-0020 §3.3's one-release bridge).
     targets: list[tuple[int | None, str, bool]] = [
-        (repo.id, (repo.intake_project or repo.project), repo.is_default) for repo in repositories
-    ] or [(None, (settings.github_repo or "").strip(), True)]
+        (repo.id, (repo.intake_project or repo.project), repo.is_default)
+        for repo in repositories
+        if access.project_visible(repo.aifactory_project_id)
+    ]
+    if not repositories and access.project_visible(None):
+        targets.append((None, (settings.github_repo or "").strip(), True))
 
     entries = []
     for repository_id, project, is_default in targets:
@@ -300,7 +315,42 @@ def get_card(store: CardStore, card_key: str) -> Card:
     return card
 
 
-def card_comments(store: CardStore, card_key: str) -> dict[str, object]:
+def visible_card(store: CardStore, card_key: str, access: CardAccess, min_role: Role) -> Card:
+    card = get_card(store, card_key)
+    _require_card_role(card, access, min_role)
+    return card
+
+
+def _require_card_role(card: Card, access: CardAccess, min_role: Role) -> None:
+    if not access.can(card, "viewer"):
+        raise CardNotFoundError(card.card_key)
+    access.require_project(card.project_id, min_role)
+
+
+def _authorized_target(card: Card, target: GitTarget | None, access: CardAccess) -> None:
+    if target is None:
+        raise HTTPException(422, "Unknown repository")
+    access.require_project(card.project_id, "member")
+    if card.project_id != target.aifactory_project_id:
+        raise HTTPException(403, "Repository project does not match the card")
+    ref = IssueRef.parse(card.issue_ref)
+    side = target.work_item_side
+    if ref is not None and ref.project not in (side.project, side.import_project):
+        raise HTTPException(422, "Issue project does not match the authorized repository")
+
+
+def _checked_git(store: CardStore, access: CardAccess) -> CardStore:
+    if access.mode == "tenant":
+        return store
+    return store.with_git_target_check(
+        lambda card, target: _authorized_target(card, target, access),
+        lambda card: _require_card_role(card, access, "member"),
+    )
+
+
+def card_comments(
+    store: CardStore, card_key: str, *, access: CardAccess = TENANT_ACCESS
+) -> dict[str, object]:
     """One card's imported issue discussion, oldest first (Factory#375).
 
     Separate from ``get_card`` on purpose: a backlog of 46 cards each carrying a
@@ -318,7 +368,7 @@ def card_comments(store: CardStore, card_key: str) -> dict[str, object]:
     A read: not audited, no write scope. It exposes text the git host already
     shows anyone who can see the issue, and no credential material.
     """
-    card = get_card(store, card_key)
+    card = visible_card(store, card_key, access, "viewer")
     comments = store.comments(card_key)
     return {
         "card_key": card.card_key,
@@ -329,13 +379,14 @@ def card_comments(store: CardStore, card_key: str) -> dict[str, object]:
     }
 
 
-def create_card(
+def create_card(  # noqa: PLR0913 — independent authorization and operation inputs
     store: CardStore,
     ctx: AuditContext,
     data: CardCreate,
     *,
     project_id: str | None = None,
     transport: httpx.BaseTransport | None = None,
+    access: CardAccess = TENANT_ACCESS,
 ) -> Card:
     """Create a card, audit it, and run the intake hook.
 
@@ -346,18 +397,31 @@ def create_card(
     Propagates :class:`~cfactory.cards.DuplicateCardKeyError` when the key is
     taken.
     """
+    access.require_project(project_id, "member")
+    store = _checked_git(store, access)
+    if access.mode == "grants" and (data.issue_ref or data.status == "ready"):
+        store.git_target_for_card(
+            Card.model_construct(
+                repository_id=data.repository_id, issue_ref=data.issue_ref, project_id=project_id
+            )
+        )
     card = store.create(data, project_id=project_id)
     _record(ctx, kind="create_card", card_key=card.card_key, status_code=int(HTTPStatus.CREATED))
-    return _intake(store, ctx, _github(store, ctx, card, transport), transport)
+    if access.mode == "grants" and not (card.issue_ref or card.status == "ready"):
+        return card
+    result = _intake(store, ctx, _github(store, ctx, card, transport), transport)
+    _require_card_role(result, access, "viewer")
+    return result
 
 
-def update_card(
+def update_card(  # noqa: PLR0913 — independent authorization and operation inputs
     store: CardStore,
     ctx: AuditContext,
     card_key: str,
     changes: CardUpdate,
     *,
     transport: httpx.BaseTransport | None = None,
+    access: CardAccess = TENANT_ACCESS,
 ) -> Card:
     """Apply a partial update, audit it, and run the intake hook.
 
@@ -370,14 +434,35 @@ def update_card(
     (``correlation_key`` set, status ``in_progress``). Re-promoting an
     already-joined card does NOT dispatch again.
     """
-    card = get_card(store, card_key)
+    card = visible_card(store, card_key, access, "member")
     if card.is_investigation:
         raise InvestigationCardError(InvestigationCardError.reason)
-    updated = store.update(card_key, changes.model_dump(exclude_unset=True))
+    fields = changes.model_dump(exclude_unset=True)
+    assigning = "project_id" in fields
+    if assigning and not access.org_admin:
+        raise HTTPException(403, "Org admin required")
+    preview = card.model_copy(update=fields)
+    retargeting = fields.keys() & {"repository_id", "issue_ref"}
+    if retargeting:
+        destination = store.project_id_for_card_create(preview)
+        access.require_project(destination, "member")
+        fields.setdefault("project_id", destination)
+        preview = preview.model_copy(update={"project_id": fields["project_id"]})
+    store = _checked_git(store, access)
+    # An org-admin assignment changes access, without retargeting the issue.
+    assignment_only = assigning and not retargeting and not fields.keys() & {"status", "tier"}
+    sync = not assignment_only and (preview.issue_ref or preview.status == "ready")
+    if access.mode == "grants" and (retargeting or sync):
+        store.git_target_for_card(preview)
+    updated = store.update(card_key, fields, expected=card if access.mode == "grants" else None)
     if updated is None:
         raise CardNotFoundError(card_key)
     _record(ctx, kind="update_card", card_key=card_key, status_code=int(HTTPStatus.OK))
-    return _intake(store, ctx, _github(store, ctx, updated, transport), transport)
+    if access.mode == "grants" and not sync:
+        return updated
+    result = _intake(store, ctx, _github(store, ctx, updated, transport), transport)
+    _require_card_role(result, access, "viewer")
+    return result
 
 
 def sync_card_github(
@@ -386,6 +471,7 @@ def sync_card_github(
     card_key: str,
     *,
     transport: httpx.BaseTransport | None = None,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, object]:
     """Sync one card with its GitHub issue on demand (RFC-0019 §3.5).
 
@@ -400,16 +486,20 @@ def sync_card_github(
     says. A failed sync is a 200 with ``ok=False`` and the reason on the card —
     an unreachable GitHub is not a board error.
     """
-    card = get_card(store, card_key)
+    card = visible_card(store, card_key, access, "member")
     if card.is_investigation:
         raise InvestigationCardError(InvestigationCardError.reason)
-    result = sync_card(store, card, transport=transport, actor=ctx.actor, audit=ctx.audit)
+    result = sync_card(
+        _checked_git(store, access), card, transport=transport, actor=ctx.actor, audit=ctx.audit
+    )
     _record_sync(ctx, card_key, result)
-    return {"sync": result, "card": (store.get(card_key) or card).model_dump(mode="json")}
+    card = store.get(card_key) or card
+    _require_card_role(card, access, "viewer")
+    return {"sync": result, "card": card.model_dump(mode="json")}
 
 
 def _finish_stage_action(
-    store: CardStore, ctx: AuditContext, card_key: str, result: dict[str, Any]
+    store: CardStore, ctx: AuditContext, card_key: str, result: dict[str, Any], access: CardAccess
 ) -> dict[str, object]:
     """Turn a stage-action result into the response both surfaces return.
 
@@ -423,16 +513,19 @@ def _finish_stage_action(
         raise StageRefusedError(str(refused), str(result.get("reason", "")))
     record_dispatch(ctx, card_key, result)
     card = store.get(card_key)
+    if card is not None:
+        _require_card_role(card, access, "viewer")
     return {"stage": result, "card": card.model_dump(mode="json") if card else None}
 
 
-def run_card_stage(
+def run_card_stage(  # noqa: PLR0913 — independent authorization and operation inputs
     store: CardStore,
     ctx: AuditContext,
     card_key: str,
     stage: str,
     *,
     transport: httpx.BaseTransport | None = None,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, object]:
     """Push one card into ONE named stage — ``plan``, ``code`` or ``test``.
 
@@ -445,9 +538,9 @@ def run_card_stage(
     parsed = parse_stage(stage)
     if parsed is None:
         raise UnknownStageError(stage)
-    card = get_card(store, card_key)
-    result = dispatch_stage(store, card, parsed, transport=transport)
-    return _finish_stage_action(store, ctx, card_key, result)
+    card = visible_card(store, card_key, access, "member")
+    result = dispatch_stage(_checked_git(store, access), card, parsed, transport=transport)
+    return _finish_stage_action(store, ctx, card_key, result, access)
 
 
 def run_card_sequence(
@@ -456,6 +549,7 @@ def run_card_sequence(
     card_key: str,
     *,
     transport: httpx.BaseTransport | None = None,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, object]:
     """Push one card through plan -> code -> test.
 
@@ -465,17 +559,24 @@ def run_card_sequence(
     step. Stages already complete are skipped, so this resumes a part-finished or
     failed card instead of restarting it.
     """
-    card = get_card(store, card_key)
-    result = start_sequence(store, card, transport=transport)
-    return _finish_stage_action(store, ctx, card_key, result)
+    card = visible_card(store, card_key, access, "member")
+    result = start_sequence(
+        _checked_git(store, access),
+        card,
+        transport=transport,
+        enforce_project=access.mode == "grants",
+    )
+    return _finish_stage_action(store, ctx, card_key, result, access)
 
 
-def _stage_card(store: CardStore, card_key: str, stage: object) -> tuple[Card, Any]:
+def _stage_card(
+    store: CardStore, card_key: str, stage: object, access: CardAccess, role: Role
+) -> tuple[Card, Any]:
     """The card and parsed stage of a run-identity call, or the usual errors."""
     parsed = parse_stage(stage) if isinstance(stage, str) else None
     if parsed is None:
         raise UnknownStageError(stage)
-    card = get_card(store, card_key)
+    card = visible_card(store, card_key, access, role)
     if card.is_investigation:
         raise InvestigationCardError(InvestigationCardError.reason)
     return card, parsed
@@ -491,6 +592,7 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
     run_id: object,
     expected_revision: object,
     transport: httpx.BaseTransport | None = None,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, object]:
     """Stop exactly one attempt of one stage, named by its full identity (#584).
 
@@ -500,7 +602,7 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
     ``stopped`` (confirmed) or ``stop_accepted`` (reserved; the upstream has not
     confirmed, see ``reason``), and the call is audited.
     """
-    card, parsed = _stage_card(store, card_key, stage)
+    card, parsed = _stage_card(store, card_key, stage, access, "member")
     pending_audit_id: int | None = None
 
     def audit_reservation(session: Session, reserved: Card) -> None:
@@ -521,7 +623,7 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
             pending_audit_id = recorded.id
 
     result = stop_stage(
-        store,
+        _checked_git(store, access),
         card,
         parsed,
         run_id,
@@ -548,13 +650,19 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
     }
 
 
-def get_card_stage_run(
-    store: CardStore, card_key: str, *, repository_id: object, stage: object, run_id: object
+def get_card_stage_run(  # noqa: PLR0913 — independent authorization and operation inputs
+    store: CardStore,
+    card_key: str,
+    *,
+    repository_id: object,
+    stage: object,
+    run_id: object,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, object]:
     """One attempt of one stage by its identity: the current one or one kept in
     the stage's history (``current`` says which). Unknown identity is refused
     with ``run_not_found``, the same code the stop answers."""
-    card, parsed = _stage_card(store, card_key, stage)
+    card, parsed = _stage_card(store, card_key, stage, access, "viewer")
     found = find_run(card, parsed, run_id, repository_id=repository_id)
     if found is None:
         raise StageRefusedError(
@@ -581,6 +689,7 @@ def import_cards(  # noqa: PLR0913 — keyword-only, independent seams (which
     repository_id: int | None = None,
     full: bool = False,
     transport: httpx.BaseTransport | None = None,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, object]:
     """Import ONE repository's EXISTING issues as cards (RFC-0020 §3.6).
 
@@ -608,6 +717,7 @@ def import_cards(  # noqa: PLR0913 — keyword-only, independent seams (which
         transport=transport,
         actor=ctx.actor,
         audit=ctx.audit,
+        access=access,
     )
     ctx.audit.record(
         actor=ctx.actor,
@@ -621,8 +731,11 @@ def import_cards(  # noqa: PLR0913 — keyword-only, independent seams (which
     return result
 
 
-def delete_card(store: CardStore, ctx: AuditContext, card_key: str) -> dict[str, object]:
-    if not store.delete(card_key):
+def delete_card(
+    store: CardStore, ctx: AuditContext, card_key: str, *, access: CardAccess = TENANT_ACCESS
+) -> dict[str, object]:
+    card = visible_card(store, card_key, access, "admin")
+    if not store.delete(card_key, expected=card if access.mode == "grants" else None):
         raise CardNotFoundError(card_key)
     _record(ctx, kind="delete_card", card_key=card_key, status_code=int(HTTPStatus.OK))
     return {"card_key": card_key, "deleted": True}

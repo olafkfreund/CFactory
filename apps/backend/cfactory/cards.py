@@ -776,6 +776,8 @@ class CardStore:
         self._engine = make_engine(url)
         self._session = sessionmaker(self._engine, expire_on_commit=False)
         self._tenant: str | None = None  # None = unscoped (single-tenant mode)
+        self._git_target_check: Callable[[Card, GitTarget | None], None] | None = None
+        self._card_write_check: Callable[[Card], None] | None = None
         self._url = url
         self._audit: AuditStore | None = None
         if create:
@@ -933,7 +935,23 @@ class CardStore:
                 highest = max(highest, int(suffix))
         return f"{_KEY_PREFIX}{highest + 1}"
 
-    def update(self, card_key: str, changes: dict[str, object]) -> Card | None:
+    def _lock_card(self, session: Session, card_key: str) -> None:
+        lock = update(CardRow).where(CardRow.card_key == card_key, CardRow.deleted_at.is_(None))
+        if self._tenant is not None:
+            lock = lock.where(CardRow.tenant_id == self._tenant)
+        session.execute(
+            lock.values(updated_at=CardRow.updated_at).execution_options(synchronize_session=False)
+        )
+
+    @staticmethod
+    def _snapshot_matches(row: CardRow, card: Card) -> bool:
+        return row.tenant_id == card.tenant_id and _as_utc(row.updated_at) == _as_utc(
+            card.updated_at
+        )
+
+    def update(
+        self, card_key: str, changes: dict[str, object], *, expected: Card | None = None
+    ) -> Card | None:
         """Apply a partial update. Returns None when no card matches (in scope).
 
         ``changes`` is the PATCH body with unset fields excluded, so an absent
@@ -945,9 +963,15 @@ class CardStore:
         """
         try:
             with self._session.begin() as session:
+                if expected is not None or self._card_write_check is not None:
+                    self._lock_card(session, card_key)
                 row = self._get_row(session, card_key)
-                if row is None:
+                if row is None or (
+                    expected is not None and not self._snapshot_matches(row, expected)
+                ):
                     return None
+                if self._card_write_check is not None:
+                    self._card_write_check(self._card(row))
                 for field, value in changes.items():
                     setattr(row, field, value)
                 row.updated_at = _now()
@@ -974,17 +998,12 @@ class CardStore:
         ``on_update`` runs in the same transaction, only when the card was changed.
         """
         with self._session.begin() as session:
-            lock = update(CardRow).where(CardRow.card_key == card_key, CardRow.deleted_at.is_(None))
-            if self._tenant is not None:
-                lock = lock.where(CardRow.tenant_id == self._tenant)
-            session.execute(
-                lock.values(updated_at=CardRow.updated_at).execution_options(
-                    synchronize_session=False
-                )
-            )
+            self._lock_card(session, card_key)
             row = self._get_row(session, card_key)
             if row is None:
                 return None
+            if self._card_write_check is not None:
+                self._card_write_check(self._card(row))
             result = mutate(copy.deepcopy(dict(row.stage_runs or {})))
             if result is not None:
                 runs, card_fields = result
@@ -1077,7 +1096,7 @@ class CardStore:
         row.updated_at = _now()
         session.add(row)
 
-    def delete(self, card_key: str) -> bool:
+    def delete(self, card_key: str, *, expected: Card | None = None) -> bool:
         """Take a card off the board. True if one was deleted, False if none matched.
 
         A **soft** delete (RFC-0020 §3.6): the row is tombstoned, not removed.
@@ -1089,8 +1108,10 @@ class CardStore:
         record of truth".
         """
         with self._session.begin() as session:
+            if expected is not None:
+                self._lock_card(session, card_key)
             row = self._get_row(session, card_key)
-            if row is None:
+            if row is None or (expected is not None and not self._snapshot_matches(row, expected)):
                 return False
             row.deleted_at = _now()
             return True
@@ -1138,7 +1159,12 @@ class CardStore:
             return [CardComment.model_validate(row) for row in session.scalars(stmt)]
 
     def store_comments(
-        self, card_key: str, comments: Sequence[CardComment], *, synced_at: datetime
+        self,
+        card_key: str,
+        comments: Sequence[CardComment],
+        *,
+        synced_at: datetime,
+        expected: Card | None = None,
     ) -> int:
         """Upsert a card's comments and mark the thread complete as of ``synced_at``.
 
@@ -1159,6 +1185,11 @@ class CardStore:
         """
         tenant = self._tenant or DEFAULT_TENANT
         with self._session.begin() as session:
+            if expected is not None:
+                self._lock_card(session, card_key)
+                card_row = self._get_row(session, card_key)
+                if card_row is None or not self._snapshot_matches(card_row, expected):
+                    return 0
             existing = {
                 row.comment_id: row
                 for row in session.scalars(
@@ -1823,13 +1854,29 @@ class CardStore:
         two different providers, and a card that names nothing behaves exactly as
         it did before this phase.
         """
-        return self.git_target_for(
-            settings,
-            repository_id=card.repository_id,
-            project=_issue_project(card.issue_ref),
-            actor=actor,
-            audit=audit,
-        )
+        try:
+            target = self.git_target_for(
+                settings,
+                repository_id=card.repository_id,
+                project=_issue_project(card.issue_ref),
+                actor=actor,
+                audit=audit,
+            )
+        except GitResourceNotFoundError:
+            if self._git_target_check is not None:
+                self._git_target_check(card, None)
+            raise
+        if self._git_target_check is not None:
+            self._git_target_check(card, target)
+        return target
+
+    def with_git_target_check(
+        self, check: Callable[[Card, GitTarget | None], None], write_check: Callable[[Card], None]
+    ) -> CardStore:
+        view = copy.copy(self)
+        view._git_target_check = check
+        view._card_write_check = write_check
+        return view
 
     def repository_id_for_card(self, card: Card) -> int | None:
         """The id of the repository a card resolves to (as :meth:`git_target_for_card`
@@ -1842,7 +1889,7 @@ class CardStore:
             return None
         return resolved.repository.id if resolved else None
 
-    def project_id_for_card_create(self, data: CardCreate) -> str | None:
+    def project_id_for_card_create(self, data: CardCreate | Card) -> str | None:
         """Read the card's repository binding without resolving git credentials."""
         try:
             resolved = self.resolve_repository(

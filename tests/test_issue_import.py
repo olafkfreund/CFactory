@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 from cfactory import auth, card_ops, config, github_sync, issue_import, mcp
+from cfactory.access import CardAccess
 from cfactory.app import audit_dep, cards_store_dep, create_app
 from cfactory.audit import AuditStore
 from cfactory.card_intake import maybe_dispatch
@@ -487,6 +488,52 @@ def test_the_second_pass_is_incremental_and_asks_for_every_state(cards, host):
     params = host.list_calls[-1].url.params
     assert params.get("state") == "all"
     assert params.get("since") == "2026-07-20T09:59:00Z"
+
+
+def test_restricted_import_omits_reassigned_cards_and_preserves_watermark(cards, settings):
+    connection = cards.create_connection(
+        GitConnectionCreate(provider="github", base_url=settings.github_api_url)
+    )
+    repo = cards.create_repository(
+        connection.id, GitRepositoryCreate(project=_REPO, aifactory_project_id="widgets")
+    )
+    settings.import_comments = False
+    _import(cards, FakeHost(), repository_id=repo.id)
+    original = cards.get_watermark(_REPO)
+    reassigned = cards.get_by_issue_ref(f"{_REPO}#1")
+    cards.update(reassigned.card_key, {"project_id": "private"})
+    calls = []
+    issues = [
+        _issue(1, title="reassigned update", updated_at="2026-07-20T10:01:00Z"),
+        _issue(2, title="visible update", updated_at="2026-07-20T10:20:00Z"),
+    ]
+
+    def respond(request):
+        if request.url.path.endswith("/comments"):
+            return httpx.Response(200, json=[])
+        since = request.url.params.get("since", "")
+        calls.append(since)
+        return httpx.Response(200, json=[issue for issue in issues if issue["updated_at"] >= since])
+
+    transport = httpx.MockTransport(respond)
+    settings.import_comments = True
+    restricted = import_issues(
+        cards,
+        repository_id=repo.id,
+        transport=transport,
+        access=CardAccess(mode="grants", roles={"widgets": "member"}),
+    )
+    assert (restricted["seen"], restricted["updated"], restricted["skipped"]) == (1, 1, 0)
+    assert restricted["comments"]["cards"] == 1
+    assert cards.get(reassigned.card_key).title == "Issue 1"
+    assert cards.get(reassigned.card_key).comments_synced_at is None
+    assert cards.get_watermark(_REPO) == original
+    settings.import_comments = False
+    unrestricted = import_issues(cards, repository_id=repo.id, transport=transport)
+    assert unrestricted["incremental"] and unrestricted["updated"] == 2
+    assert calls == ["2026-07-20T09:59:00Z"] * 2
+    assert cards.get(reassigned.card_key).title == "reassigned update"
+    assert cards.get_watermark(_REPO) > original
 
 
 def test_an_issue_filed_after_the_first_pass_appears_on_the_next(cards, host):

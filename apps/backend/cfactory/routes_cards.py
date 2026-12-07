@@ -374,7 +374,7 @@ def confirm_issue_state(  # noqa: PLR0913 — FastAPI dependencies
     _scope: Annotated[str | None, Depends(require_scope("write"))],
     access: Annotated[CardAccess, Depends(card_access_dep)],
     actor: Annotated[str, Depends(identity_dep)],
-    confirmation: IssueStateConfirmation | None = None,
+    confirmation: IssueStateConfirmation,
 ) -> IssueStateResult:
     """Confirm the pending issue state change and record its delivery in the audit trail."""
     try:
@@ -382,7 +382,7 @@ def confirm_issue_state(  # noqa: PLR0913 — FastAPI dependencies
             store,
             AuditContext(audit, actor),
             card_key,
-            expected=confirmation.wanted if confirmation else None,
+            expected=confirmation.wanted,
             transport=transport,
             access=access,
         )

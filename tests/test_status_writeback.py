@@ -167,7 +167,7 @@ def test_conflicts_and_write_scope_never_contact_provider(board: Board) -> None:
     board.move("done")
     response = board.confirm("open")
     assert (response.status_code, response.json()) == (409, {"detail": "issue_state_changed"})
-    assert board.client.post(_ACTION, headers=_READER).status_code == 403
+    assert board.client.post(_ACTION, json={"wanted": "closed"}, headers=_READER).status_code == 403
     assert board.requests == []
 
 

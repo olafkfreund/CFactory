@@ -464,7 +464,7 @@ _CARD_ROUTES = [
     ("POST", "/api/cards/{card_key}/actions/code", None),
     ("POST", "/api/cards/{card_key}/actions/test", None),
     ("POST", "/api/cards/{card_key}/actions/run", None),
-    ("POST", "/api/cards/{card_key}/actions/issue-state", None),
+    ("POST", "/api/cards/{card_key}/actions/issue-state", {"wanted": "closed"}),
     (
         "POST",
         "/api/cards/{card_key}/actions/stop",

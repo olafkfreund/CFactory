@@ -69,7 +69,7 @@ from .error_ref import error_reference
 from .git_config import project_is_addressable
 from .git_connections import GitResourceNotFoundError
 from .git_providers import IssueProvider, build_provider, run_sync
-from .github_sync import IssueRef, sync_enabled
+from .github_sync import IssueRef, issue_create_markers, issue_description, sync_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -185,7 +185,7 @@ def _mapping(issue: IssueData) -> dict[str, Any]:
     labels = [name for name in issue.labels if isinstance(name, str)]
     return {
         "title": issue.title or "(untitled issue)",
-        "description": issue.body or None,
+        "description": issue_description(issue.body),
         "labels": labels,
         "tier": _tier_of(labels),
         "assignee": issue.assignees[0] if issue.assignees else None,
@@ -259,7 +259,7 @@ def _next_watermark(issues: list[IssueData], previous: datetime | None) -> datet
     return newest - _OVERLAP
 
 
-def _import_one(  # noqa: PLR0913 — independent authorization and operation inputs
+def _import_one(  # noqa: PLR0911, PLR0913 — early exits distinguish import outcomes
     store: CardStore,
     ref: IssueRef,
     issue: IssueData,
@@ -270,12 +270,14 @@ def _import_one(  # noqa: PLR0913 — independent authorization and operation in
 ) -> str | None:
     """Upsert one issue into a card. Returns what happened, for the tally.
 
-    ``skipped`` covers the one case where an issue must NOT produce a card: the
-    human soft-deleted it off the board. Resurrecting it on the next poll is the
-    failure RFC-0019 already names as a risk, and it is why the delete is soft.
+    A tombstone keeps a deleted card off the board. A pending create attempt
+    keeps its issue available for recovery by the card that submitted it.
     """
     existing = store.get_by_issue_ref(str(ref))
     if existing is None:
+        attempts = issue_create_markers(issue.body)
+        if attempts and store.has_issue_create_attempt(attempts):
+            return "skipped"
         fields = _mapping(issue)
         try:
             card = store.create(

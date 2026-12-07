@@ -330,7 +330,13 @@ def update_card(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; the
     nullable field."""
     try:
         return card_ops.update_card(
-            store, AuditContext(audit, actor), card_key, req, transport=transport, access=access
+            store,
+            AuditContext(audit, actor),
+            card_key,
+            req,
+            transport=transport,
+            access=access,
+            allow_issue_adoption=True,
         )
     except CardNotFoundError:
         raise _not_found(card_key) from None

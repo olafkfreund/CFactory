@@ -25,8 +25,11 @@ import copy
 import logging
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints
 from sqlalchemy import DateTime, Index, Integer, Select, String, Text, func, or_, select, update
@@ -132,6 +135,7 @@ Criterion = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1
 
 # Auto-assigned key prefix when the caller doesn't supply one (see ``create``).
 _KEY_PREFIX = "FCT-"
+_ISSUE_CREATE_TARGET_LIMIT = 512
 
 # The actor recorded when a credential is read by a path with no human behind it
 # — the card-write sync hook and the background import. Honest rather than
@@ -243,7 +247,9 @@ class CardRow(Base):
     issue_state_wanted: Mapped[IssueState | None] = mapped_column(String(8), nullable=True)
     issue_state_rev: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     issue_create_attempt: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    issue_create_target: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    issue_create_target: Mapped[str | None] = mapped_column(
+        String(_ISSUE_CREATE_TARGET_LIMIT), nullable=True
+    )
     issue_create_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     # ── Issue comments (Factory#375) ─────────────────────────────────────────
@@ -405,6 +411,9 @@ class Card(BaseModel):
     # Not a field, so the wire schema is unchanged. ``CardStore._card`` sets it.
     _kind: str = PrivateAttr(default="work")
     _issue_intent: tuple[IssueState | None, int] = PrivateAttr(default=(None, 0))
+    _issue_create_attempt: str | None = PrivateAttr(default=None)
+    _issue_create_target: str | None = PrivateAttr(default=None)
+    _issue_create_started_at: datetime | None = PrivateAttr(default=None)
 
     @property
     def is_investigation(self) -> bool:
@@ -413,6 +422,35 @@ class Card(BaseModel):
     @property
     def issue_intent(self) -> tuple[IssueState | None, int]:
         return self._issue_intent
+
+    @property
+    def issue_create_attempt(self) -> str | None:
+        return self._issue_create_attempt
+
+    @property
+    def issue_create_target(self) -> str | None:
+        return self._issue_create_target
+
+    @property
+    def issue_create_started_at(self) -> datetime | None:
+        return self._issue_create_started_at
+
+
+class IssueCreateTarget(BaseModel):
+    connection_id: int | None
+    repository_id: int | None
+    project: str = Field(min_length=1, max_length=256)
+    host_fingerprint: str
+
+    @classmethod
+    def from_target(cls, target: GitTarget, project: str) -> IssueCreateTarget:
+        side = target.work_item_side
+        return cls(
+            connection_id=side.connection_id or side.credential_connection_id,
+            repository_id=side.repository_id,
+            project=project,
+            host_fingerprint=sha256(f"{side.provider}\n{side.base_url}".encode()).hexdigest(),
+        )
 
 
 class CardCreate(BaseModel):
@@ -859,6 +897,9 @@ class CardStore:
         card = Card.model_validate(row)
         card._kind = row.kind
         card._issue_intent = (row.issue_state_wanted, row.issue_state_rev)
+        card._issue_create_attempt = row.issue_create_attempt
+        card._issue_create_target = row.issue_create_target
+        card._issue_create_started_at = _as_utc(row.issue_create_started_at)
         return card
 
     def list(
@@ -1016,6 +1057,77 @@ class CardStore:
                 changes.pop("issue_state", None)
 
         return self.update(card.card_key, changes, expected=expected, prepare=prepare)
+
+    def reserve_issue_create(
+        self, card_key: str, pin: Callable[[Card], IssueCreateTarget | None]
+    ) -> tuple[Card, str | None, bool] | None:
+        """Reserve the sole POST under the row lock, committing before the caller sends it."""
+        with self._session.begin() as session:
+            self._lock_card(session, card_key)
+            row = self._get_row(session, card_key)
+            if row is None:
+                return None
+            card = self._card(row)
+            if self._card_write_check is not None:
+                self._card_write_check(card)
+            if row.issue_ref is not None or row.issue_create_attempt is not None:
+                return card, row.issue_create_target, False
+            target = pin(card)
+            if target is None:
+                return card, None, False
+            encoded = target.model_dump_json()
+            if len(encoded) > _ISSUE_CREATE_TARGET_LIMIT:
+                raise GitConfigError("issue create target exceeds the storage limit")
+            row.issue_create_attempt = str(uuid4())
+            row.issue_create_target = encoded
+            row.issue_create_started_at = row.updated_at = _now()
+            return self._card(row), encoded, True
+
+    def has_issue_create_attempt(self, attempts: set[str]) -> bool:
+        stmt = (
+            self._select()
+            .with_only_columns(CardRow.id)
+            .where(
+                CardRow.tenant_id == self.tenant,
+                CardRow.issue_ref.is_(None),
+                CardRow.issue_create_attempt.in_(attempts),
+            )
+            .limit(1)
+        )
+        with self._session() as session:
+            return session.scalar(stmt) is not None
+
+    def retry_issue_create(self, card: Card) -> Card | None:
+        """Reserve a new POST only if the attempt just searched is still pending."""
+        attempt = str(uuid4())
+        updated = self.finish_issue_create(
+            card, {"issue_create_attempt": attempt, "issue_create_started_at": _now()}
+        )
+        return updated if updated is not None and updated.issue_create_attempt == attempt else None
+
+    def finish_issue_create(
+        self, card: Card, changes: dict[str, object], *, clear: bool = False
+    ) -> Card | None:
+        """Settle only this attempt. A second delivery may have settled it already."""
+        try:
+            with self._session.begin() as session:
+                self._lock_card(session, card.card_key)
+                row = self._get_row(session, card.card_key)
+                if row is None:
+                    return None
+                if self._card_write_check is not None and row.project_id != card.project_id:
+                    return self._card(row)
+                if row.issue_create_attempt == card.issue_create_attempt and row.issue_ref is None:
+                    for field, value in changes.items():
+                        setattr(row, field, value)
+                    if clear or row.issue_ref is not None:
+                        row.issue_create_attempt = row.issue_create_target = None
+                        row.issue_create_started_at = None
+                    row.updated_at = _now()
+                session.flush()
+                return self._card(row)
+        except IntegrityError as exc:
+            raise DuplicateIssueRefError(changes.get("issue_ref")) from exc
 
     def update(
         self,
@@ -1900,9 +2012,32 @@ class CardStore:
         settings = settings or get_settings()
         resolved = self.resolve_repository(repository_id=repository_id, project=project)
         if resolved is None:
-            return target_from_settings(
-                settings, self.tenant, self._tenant_credential(settings, actor=actor, audit=audit)
+            return self._environment_git_target(
+                settings, self._tenant_credential_connection_id(), actor=actor, audit=audit
             )
+        return self._repository_git_target(resolved, settings, actor=actor, audit=audit)
+
+    def _environment_git_target(
+        self, settings: Settings, connection_id: int | None, *, actor: str, audit: AuditStore | None
+    ) -> GitTarget:
+        credential = (
+            self.connection_credential(connection_id, settings, actor=actor, audit=audit)
+            if connection_id is not None
+            else env_credential(provider_token(settings))
+        )
+        return replace(
+            target_from_settings(settings, self.tenant, credential),
+            credential_connection_id=connection_id,
+        )
+
+    def _repository_git_target(
+        self,
+        resolved: ResolvedRepository,
+        settings: Settings,
+        *,
+        actor: str,
+        audit: AuditStore | None,
+    ) -> GitTarget:
         credential = self.connection_credential(
             resolved.connection.id, settings, actor=actor, audit=audit
         )
@@ -1910,6 +2045,36 @@ class CardStore:
         if resolved.connection.work_item_connection_id is not None:
             work_item = self._work_item_side(resolved, settings, actor=actor, audit=audit)
         return target_from_repository(resolved, settings, credential, work_item)
+
+    def git_target_for_issue_create(
+        self,
+        card: Card,
+        pinned: IssueCreateTarget,
+        settings: Settings | None = None,
+        *,
+        actor: str = SYSTEM_ACTOR,
+        audit: AuditStore | None = None,
+    ) -> GitTarget:
+        settings = settings or get_settings()
+        if pinned.repository_id is None:
+            if pinned.connection_id is not None:
+                self.connection(pinned.connection_id)
+            target = self._environment_git_target(
+                settings, pinned.connection_id, actor=actor, audit=audit
+            )
+            target = replace(target, project=pinned.project, import_project=pinned.project)
+        else:
+            repository = self.repository(pinned.repository_id)
+            connection = self.connection(repository.connection_id)
+            target = self._repository_git_target(
+                ResolvedRepository(connection, repository), settings, actor=actor, audit=audit
+            )
+        side = target.work_item_side
+        if side.project is None or IssueCreateTarget.from_target(target, side.project) != pinned:
+            raise GitConfigError("issue create target changed")
+        if self._git_target_check is not None:
+            self._git_target_check(card, target)
+        return target
 
     def _work_item_side(
         self,
@@ -2316,14 +2481,17 @@ class CardStore:
         connection, which for the single-connection deployment every phase-3
         install is means "the tenant's credential", unchanged.
         """
-        resolved = self.default_repository()
-        connection = resolved.connection if resolved is not None else None
-        if connection is None:
-            existing = self.connections()
-            connection = existing[0] if existing else None
-        if connection is None:
+        connection_id = self._tenant_credential_connection_id()
+        if connection_id is None:
             return env_credential(provider_token(settings))
-        return self.connection_credential(connection.id, settings, actor=actor, audit=audit)
+        return self.connection_credential(connection_id, settings, actor=actor, audit=audit)
+
+    def _tenant_credential_connection_id(self) -> int | None:
+        resolved = self.default_repository()
+        if resolved is not None:
+            return resolved.connection.id
+        connections = self.connections()
+        return connections[0].id if connections else None
 
     def _holds_key(self, key_version: str, settings: Settings) -> bool:
         """Whether this process holds the KEK that wraps *key_version*."""

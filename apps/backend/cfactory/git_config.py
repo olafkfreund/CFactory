@@ -496,6 +496,8 @@ class GitTarget:
     # provider, host, credential and project). None means this target serves both
     # sides, which is every pre-Phase-4 connection.
     work_item: GitTarget | None = None
+    # The environment fallback may still draw its credential from a stored connection.
+    credential_connection_id: int | None = None
 
     @property
     def work_item_side(self) -> GitTarget:

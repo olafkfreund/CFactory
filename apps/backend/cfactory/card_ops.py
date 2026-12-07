@@ -49,10 +49,11 @@ from .card_intake import (
     start_sequence,
     stop_stage,
 )
-from .cards import Card, CardCreate, CardList, CardStore, CardUpdate, IssueState
+from .cards import Card, CardCreate, CardList, CardStore, CardUpdate, IssueCreateTarget, IssueState
 from .config import Settings, get_settings
 from .error_ref import error_reference
 from .git_config import GitTarget
+from .git_connections import GitResourceNotFoundError
 from .github_sync import IssueRef, apply_issue_state, maybe_sync, sync_card
 from .grants import Role
 from .issue_import import import_issues
@@ -468,6 +469,7 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
     *,
     transport: httpx.BaseTransport | None = None,
     access: CardAccess = TENANT_ACCESS,
+    allow_issue_adoption: bool = False,
 ) -> Card:
     """Apply a partial update, audit it, and run the intake hook.
 
@@ -486,13 +488,17 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
 
     def prepare(card: Card) -> None:
         nonlocal sync
-        sync = _prepare_card_patch(store, card, fields, access)
+        sync = _prepare_card_patch(store, card, fields, access, allow_issue_adoption)
 
     updated = store.update(card_key, fields, prepare=prepare)
     if updated is None:
         raise CardNotFoundError(card_key)
     _record(ctx, kind="update_card", card_key=card_key, status_code=int(HTTPStatus.OK))
-    if "issue_state_wanted" in fields or (access.mode == "grants" and not sync):
+    if (
+        "issue_create_attempt" in fields
+        or "issue_state_wanted" in fields
+        or (access.mode == "grants" and not sync)
+    ):
         return updated
     result = _intake(store, ctx, _github(store, ctx, updated, transport), transport)
     _require_card_role(result, access, "viewer")
@@ -500,7 +506,11 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
 
 
 def _prepare_card_patch(
-    store: CardStore, card: Card, fields: dict[str, Any], access: CardAccess
+    store: CardStore,
+    card: Card,
+    fields: dict[str, Any],
+    access: CardAccess,
+    allow_issue_adoption: bool,
 ) -> bool:
     _require_card_role(card, access, "member")
     if card.is_investigation:
@@ -515,7 +525,12 @@ def _prepare_card_patch(
     if assigning:
         access.require_org_admin()
     preview = card.model_copy(update=fields)
-    if retargeting:
+    if card.issue_create_attempt and retargeting:
+        if not allow_issue_adoption or preview.repository_id != card.repository_id:
+            raise TargetLockedError("target_locked")
+        _adopt_pending_issue(store, preview, fields)
+        retargeting = False
+    elif retargeting:
         destination = store.project_id_for_card_create(preview)
         access.require_project(destination, "member")
         fields.setdefault("project_id", destination)
@@ -529,9 +544,29 @@ def _prepare_card_patch(
     # An org-admin assignment changes access without retargeting the issue.
     assignment_only = assigning and not retargeting and not fields.keys() & {"status", "tier"}
     sync = not assignment_only and bool(preview.issue_ref or preview.status == "ready")
-    if access.mode == "grants" and (retargeting or sync):
+    if access.mode == "grants" and (retargeting or sync) and not card.issue_create_attempt:
         store.git_target_for_card(preview)
     return sync
+
+
+def _adopt_pending_issue(store: CardStore, card: Card, fields: dict[str, Any]) -> None:
+    ref = IssueRef.parse(card.issue_ref)
+    try:
+        pinned = IssueCreateTarget.model_validate_json(card.issue_create_target or "")
+        if ref is None or ref.project != pinned.project:
+            raise TargetLockedError("target_locked")
+        store.scoped(card.tenant_id).git_target_for_issue_create(card, pinned)
+    except (ValueError, GitResourceNotFoundError):
+        raise TargetLockedError("target_locked") from None
+    if pinned.repository_id is not None:
+        fields["repository_id"] = pinned.repository_id
+    fields.update(
+        issue_ref=str(ref),
+        issue_create_attempt=None,
+        issue_create_target=None,
+        issue_create_started_at=None,
+        github_sync_error=None,
+    )
 
 
 def confirm_issue_state(  # noqa: PLR0913 — independent authorization and operation inputs

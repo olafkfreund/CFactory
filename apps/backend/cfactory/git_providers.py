@@ -41,7 +41,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
-from collections.abc import Coroutine
+from collections.abc import AsyncIterator, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -98,6 +98,8 @@ class EmptyRepository(Exception):  # noqa: N818 — a state, not a failure of th
 
 # GitHub's maximum page size for a list endpoint.
 _GITHUB_PAGE_SIZE = 100
+# shortcut: decline recovery beyond 50 pages until the provider offers an exact marker lookup.
+_ISSUE_RECOVERY_MAX_PAGES = 50
 # Pages a comment read will walk before giving up (Factory#375). The cap bounds a
 # repository-wide fetch (50 x 100 = 5000 comments) rather than paging forever
 # against an unknown history size; hitting it is an ERROR, never a truncation —
@@ -455,6 +457,31 @@ class HttpGitHubProvider:
                     break
                 page += 1
         return issues[: filters.limit]
+
+    async def iter_issues_for_recovery(self) -> AsyncIterator[IssueData]:
+        """Yield all states without an import watermark or a silent result cap."""
+        async with self._client() as client:
+            for page in range(1, _ISSUE_RECOVERY_MAX_PAGES + 1):
+                resp = await client.get(
+                    f"/repos/{self._repo}/issues",
+                    params={
+                        "state": "all",
+                        "per_page": _GITHUB_PAGE_SIZE,
+                        "page": page,
+                        "sort": "created",
+                        "direction": "asc",
+                    },
+                )
+                resp.raise_for_status()
+                batch = resp.json()
+                if not isinstance(batch, list):
+                    raise httpx.HTTPError("Invalid issue listing")
+                for item in batch:
+                    if not isinstance(item, dict) or "pull_request" not in item:
+                        yield self._parse_issue(item)
+                if len(batch) < _GITHUB_PAGE_SIZE and "next" not in resp.links:
+                    return
+        raise httpx.HTTPError("Issue listing exceeded the recovery page limit")
 
     async def fetch_comments(
         self, issue_number: IssueRef, since: datetime | None = None

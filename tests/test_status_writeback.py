@@ -6,23 +6,28 @@ import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
 from typing import cast
 from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 
 import httpx
 import pytest
-from cfactory import cards, enterprise, github_sync, mcp
+from cfactory import cards, enterprise, git_providers, github_sync, issue_import, mcp
 from cfactory.access import CardAccess, card_access_dep
 from cfactory.api_deps import action_transport_dep, audit_dep, cards_store_dep
 from cfactory.app import create_app
 from cfactory.audit import AuditStore
 from cfactory.auth import KeyStore, keystore_dep
-from cfactory.cards import Card, CardCreate, CardStore, IssueState
+from cfactory.cards import Card, CardCreate, CardRow, CardStore, IssueCreateTarget, IssueState
 from cfactory.config import Settings
+from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from runners.github.providers.gitlab_provider import GitLabProvider
+from sqlalchemy import select
 
 _ISSUE_REF = "acme/widgets#42"
 _CARD = "/api/cards/WIDGET"
@@ -30,6 +35,8 @@ _ACTION = f"{_CARD}/actions/issue-state"
 _PENDING = "/api/tenants/default/cards/issue-state-pending"
 _WRITER = {"Authorization": "Bearer write-key"}
 _READER = {"Authorization": "Bearer read-key"}
+_POSSIBLE_DUPLICATE = "possible duplicate: check the issue tracker"
+_PROVIDER_TOKEN = "fake-provider-key"  # noqa: S105 — fake provider credential
 
 
 @dataclass
@@ -78,7 +85,7 @@ class Board:
 @pytest.fixture
 def board(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Board:
     settings = Settings(
-        github_token="fake-provider-key",  # noqa: S106 — fake provider credential
+        github_token=_PROVIDER_TOKEN,
         github_repo="acme/widgets",
     )
     monkeypatch.setattr(cards, "get_settings", lambda: settings)
@@ -261,3 +268,372 @@ def test_unsupported_provider_keeps_pending_intent(
     assert board.card().github_sync_error == result["error"]
     assert board.card().issue_intent == ("closed", 1)
     assert board.requests == []
+
+
+def _create_attempt(store: CardStore, card: Card) -> tuple[str | None, str | None, datetime | None]:
+    with store._session() as session:
+        row = session.execute(
+            select(
+                CardRow.issue_create_attempt,
+                CardRow.issue_create_target,
+                CardRow.issue_create_started_at,
+            ).where(CardRow.tenant_id == card.tenant_id, CardRow.card_key == card.card_key)
+        ).one()
+        return row.issue_create_attempt, row.issue_create_target, row.issue_create_started_at
+
+
+def _age_create_attempt(store: CardStore, card: Card) -> None:
+    started_at = datetime.now(UTC) - timedelta(seconds=121)
+    assert store.update(card.card_key, {"issue_create_started_at": started_at}) is not None
+
+
+def test_young_attempt_reports_in_progress_without_calling_provider(board: Board) -> None:
+    store = board.store
+    card = store.create(CardCreate(title="Still creating"))
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        return httpx.Response(504)
+
+    transport = httpx.MockTransport(handler)
+    assert not github_sync.sync_card(store, card, transport=transport)["ok"]
+    attempt = _create_attempt(store, card)
+    assert all(attempt)
+
+    result = github_sync.sync_card(store, card, transport=transport)
+
+    assert (result["ok"], result["error"]) == (False, "issue creation in progress")
+    pending = store.get(card.card_key)
+    assert pending is not None and pending.github_sync_error == "issue creation in progress"
+    assert _create_attempt(store, card) == attempt
+    assert methods == ["POST"]
+
+
+def test_lost_create_response_recovers_closed_issue_from_pinned_default(board: Board) -> None:
+    store = board.store
+    first = store.create_connection(
+        GitConnectionCreate(provider="github", base_url="https://first.test")
+    )
+    second = store.create_connection(
+        GitConnectionCreate(provider="github", base_url="https://second.test")
+    )
+    project = "acme/recovery"
+    original = store.create_repository(first.id, GitRepositoryCreate(project=project))
+    other = store.create_repository(second.id, GitRepositoryCreate(project=project))
+    store.set_default_repository(original.id)
+    card = store.create(CardCreate(card_key="LOST", title="Recover me"))
+    requests: list[httpx.Request] = []
+    body = ""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal body
+        requests.append(request)
+        assert request.url.host == "first.test"
+        assert request.url.path == f"/repos/{project}/issues"
+        if request.method == "POST":
+            attempt, encoded, started = _create_attempt(store, card)
+            assert attempt and UUID(attempt).version == 4
+            assert encoded and started is not None
+            target = IssueCreateTarget.model_validate_json(encoded)
+            assert (target.connection_id, target.project) == (first.id, project)
+            body = json.loads(request.content)["body"]
+            assert f"<!-- cfactory-issue-create:{attempt} -->" in body
+            assert "`LOST`" in body
+            raise httpx.ReadError("response lost", request=request)
+        if request.url.params["state"] == "open":
+            return httpx.Response(200, json=[{"number": 17, "body": body, "state": "open"}])
+        assert request.url.params["state"] == "all"
+        assert "since" not in request.url.params
+        if request.url.params["page"] == "1":
+            return httpx.Response(
+                200,
+                json=[{"number": 1, "body": "An unrelated issue"}],
+                headers={"Link": f'<https://first.test/repos/{project}/issues?page=2>; rel="next"'},
+            )
+        return httpx.Response(200, json=[{"number": 17, "body": body, "state": "closed"}])
+
+    transport = httpx.MockTransport(handler)
+    assert not github_sync.sync_card(store, card, transport=transport)["ok"]
+    imported = issue_import.import_issues(
+        store,
+        settings=Settings(github_token=_PROVIDER_TOKEN, import_comments=False),
+        transport=transport,
+    )
+    assert imported["skipped"] == 1
+    assert store.get_by_issue_ref(f"{project}#17") is None
+    store.set_default_repository(other.id)
+    for patch in ({"repository_id": other.id}, {"issue_ref": "acme/other#1"}):
+        response = board.client.patch("/api/cards/LOST", json=patch, headers=_WRITER)
+        assert (response.status_code, response.json()) == (409, {"detail": "target_locked"})
+    _age_create_attempt(store, card)
+    recovered = github_sync.sync_card(store, card, transport=transport)
+    assert recovered["ok"] and recovered["created"] is False
+    settled = store.get(card.card_key)
+    assert settled is not None
+    assert (settled.issue_ref, settled.repository_id, settled.github_sync_error) == (
+        f"{project}#17",
+        original.id,
+        None,
+    )
+    assert settled.description == "_Planned on the CFactory board as `LOST`._"
+    assert _create_attempt(store, card) == (None, None, None)
+    assert [request.method for request in requests] == ["POST", "GET", "GET", "GET"]
+
+
+@pytest.mark.parametrize("mode", ["capped", "multiple"])
+def test_incomplete_or_ambiguous_recovery_keeps_attempt(
+    board: Board, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setattr(git_providers, "_ISSUE_RECOVERY_MAX_PAGES", 1)
+    store = board.store
+    card = store.create(CardCreate(title="Uncertain issue"))
+    methods: list[str] = []
+    body = ""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal body
+        methods.append(request.method)
+        if request.method == "POST":
+            body = json.loads(request.content)["body"]
+            return httpx.Response(504)
+        if mode == "capped":
+            return httpx.Response(
+                200,
+                json=[{"number": 1, "body": body}],
+                headers={"Link": '<https://api.github.com/issues?page=2>; rel="next"'},
+            )
+        return httpx.Response(200, json=[{"number": number, "body": body} for number in (1, 2)])
+
+    transport = httpx.MockTransport(handler)
+    assert not github_sync.sync_card(store, card, transport=transport)["ok"]
+    _age_create_attempt(store, card)
+    attempt = _create_attempt(store, card)
+    assert all(attempt)
+    result = github_sync.sync_card(store, card, transport=transport)
+    assert (result["ok"], result["error"]) == (False, _POSSIBLE_DUPLICATE)
+    assert _create_attempt(store, card) == attempt
+    assert methods == ["POST", "GET"]
+
+
+def test_recovery_does_not_adopt_another_tenants_issue_with_the_same_card_key(board: Board) -> None:
+    first = board.store.scoped("first")
+    second = board.store.scoped("second")
+    data = CardCreate(card_key="SHARED", title="Same title")
+    card_a, card_b = first.create(data), second.create(data)
+    posts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posts.append(json.loads(request.content)["body"])
+            if len(posts) == 3:
+                return httpx.Response(201, json={"number": 4, "state": "open"})
+            return httpx.Response(504)
+        return httpx.Response(200, json=[{"number": 3, "body": posts[0], "state": "open"}])
+
+    transport = httpx.MockTransport(handler)
+    assert not github_sync.sync_card(first, card_a, transport=transport)["ok"]
+    assert not github_sync.sync_card(second, card_b, transport=transport)["ok"]
+    _age_create_attempt(first, card_a)
+    _age_create_attempt(second, card_b)
+    assert (
+        github_sync.sync_card(second, card_b, transport=transport)["issue_ref"] == "acme/widgets#4"
+    )
+    assert _create_attempt(second, card_b) == (None, None, None)
+    assert (
+        github_sync.sync_card(first, card_a, transport=transport)["issue_ref"] == "acme/widgets#3"
+    )
+    assert len(set(posts)) == 3
+
+
+def test_gitlab_recovery_refuses_single_page_listing(
+    board: Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings(
+        git_provider="gitlab",
+        github_repo="acme/widgets",
+        git_provider_token="test-gitlab-token",  # noqa: S106 — fake provider credential
+    )
+    store = board.store
+    card = store.create(CardCreate(title="GitLab issue"))
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        return httpx.Response(504)
+
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_client",
+        lambda self: httpx.AsyncClient(
+            base_url=self._base_url, transport=httpx.MockTransport(handler)
+        ),
+    )
+    assert not github_sync.sync_card(store, card, settings=settings)["ok"]
+    _age_create_attempt(store, card)
+    attempt = _create_attempt(store, card)
+    assert all(attempt)
+    assert github_sync.sync_card(store, card, settings=settings)["error"] == _POSSIBLE_DUPLICATE
+    assert _create_attempt(store, card) == attempt
+    assert methods == ["POST"]
+
+
+def test_success_clears_create_attempt_even_with_a_concurrent_retry(board: Board) -> None:
+    store = board.store
+    card = store.create(CardCreate(title="One create"))
+    posting, retrying, release = Event(), Event(), Event()
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        if request.method == "GET":
+            assert request.url.path.endswith("/issues/19")
+            return httpx.Response(200, json={"number": 19, "state": "open"})
+        assert all(_create_attempt(store, card))
+        posting.set()
+        assert release.wait(timeout=5)
+        return httpx.Response(201, json={"number": 19, "state": "open"})
+
+    transport = httpx.MockTransport(handler)
+
+    def retry() -> dict[str, object]:
+        retrying.set()
+        return github_sync.sync_card(store, card, transport=transport)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        creating = pool.submit(github_sync.sync_card, store, card, transport=transport)
+        try:
+            assert posting.wait(timeout=5)
+            retry_result = pool.submit(retry)
+            assert retrying.wait(timeout=5)
+        finally:
+            release.set()
+        assert creating.result(timeout=5)["created"] is True
+        assert retry_result.result(timeout=5)["created"] is False
+    current = store.get(card.card_key)
+    assert current is not None and current.issue_ref == "acme/widgets#19"
+    assert current.github_sync_error is None
+    assert _create_attempt(store, card) == (None, None, None)
+    assert methods == ["POST", "GET"]
+
+
+def test_empty_complete_listing_recreates_on_the_pinned_target(board: Board) -> None:
+    store = board.store
+    first = store.create_connection(
+        GitConnectionCreate(provider="github", base_url="https://first.test")
+    )
+    second = store.create_connection(
+        GitConnectionCreate(provider="github", base_url="https://second.test")
+    )
+    project = "acme/retry"
+    original = store.create_repository(first.id, GitRepositoryCreate(project=project))
+    other = store.create_repository(second.id, GitRepositoryCreate(project=project))
+    store.set_default_repository(original.id)
+    card = store.create(CardCreate(title="Retry me"))
+    attempts: list[tuple[str | None, str | None, datetime | None]] = []
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        assert request.url.host == "first.test"
+        assert request.url.path == f"/repos/{project}/issues"
+        if request.method == "GET":
+            assert request.url.params["state"] == "all"
+            return httpx.Response(200, json=[])
+        attempt = _create_attempt(store, card)
+        assert all(attempt)
+        assert f"<!-- cfactory-issue-create:{attempt[0]} -->" in json.loads(request.content)["body"]
+        attempts.append(attempt)
+        if len(attempts) == 1:
+            return httpx.Response(504)
+        return httpx.Response(201, json={"number": 8, "state": "open"})
+
+    transport = httpx.MockTransport(handler)
+    assert not github_sync.sync_card(store, card, transport=transport)["ok"]
+    store.set_default_repository(other.id)
+    _age_create_attempt(store, card)
+    result = github_sync.sync_card(store, card, transport=transport)
+    assert result["created"] is True
+    assert result["issue_ref"] == f"{project}#8"
+    assert methods == ["POST", "GET", "POST"]
+    assert attempts[0][0] != attempts[1][0]
+    assert attempts[0][1] == attempts[1][1]
+    assert _create_attempt(store, card) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("status", "cleared"), [(401, True), (422, True), (408, False), (409, False), (429, False)]
+)
+def test_only_definite_client_errors_clear_create_attempt(
+    board: Board, status: int, cleared: bool
+) -> None:
+    store = board.store
+    card = store.create(CardCreate(title="Rejected issue"))
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        if len(methods) == 1:
+            return httpx.Response(status)
+        return httpx.Response(201, json={"number": 7, "state": "open"})
+
+    transport = httpx.MockTransport(handler)
+    result = github_sync.sync_card(store, card, transport=transport)
+    assert result["ok"] is False
+    assert result["error"].startswith("the provider call failed")
+    attempt = _create_attempt(store, card)
+    if cleared:
+        assert attempt == (None, None, None)
+        assert github_sync.sync_card(store, card, transport=transport)["created"] is True
+        assert methods == ["POST", "POST"]
+    else:
+        assert all(attempt)
+        assert methods == ["POST"]
+
+
+def test_rest_patch_adopts_pending_issue_and_clears_attempt(board: Board) -> None:
+    store = board.store
+    connection = store.create_connection(GitConnectionCreate(provider="github"))
+    repository = store.create_repository(
+        connection.id, GitRepositoryCreate(project="acme/recovery")
+    )
+    card = store.create(CardCreate(card_key="ADOPT", title="Adopt me", repository_id=repository.id))
+    lost = httpx.MockTransport(lambda _request: httpx.Response(504))
+    assert not github_sync.sync_card(store, card, transport=lost)["ok"]
+    attempt = _create_attempt(store, card)
+    assert all(attempt)
+    issue = "acme/recovery#9"
+    endpoint = "/api/cards/ADOPT"
+
+    denied = board.client.patch(
+        endpoint, json={"repository_id": None, "issue_ref": issue}, headers=_WRITER
+    )
+    assert (denied.status_code, denied.json()) == (409, {"detail": "target_locked"})
+    mcp_response = board.client.post(
+        "/mcp",
+        headers=_WRITER,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "cfactory_update_card",
+                "arguments": {"card_key": card.card_key, "issue_ref": issue},
+            },
+        },
+    )
+    assert "target_locked" in mcp_response.text
+    assert _create_attempt(store, card) == attempt
+
+    adopted = board.client.patch(endpoint, json={"issue_ref": "acme/recovery#009"}, headers=_WRITER)
+    assert adopted.status_code == 200
+    assert adopted.json()["issue_ref"] == issue
+    assert adopted.json()["github_sync_error"] is None
+    assert _create_attempt(store, card) == (None, None, None)
+    entry = board.audit.list()[0]
+    assert (entry.actor, entry.kind, entry.correlation_key, entry.ok) == (
+        "alice",
+        "update_card",
+        card.card_key,
+        True,
+    )

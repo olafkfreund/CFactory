@@ -30,6 +30,12 @@ files:
   - apps/backend/cfactory/routes_cards.py
   - apps/backend/cfactory/routes_investigations.py
   - apps/backend/cfactory/routes_projects.py
+  - apps/backend/cfactory/routes_connect.py # A2
+  - apps/backend/cfactory/investigations.py # A6, A7
+  - apps/backend/cfactory/routes_investigations.py
+  - tests/test_connect.py # A2, if it exists; else in test_card_access.py
+  - tests/test_investigations_api.py # A7, if it exists
+  - tests/test_card_intake.py # A3
   - apps/backend/cfactory/projects.py
   - apps/backend/migrations/versions/*_card_project_id.py
   - tests/test_card_access.py
@@ -89,6 +95,9 @@ live path; tests fake the endpoint.
      card is created there).
    → verify by `pytest tests/test_cards_api.py tests/test_issue_import.py -q`
    with new cases: created and imported cards carry the project.
+   - A6: `CardStore.create_investigation_card` (`cards.py:998-1024`)
+     stores the binding's project; test a member creating an
+     investigation card and then reading it.
    Traps: MCP stays key-only (tenant mode); only creation changes.
 
 3. Identity, grants client and access dependency.
@@ -113,6 +122,14 @@ live path; tests fake the endpoint.
    caching of failures, cache hit within 60 s; signed tokens with the
    stubbed JWKS of `tests/test_enterprise.py:190-213`; the AIFactory call
    faked with the transport used in `tests/test_card_intake.py:52-63`).
+   - A1: with an issuer and bindings configured but no key carrying
+     `cockpit`, settings validation raises at startup; test the cockpit key
+     without a token: 401 with an issuer, unchanged without one.
+   - A5: `aifactory_grants` is `SecretStr` (or `Field(repr=False)`); a
+     sentinel test checks `repr(settings)`, log output on a failed fetch and
+     the exception text never contain the key; malformed bindings raise;
+     responses with wrong types (for example `org_admin: "false"`) give 503
+     and are not cached.
    Traps: `identity_dep` stays the audit seam; do not change its output.
 
 4. Enforcement on every card route.
@@ -131,6 +148,23 @@ live path; tests fake the endpoint.
      only 404, 403 or empty results; plus per-role cases.
    → verify by `pytest tests/ -q -k "card or tenant or investigation or
    project or enterprise or auth"` and then the whole backend suite.
+   - A2: `routes_connect.py` token and vscode handoff return 403 for a
+     `cockpit` key when an issuer is configured; `mcp.py` refuses `cockpit`
+     keys then. Tests for both endpoints and MCP with a cockpit key and a
+     separate service key.
+   - A3: PATCH of `repository_id`/`issue_ref` checks member on the
+     destination project (admin for project-less) and updates
+     `project_id`; dispatch (`card_intake.py:887-908`) checks the resolved
+     target's project equals the card's and the caller holds member;
+     refusal is 403 with no upstream request (assert the fake transport saw
+     none).
+   - A4: `issue_import.py:306` and `351-355` skip cards the caller may not
+     change and do not count them; test an admin-reassigned card.
+   - A7: the sweep enables investigations, covers all card operations,
+     investigation create/dispatch/recover/run/logs/lease/stop and both
+     project routes, and compares status and body of an invisible card
+     with the same route's missing-card answer; 403 only for visible but
+     insufficient role.
    Traps: count after filtering; keep the 404 body identical to today's.
 
 5. Docs (manager). `docs/dev/environment-reference.md`:
@@ -138,6 +172,12 @@ live path; tests fake the endpoint.
    tenant, 503 when AIFactory is down); `docs/guides/token-gated-api.md`:
    the `cockpit` scope for the browser key and that key-only callers stay
    tenant-wide. → verify by reading.
+
+## Plan review
+
+Codex `gpt-6-luna` round 1 (2026-12-07): NOT READY, seven P1, all
+confirmed and folded in as spec amendments A1-A7 and the step additions
+above.
 
 ## Tests
 

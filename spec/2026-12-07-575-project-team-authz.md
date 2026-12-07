@@ -96,6 +96,47 @@ tenant-wide. CFactory#574 does not widen them. This narrows the intent's
 outcome line for "work-item views"; a follow-up issue maps work items to
 their card's project.
 
+### Amendments after the plan review (2026-12-07)
+
+The Codex plan review found seven P1 gaps, all confirmed. These rules
+replace the text above where they differ.
+
+- **A1. Cockpit key is required, not optional.** A tenant enters grants
+  mode only when an IdP is configured, the tenant has a grants binding, and
+  at least one configured key carries the `cockpit` scope; with bindings
+  and an issuer but no cockpit key, startup fails with a clear error. The
+  browser key must be the cockpit key (`docs/guides/token-gated-api.md`).
+- **A2. No credential handoff to people.** With an IdP configured,
+  `GET /api/connect/token` and `/connect/vscode` (`routes_connect.py:31,66`)
+  return 403 to every caller presenting a `cockpit` key; editor users get
+  their own keys out of band. MCP (`mcp.py:1282-1291`) refuses `cockpit`
+  keys when an issuer is configured, so the browser key never acts as a
+  key-only caller.
+- **A3. Retargeting and dispatch follow the destination.** Changing a
+  card's `repository_id` or `issue_ref` (`cards.py:469-472`) needs member
+  on the destination repository's project (admin for a project-less
+  destination), and sets the card's `project_id` to it. Dispatch
+  (`card_intake.py:887-908`) checks that the resolved target's project is
+  the card's project and that the caller holds member on it; otherwise 403
+  and no upstream request.
+- **A4. Import respects existing cards.** Issue import updates an existing
+  card (`issue_import.py:306`) and picks comment-refresh targets
+  (`issue_import.py:351-355`) only for cards the caller may change; others
+  are skipped and not counted.
+- **A5. Grants key is a secret.** The setting is `SecretStr`/`repr=False`
+  and never appears in `repr(settings)`, logs or tracebacks; a malformed
+  binding is a startup error; a response whose types are not exactly
+  `{org_admin: bool, projects: [{id: str, role: str}]}` is a failure (503,
+  not cached).
+- **A6. Investigation cards carry the project.**
+  `CardStore.create_investigation_card` (`cards.py:998-1024`) stores the
+  resolved binding's project.
+- **A7. Not-found is compared per route.** The sweep enables
+  investigations and compares status and body for an invisible card with
+  the same route's answer for a missing one (cards: `routes_cards.py:53`;
+  investigations: `investigation_not_found`, `investigations.py:435-438`).
+  403 is only for a visible card the caller lacks the role for.
+
 ## Alternatives rejected
 
 - **Trusting an `X-Auth-Request-Email` header**: forgeable on the

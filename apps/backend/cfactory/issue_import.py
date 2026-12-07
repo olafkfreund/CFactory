@@ -753,7 +753,10 @@ async def poll_once(
     targets: list[tuple[int | None, str]] = [
         (repo.id, _lease_key(repo.intake_project or repo.work_item_project or repo.project))
         for repo in repositories
-    ] or [(None, _lease_key(settings.github_repo))]
+        if repo.import_enabled
+    ]
+    if not repositories:
+        targets.append((None, _lease_key(settings.github_repo)))
 
     results: list[dict[str, Any]] = []
     for index, (repository_id, key) in enumerate(targets):

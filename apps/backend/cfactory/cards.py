@@ -26,7 +26,7 @@ import logging
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints
 from sqlalchemy import DateTime, Index, Integer, Select, String, Text, func, or_, select, update
@@ -98,6 +98,9 @@ from .git_install import (
     state_expiry,
 )
 from .notes_publication_store import NotesPublicationStore
+
+if TYPE_CHECKING:
+    from .registry import RegistryProject
 
 logger = logging.getLogger(__name__)
 
@@ -662,7 +665,12 @@ _LATE_COLUMNS = {
 # table, so ``create_all`` will not add it and every config read would fail.
 _LATE_CONFIG_COLUMNS = {"credential_rejected": ""}
 _LATE_CONNECTION_COLUMNS = {"work_item_connection_id": ""}
-_LATE_REPOSITORY_COLUMNS = {"work_item_project": "", "investigate_test_command": ""}
+_LATE_REPOSITORY_COLUMNS = {
+    "work_item_project": "",
+    "investigate_test_command": "",
+    "import_enabled": "NOT NULL DEFAULT TRUE",
+    "source": "NOT NULL DEFAULT 'manual'",
+}
 
 # And for ``card_import_state``, which #374 gives the poll lease. A board created
 # by §3.6 already HAS the table, so ``create_all`` will not add the column and
@@ -950,7 +958,12 @@ class CardStore:
         )
 
     def update(
-        self, card_key: str, changes: dict[str, object], *, expected: Card | None = None
+        self,
+        card_key: str,
+        changes: dict[str, object],
+        *,
+        expected: Card | None = None,
+        prepare: Callable[[Card], None] | None = None,
     ) -> Card | None:
         """Apply a partial update. Returns None when no card matches (in scope).
 
@@ -960,10 +973,15 @@ class CardStore:
         Raises :class:`DuplicateIssueRefError` when the update would point a
         second card at an issue this tenant already has one for — the same
         unique index the import relies on, which a PATCH can now also hit.
+        `prepare` validates or completes the changes against the locked card.
         """
         try:
             with self._session.begin() as session:
-                if expected is not None or self._card_write_check is not None:
+                if (
+                    expected is not None
+                    or self._card_write_check is not None
+                    or prepare is not None
+                ):
                     self._lock_card(session, card_key)
                 row = self._get_row(session, card_key)
                 if row is None or (
@@ -972,6 +990,8 @@ class CardStore:
                     return None
                 if self._card_write_check is not None:
                     self._card_write_check(self._card(row))
+                if prepare is not None:
+                    prepare(self._card(row))
                 for field, value in changes.items():
                     setattr(row, field, value)
                 row.updated_at = _now()
@@ -1569,6 +1589,22 @@ class CardStore:
             stmt = stmt.where(GitRepositoryRow.connection_id == connection_id)
         with self._session() as session:
             return list(session.scalars(stmt.order_by(GitRepositoryRow.id.asc())))
+
+    def apply_registry(
+        self, projects: Sequence[RegistryProject], tenant: str | None = None
+    ) -> None:
+        """Reconcile a registry snapshot under the repository writers' connection locks."""
+        from .reconcile import reconcile_registry  # noqa: PLC0415
+
+        tenant = self.tenant if tenant is None else tenant
+        store = self.scoped(tenant)
+        with store._session.begin() as session:
+            connections = select(GitConnectionRow).where(GitConnectionRow.tenant_id == tenant)
+            ids = list(session.scalars(connections.with_only_columns(GitConnectionRow.id)))
+            if ids:
+                store._lock_connections(session, ids)
+                locked = list(session.scalars(connections.where(GitConnectionRow.id.in_(ids))))
+                reconcile_registry(session, tenant, projects, locked)
 
     def repository(self, repository_id: int) -> GitRepositoryRow:
         """One of this tenant's repositories, or raise :class:`GitResourceNotFoundError`."""

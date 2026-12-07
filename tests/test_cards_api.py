@@ -15,14 +15,16 @@ from __future__ import annotations
 import json
 
 import pytest
-from cfactory import api_deps, config, mcp
+from alembic import command
+from cfactory import api_deps, app as app_module, card_ops, cards as cards_module, config, db, mcp
 from cfactory.app import audit_dep, cards_store_dep, create_app
 from cfactory.audit import AuditStore
 from cfactory.auth import reset_keystore, set_keys
-from cfactory.cards import CardStore
+from cfactory.cards import CardCreate, CardStore
 from cfactory.config import Settings
 from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, inspect, text
 
 # Not a credential: the HMAC anchor for the temp audit chain in these tests.
 _TEST_HMAC = "cards-test-hmac"
@@ -433,3 +435,128 @@ def test_reads_and_failed_mutations_are_not_audited(client, audit):
     client.patch("/api/cards/nope", json={"status": "done"})
     client.delete("/api/cards/nope")
     assert audit.list() == []
+
+
+@pytest.fixture
+def old_repository_schema(tmp_path):
+    url = f"sqlite:///{tmp_path / 'old.db'}"
+    command.upgrade(db.alembic_config(url), "c42a1e7b9d55")
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO git_connection (id, tenant_id, provider)
+                VALUES (1, 'default', 'github'), (2, 'default', 'gitlab'), (3, 'other', 'github')
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO git_repository
+                    (id, tenant_id, connection_id, project, work_item_project, aifactory_project_id)
+                VALUES
+                    (1, 'default', 1, 'acme/unique', 'acme/issues', 'prj-1'),
+                    (2, 'default', 1, 'acme/ambiguous', NULL, 'prj-2'),
+                    (3, 'default', 2, 'acme/ambiguous', NULL, 'prj-3'),
+                    (4, 'other', 3, 'acme/foreign', NULL, 'prj-4'),
+                    (5, 'other', 3, 'acme/unique', NULL, 'prj-5'),
+                    (6, 'default', 1, 'acme/unassigned', NULL, NULL)
+                """
+            )
+        )
+    yield url, engine
+    engine.dispose()
+
+
+def test_registry_migration_backfills_only_unique_same_tenant_code_paths(old_repository_schema):
+    url, engine = old_repository_schema
+    # name, issue ref, old repo/project, expected repo/project
+    cases = [
+        ("unique", "acme/unique#1", None, None, 1, "prj-1"),
+        ("ambiguous", "acme/ambiguous#1", None, "prj-2", None, "prj-2"),
+        ("ambiguous-unset", "acme/ambiguous#2", None, None, None, None),
+        ("foreign", "acme/foreign#1", None, None, None, None),
+        ("assigned-mismatch", "acme/unique#2", None, "admin-project", None, "admin-project"),
+        ("assigned-match", "acme/unique#3", None, "prj-1", 1, "prj-1"),
+        ("existing-repo", "acme/unique#4", 2, "prj-2", 2, "prj-2"),
+        ("issue-side", "acme/issues#1", None, None, None, None),
+        ("no-project", "acme/unassigned#1", None, None, 6, None),
+        ("no-issue", None, None, None, None, None),
+    ]
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO cards (card_key, title, issue_ref, repository_id, project_id,
+                                   acceptance_criteria, created_at, updated_at)
+                VALUES (:name, :name, :ref, :repo, :project, '[]', CURRENT_TIMESTAMP,
+                        CURRENT_TIMESTAMP)
+                """
+            ),
+            [
+                {"name": name, "ref": ref, "repo": repo, "project": project}
+                for name, ref, repo, project, _, _ in cases
+            ],
+        )
+
+    assert db.bootstrap_schema(url) == "upgraded"
+    with engine.connect() as conn:
+        cards = conn.execute(text("SELECT card_key, repository_id, project_id FROM cards"))
+        assert {name: (repo, project) for name, repo, project in cards} == {
+            name: (repo, project) for name, _, _, _, repo, project in cases
+        }
+        defaults = conn.execute(text("SELECT DISTINCT import_enabled, source FROM git_repository"))
+        assert defaults.all() == [(True, "manual")]
+
+
+def test_app_boot_adds_registry_columns_to_old_unstamped_schema(old_repository_schema, monkeypatch):
+    url, engine = old_repository_schema
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE alembic_version"))
+    assert "source" not in {c["name"] for c in inspect(engine).get_columns("git_repository")}
+
+    settings = Settings(
+        database_url=url, subscribe_upstreams=False, live_progress=False, import_poll=False
+    )
+    monkeypatch.setattr(app_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(db, "get_settings", lambda: settings)
+    monkeypatch.setattr(cards_module, "_cards_store", None)
+    with TestClient(create_app()), engine.connect() as conn:
+        defaults = conn.execute(text("SELECT DISTINCT import_enabled, source FROM git_repository"))
+        assert defaults.all() == [(True, "manual")]
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"repository_id": 123},
+        {"issue_ref": None},
+        {"issue_ref": ""},
+        {"issue_ref": "acme/widgets#2"},
+    ],
+)
+def test_tenant_mode_locks_tracked_issue_target(client, cards, monkeypatch, patch):
+    card = cards.create(CardCreate(title="tracked", issue_ref="acme/widgets#1"))
+    before = cards.get(card.card_key)
+    monkeypatch.setattr(card_ops, "_github", lambda *_args: pytest.fail("upstream sync was called"))
+    response = client.patch(f"/api/cards/{card.card_key}", json=patch)
+    assert (response.status_code, response.json()) == (409, {"detail": "target_locked"})
+    assert cards.get(card.card_key) == before
+
+
+def test_patch_checks_issue_ref_after_acquiring_card_lock(client, cards, monkeypatch):
+    card = cards.create(CardCreate(title="about to be tracked"))
+    lock_card = cards._lock_card
+
+    def attach_before_lock(session, card_key):
+        cards.update(card_key, {"issue_ref": "acme/widgets#1"})
+        lock_card(session, card_key)
+
+    monkeypatch.setattr(cards, "_lock_card", attach_before_lock)
+    monkeypatch.setattr(card_ops, "_github", lambda *_args: pytest.fail("upstream sync was called"))
+    response = client.patch(f"/api/cards/{card.card_key}", json={"repository_id": 123})
+    assert (response.status_code, response.json()) == (409, {"detail": "target_locked"})
+    updated = cards.get(card.card_key)
+    assert updated.issue_ref == "acme/widgets#1" and updated.repository_id is None

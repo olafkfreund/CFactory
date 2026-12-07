@@ -120,7 +120,7 @@ def test_migration_adds_both_columns_with_one_head(tmp_path):
     from alembic import command  # noqa: PLC0415
     from alembic.script import ScriptDirectory  # noqa: PLC0415
 
-    assert ScriptDirectory.from_config(alembic_config(url)).get_heads() == ["c42a1e7b9d55"]
+    assert ScriptDirectory.from_config(alembic_config(url)).get_heads() == ["d471b8e3f620"]
     bootstrap_schema(url)
     inspector = inspect(create_engine(url))
     assert "kind" in {c["name"] for c in inspector.get_columns("cards")}

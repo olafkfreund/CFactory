@@ -74,6 +74,10 @@ class CardNotFoundError(Exception):
     """No card with that key exists *in the caller's tenant scope*."""
 
 
+class TargetLockedError(Exception):
+    """A card with a tracked issue cannot be retargeted by an ordinary patch."""
+
+
 class StageRefusedError(Exception):
     """A stage action that must not be dispatched (RFC-0020 §3.7).
 
@@ -436,27 +440,15 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
     (``correlation_key`` set, status ``in_progress``). Re-promoting an
     already-joined card does NOT dispatch again.
     """
-    card = visible_card(store, card_key, access, "member")
-    if card.is_investigation:
-        raise InvestigationCardError(InvestigationCardError.reason)
     fields = changes.model_dump(exclude_unset=True)
-    assigning = "project_id" in fields
-    if assigning:
-        access.require_org_admin()  # tenant-wide callers may assign, as before grants
-    preview = card.model_copy(update=fields)
-    retargeting = fields.keys() & {"repository_id", "issue_ref"}
-    if retargeting:
-        destination = store.project_id_for_card_create(preview)
-        access.require_project(destination, "member")
-        fields.setdefault("project_id", destination)
-        preview = preview.model_copy(update={"project_id": fields["project_id"]})
     store = _checked_git(store, access)
-    # An org-admin assignment changes access, without retargeting the issue.
-    assignment_only = assigning and not retargeting and not fields.keys() & {"status", "tier"}
-    sync = not assignment_only and (preview.issue_ref or preview.status == "ready")
-    if access.mode == "grants" and (retargeting or sync):
-        store.git_target_for_card(preview)
-    updated = store.update(card_key, fields, expected=card if access.mode == "grants" else None)
+    sync = False
+
+    def prepare(card: Card) -> None:
+        nonlocal sync
+        sync = _prepare_card_patch(store, card, fields, access)
+
+    updated = store.update(card_key, fields, prepare=prepare)
     if updated is None:
         raise CardNotFoundError(card_key)
     _record(ctx, kind="update_card", card_key=card_key, status_code=int(HTTPStatus.OK))
@@ -465,6 +457,35 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
     result = _intake(store, ctx, _github(store, ctx, updated, transport), transport)
     _require_card_role(result, access, "viewer")
     return result
+
+
+def _prepare_card_patch(
+    store: CardStore, card: Card, fields: dict[str, Any], access: CardAccess
+) -> bool:
+    _require_card_role(card, access, "member")
+    if card.is_investigation:
+        raise InvestigationCardError(InvestigationCardError.reason)
+    retargeting = any(
+        name in fields and fields[name] != getattr(card, name)
+        for name in ("repository_id", "issue_ref")
+    )
+    if card.issue_ref and retargeting:
+        raise TargetLockedError("target_locked")
+    assigning = "project_id" in fields
+    if assigning:
+        access.require_org_admin()
+    preview = card.model_copy(update=fields)
+    if retargeting:
+        destination = store.project_id_for_card_create(preview)
+        access.require_project(destination, "member")
+        fields.setdefault("project_id", destination)
+        preview = preview.model_copy(update={"project_id": fields["project_id"]})
+    # An org-admin assignment changes access without retargeting the issue.
+    assignment_only = assigning and not retargeting and not fields.keys() & {"status", "tier"}
+    sync = not assignment_only and bool(preview.issue_ref or preview.status == "ready")
+    if access.mode == "grants" and (retargeting or sync):
+        store.git_target_for_card(preview)
+    return sync
 
 
 def sync_card_github(

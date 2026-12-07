@@ -678,6 +678,8 @@ export const GitRepositorySchema = z.object({
   // separate fields precisely because confusing them is easy.
   aifactory_project_id: z.string().nullable().optional(),
   default_labels: z.array(z.string()).default([]),
+  import_enabled: z.boolean().default(true),
+  source: z.enum(["manual", "registry"]).default("manual"),
   is_default: z.boolean().default(false),
   created_at: z.string().nullable().optional(),
   updated_at: z.string().nullable().optional(),
@@ -746,8 +748,44 @@ export type GitRepositoryBody = {
   default_labels?: string[];
 };
 
+export type GitRepositoryPatch = Partial<GitRepositoryBody> & { import_enabled?: boolean };
+
 function tenantPath(tenant: string, rest: string): string {
   return `/api/tenants/${encodeURIComponent(tenant)}/${rest}`;
+}
+
+const ProjectRepositorySchema = z.object({
+  repository_id: z.number(),
+  path: z.string(),
+  provider: z.string(),
+  primary: z.boolean(),
+});
+export type ProjectRepository = z.infer<typeof ProjectRepositorySchema>;
+
+const ProjectRepositoryIssueSchema = z.object({
+  path: z.string(),
+  provider: z.string(),
+  reason: z.string(),
+});
+export type ProjectRepositoryIssue = z.infer<typeof ProjectRepositoryIssueSchema>;
+
+export const TenantProjectSchema = z.object({
+  id: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  created_at: z.string(),
+  repository_ids: z.array(z.number()),
+  repo_paths: z.array(z.string()),
+  registry: z.boolean().optional(),
+  archived: z.boolean().optional(),
+  connect_required: z.boolean().optional(),
+  repositories: z.array(ProjectRepositorySchema).optional(),
+  repository_issues: z.array(ProjectRepositoryIssueSchema).optional(),
+});
+export type TenantProject = z.infer<typeof TenantProjectSchema>;
+
+export async function fetchProjects(tenant: string): Promise<TenantProject[]> {
+  return getJson(tenantPath(tenant, "projects"), z.array(TenantProjectSchema), "projects");
 }
 
 export async function fetchGitConnections(tenant: string): Promise<GitConnections> {
@@ -845,7 +883,7 @@ export async function createGitRepository(
 export async function updateGitRepository(
   tenant: string,
   id: number,
-  body: Partial<GitRepositoryBody>,
+  body: GitRepositoryPatch,
 ): Promise<GitRepository> {
   return sendJson(
     "PATCH",
@@ -1681,14 +1719,18 @@ export type CardFilters = Partial<
 export type CardPatch = Partial<
   Pick<
     Card,
-    "title" | "acceptance_criteria" | "status" | "priority" | "tier" | "assignee" | "milestone"
+    | "title"
+    | "acceptance_criteria"
+    | "status"
+    | "priority"
+    | "tier"
+    | "assignee"
+    | "milestone"
+    | "repository_id"
   >
 >;
 
-export type CardCreate = Pick<Card, "title"> &
-  Partial<
-    Pick<Card, "acceptance_criteria" | "status" | "priority" | "tier" | "assignee" | "milestone">
-  >;
+export type CardCreate = Pick<Card, "title"> & CardPatch;
 
 export async function fetchCards(filters: CardFilters = {}): Promise<Card[]> {
   const params = new URLSearchParams(

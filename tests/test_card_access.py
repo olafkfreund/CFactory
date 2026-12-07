@@ -18,9 +18,11 @@ from cfactory import (
     grants,
     issue_import,
     mcp,
+    registry,
     routes_connect,
     routes_git_config,
     routes_investigations,
+    routes_projects,
     routes_services,
 )
 from cfactory.api_deps import action_transport_dep, audit_dep, cards_store_dep
@@ -28,9 +30,9 @@ from cfactory.audit import AuditStore
 from cfactory.auth import KeyStore, keystore_dep, parse_api_keys
 from cfactory.cards import Card, CardCreate, CardStore
 from cfactory.config import Settings
-from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
+from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate, GitRepositoryUpdate
 from cfactory.models import Stage
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from test_enterprise import _OTHER_KEY, ISSUER, _id_token, _stub_jwks
 
@@ -322,6 +324,24 @@ def _person(email="member") -> dict[str, str]:
     return _headers(token=_id_token(email=f"{email}@example.com"))
 
 
+def _tool_call(env, name, *, email="member", arguments=None):
+    return env.client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "id": 1,
+            "params": {"name": f"cfactory_{name}", "arguments": arguments or {}},
+        },
+        headers=_headers(_SERVICE, token=_id_token(email=f"{email}@example.com")),
+    )
+
+
+def _tool_result(response):
+    assert response.status_code == 200, response.text
+    return json.loads(response.json()["result"]["content"][0]["text"])
+
+
 @pytest.fixture
 def board(monkeypatch, tmp_path):
     settings = _settings(
@@ -415,6 +435,8 @@ def board(monkeypatch, tmp_path):
             return httpx.Response(500)
 
         transport = httpx.MockTransport(respond)
+        monkeypatch.setattr(mcp, "action_transport_dep", lambda: transport)
+        monkeypatch.setattr(mcp, "cards_store_dep", lambda _tenant=None: store)
         app = app_module.create_app()
         app.dependency_overrides[keystore_dep] = lambda: keystore
         app.dependency_overrides[action_transport_dep] = lambda: transport
@@ -683,7 +705,7 @@ def test_sync_create_patch_and_import_reject_mismatched_issue_project(board):
     assert env.client.post(base + "/sync-github", headers=headers).status_code == 422
     assert (
         env.client.patch(base, json={"issue_ref": "acme/private#2"}, headers=headers).status_code
-        == 422
+        == 409
     )
     assert (
         env.client.post(
@@ -758,3 +780,147 @@ def test_git_and_service_mutations_require_org_admin_in_grants_mode(board):
             == 200
         )
         assert env.client.put(service, json=payload, headers=headers).status_code == 200
+
+
+def test_registry_catalog_and_repository_reads_obey_grants_over_rest_and_mcp(board, monkeypatch):
+    env = board("catalog")
+    env.store.set_default_repository(env.repos["private"])
+    settings = _settings(aifactory_registry="org-one:registry-key")
+    monkeypatch.setattr(routes_projects, "get_settings", lambda: settings)
+    monkeypatch.setattr(mcp, "get_settings", lambda: settings)
+    monkeypatch.setattr(registry, "_snapshots", {})
+    snapshot = tuple(
+        registry.RegistryProject(
+            id=project,
+            slug=f"registry-{project}",
+            name=project,
+            team_id=None,
+            archived=False,
+            repositories=(),
+        )
+        for project in ("visible", "private")
+    )
+    monkeypatch.setattr(registry, "fetch_registry", lambda *_args, **_kwargs: snapshot)
+    rest = "/api/tenants/default"
+    expected = {"editable", "visible", "managed", "alternate"}
+
+    def tool(name, email):
+        return _tool_result(_tool_call(env, name, email=email))
+
+    headers = _person()
+    projects = env.client.get(f"{rest}/projects", headers=headers).json()
+    assert {p["id"] for p in projects} == expected
+    assert {p["id"] for p in tool("list_projects", "member")} == expected
+    assert env.client.get(
+        f"{rest}/projects/resolve", params={"ref": "registry-private"}, headers=headers
+    ).json() == {"error": "unknown"}
+    for route, name in (
+        ("git-repositories", "list_git_repositories"),
+        ("git-connections", "list_git_connections"),
+    ):
+        for email, allowed in (("member", expected), ("owner", expected | {"private"})):
+            listing = env.client.get(f"{rest}/{route}", headers=_person(email)).json()
+            assert tool(name, email) == listing
+            repos = (
+                listing["repositories"]
+                if "repositories" in listing
+                else listing["connections"][0]["repositories"]
+            )
+            assert {repo["aifactory_project_id"] for repo in repos} == allowed
+            assert listing["default_repository_id"] == (
+                env.repos["private"] if email == "owner" else None
+            )
+    assert env.other_requests == []
+
+
+@pytest.mark.parametrize(
+    "patch", [{"repository_id": None}, {"issue_ref": None}, {"issue_ref": "acme/editable#2"}]
+)
+def test_grants_mode_locks_tracked_issue_target(board, patch):
+    env = board("target-lock")
+    card = env.store.create(
+        CardCreate(
+            title="tracked", repository_id=env.repos["editable"], issue_ref="acme/editable#1"
+        ),
+        project_id="editable",
+    )
+    before = env.store.get(card.card_key)
+    response = env.client.patch(f"/api/cards/{card.card_key}", json=patch, headers=_person())
+    assert (response.status_code, response.json()) == (409, {"detail": "target_locked"})
+    assert env.store.get(card.card_key) == before
+    assert env.other_requests == []
+
+
+def test_legacy_git_config_hides_default_project_in_rest_and_mcp(board):
+    env = board("private-default")
+    repo_id = env.repos["private"]
+    env.store.set_default_repository(repo_id)
+    env.store.update_repository(repo_id, GitRepositoryUpdate(intake_project="acme/private-issues"))
+    env.store.record_connection_verification(env.connection_id, error="Unable to read acme/private")
+    for email, expected in (
+        ("member", (None, None, None, None)),
+        (
+            "owner",
+            ("acme/private", "acme/private-issues", "private", "Unable to read acme/private"),
+        ),
+    ):
+        response = env.client.get("/api/tenants/default/git-config", headers=_person(email))
+        assert response.status_code == 200
+        config = response.json()
+        assert _tool_result(_tool_call(env, "get_git_config", email=email)) == config
+        fields = ("project", "intake_project", "aifactory_project_id", "verify_error")
+        assert tuple(config[key] for key in fields) == expected
+    assert env.other_requests == []
+
+
+def test_mcp_catalog_authorization_failure_returns_json_rpc_error(board, monkeypatch):
+    env = board("catalog-401")
+
+    def require_identity(**_kwargs):
+        raise HTTPException(401, "Verified ID token required")
+
+    monkeypatch.setattr(mcp, "card_access_dep", require_identity)
+    response = _tool_call(env, "list_git_connections")
+    assert response.status_code == 200
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {"code": -32000, "message": "Verified ID token required", "data": {"status": 401}},
+    }
+
+
+@pytest.mark.parametrize("surface", ["rest", "mcp"])
+def test_import_toggle_requires_org_admin_in_grants_mode(board, surface):
+    env = board("import-toggle")
+    repo_id = env.repos["editable"]
+    url = f"/api/tenants/default/git-repositories/{repo_id}"
+    patch = {"import_enabled": False}
+    if surface == "rest":
+        denied = env.client.patch(url, json=patch, headers=_person())
+        assert (denied.status_code, denied.json()) == (403, {"detail": "Org admin required"})
+    else:
+        denied = _tool_call(
+            env, "update_git_repository", arguments={"repository_id": repo_id, **patch}
+        )
+        assert denied.status_code == 200
+        assert denied.json()["error"] == {
+            "code": -32000,
+            "message": "Org admin required",
+            "data": {"status": 403},
+        }
+    assert env.store.repository(repo_id).import_enabled
+    if surface == "rest":
+        response = env.client.patch(url, json=patch, headers=_person("owner"))
+        assert response.status_code == 200
+        updated = response.json()
+    else:
+        updated = _tool_result(
+            _tool_call(
+                env,
+                "update_git_repository",
+                email="owner",
+                arguments={"repository_id": repo_id, **patch},
+            )
+        )
+    assert updated["import_enabled"] is False
+    assert not env.store.repository(repo_id).import_enabled

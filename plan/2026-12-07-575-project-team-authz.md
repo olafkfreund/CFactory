@@ -222,3 +222,5 @@ redeploy of code.
 ## Deviations
 
 Step 2: the A6 member create-then-read test moves to step 4, where roles exist; step 2 checks that investigation cards store and return the binding's project_id.
+
+Step 3: grants use a deployment-only CFACTORY_AIFACTORY_GRANTS_URL, not aifactory_api_url, because a write key can change the latter through PUT /api/services/aifactory (routes_services.py:114) and would receive the grants key.

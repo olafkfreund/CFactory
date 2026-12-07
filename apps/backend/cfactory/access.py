@@ -1,0 +1,77 @@
+"""Resolve the authorization mode and project permissions of a card caller."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from typing import Annotated, Literal
+
+import httpx
+from fastapi import Depends, Header, HTTPException
+
+from .api_deps import action_transport_dep
+from .auth import COCKPIT, KeyStore, extract_key, keystore_dep
+from .cards import Card
+from .config import get_settings, resolve_tenant, warn_unbound_grants_tenant
+from .enterprise import email_from_verified_claims, verified_oidc_claims
+from .grants import GrantsUnavailable, Role, fetch_grants
+
+_RANK: dict[Role, int] = {"viewer": 1, "member": 2, "admin": 3}
+
+
+@dataclass(frozen=True)
+class CardAccess:
+    mode: Literal["tenant", "grants"] = "tenant"
+    roles: Mapping[str, Role] = field(default_factory=dict)
+    org_admin: bool = False
+
+    def can(self, card: Card, min_role: Role) -> bool:
+        return self._allows(card.project_id, min_role)
+
+    def project_visible(self, project_id: str | None) -> bool:
+        return self._allows(project_id, "viewer")
+
+    def _allows(self, project_id: str | None, min_role: Role) -> bool:
+        if self.mode == "tenant" or self.org_admin:
+            return True
+        role = self.roles.get(project_id) if project_id is not None else None
+        return role is not None and _RANK[role] >= _RANK[min_role]
+
+
+def card_access_dep(  # noqa: PLR0913 — FastAPI dependency and header declarations
+    keystore: Annotated[KeyStore, Depends(keystore_dep)],
+    transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    x_forwarded_id_token: str | None = Header(default=None, alias="X-Forwarded-Id-Token"),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
+) -> CardAccess:
+    settings = get_settings()
+    if not settings.oidc_issuer or keystore.open:
+        return CardAccess()
+    scopes = keystore.scopes_for(extract_key(authorization, x_api_key)) or set()
+    claims = verified_oidc_claims(x_forwarded_id_token, settings)
+    if claims is None:
+        if COCKPIT in scopes:
+            raise HTTPException(
+                status_code=HTTPStatus.UNAUTHORIZED,
+                detail="Verified ID token required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return CardAccess()
+    tenant = resolve_tenant(x_tenant_id, settings)
+    if settings.grants_binding(tenant) is None:
+        warn_unbound_grants_tenant(tenant)
+        return CardAccess()
+    email = email_from_verified_claims(claims)
+    if email is None:
+        return CardAccess(mode="grants")
+    try:
+        grants = fetch_grants(settings, tenant, email, transport=transport)
+    except GrantsUnavailable:
+        raise HTTPException(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            detail="Authorization service unavailable",
+        ) from None
+    return CardAccess(mode="grants", roles=grants.roles, org_admin=grants.org_admin)

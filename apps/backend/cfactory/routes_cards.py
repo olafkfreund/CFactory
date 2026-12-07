@@ -293,7 +293,7 @@ class CardPatch(CardUpdate):
     project_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
-@router.patch("/api/cards/{card_key}")
+@router.patch("/api/cards/{card_key}", responses={409: {"description": "Card update conflict"}})
 def update_card(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; the
     # params are injected seams (store/audit/transport/scope/actor), not a
     # call-site argument list, so splitting them would only hide the wiring.
@@ -326,6 +326,8 @@ def update_card(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; the
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT, detail={"reason": "investigation_card"}
         ) from None
+    except card_ops.TargetLockedError as exc:
+        raise HTTPException(status_code=HTTPStatus.CONFLICT, detail=str(exc)) from None
     except DuplicateIssueRefError as exc:
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT,

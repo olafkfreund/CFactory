@@ -3,8 +3,17 @@ no longer reports a task, so finished/removed tasks stop showing as running."""
 
 from __future__ import annotations
 
+import httpx
+import pytest
+from cfactory import registry, routes_projects
+from cfactory.app import cards_store_dep, create_app
+from cfactory.cards import CardStore
+from cfactory.config import Settings
+from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
 from cfactory.models import Service, ServiceState
+from cfactory.registry import RegistryProject, RegistryRepository
 from cfactory.store import WorkItemStore
+from fastapi.testclient import TestClient
 
 
 def _store():
@@ -66,7 +75,7 @@ def test_prune_removes_orphan_duplicate_after_rekey():
     s.upsert_snapshot("18", Service.AIFACTORY, ServiceState(task_id="p:6", status="in_progress"))
     affected = s.prune_duplicate_stages(Service.AIFACTORY, {"p:6": "18"})
     assert affected == 1
-    assert s.get("af-6") is None          # orphan row deleted (no other stage)
+    assert s.get("af-6") is None  # orphan row deleted (no other stage)
     assert s.get("18").aifactory.status == "in_progress"  # canonical card kept
 
 
@@ -85,5 +94,205 @@ def test_prune_only_clears_stage_when_other_services_present():
     s.upsert_snapshot("18", Service.AIFACTORY, ServiceState(task_id="p:6", status="in_progress"))
     assert s.prune_duplicate_stages(Service.AIFACTORY, {"p:6": "18"}) == 1
     row = s.get("af-6")
-    assert row is not None and row.aifactory.status is None   # ai stage cleared
-    assert row.pfactory.status == "done"                       # row kept (pf remains)
+    assert row is not None and row.aifactory.status is None  # ai stage cleared
+    assert row.pfactory.status == "done"  # row kept (pf remains)
+
+
+def _repo(namespace, *, provider="github", instance="github.com", status="ok"):
+    return RegistryRepository(
+        id=namespace,
+        provider=provider,
+        instance=instance,
+        namespace=namespace,
+        default_branch=None,
+        role="primary",
+        primary=True,
+        status=status,
+    )
+
+
+def _project(project_id, *repos, archived=False):
+    return RegistryProject(
+        id=project_id,
+        slug="registry-live" if project_id == "live" else None,
+        name=f"{project_id.title()} Project",
+        team_id=None,
+        archived=archived,
+        repositories=repos,
+    )
+
+
+@pytest.fixture
+def store(tmp_path):
+    return CardStore(f"sqlite:///{tmp_path / 'reconcile.db'}")
+
+
+def test_registry_refresh_creates_links_and_preserves_manual_and_archived_rows(store, monkeypatch):
+    gh = store.create_connection(GitConnectionCreate(provider="github"))
+    ghe = store.create_connection(
+        GitConnectionCreate(provider="github", base_url="https://ghe.example.com:8443/api/v3")
+    )
+    linked = store.create_repository(gh.id, GitRepositoryCreate(project="acme/manual"))
+    conflict = store.create_repository(
+        gh.id, GitRepositoryCreate(project="acme/conflict", aifactory_project_id="hand")
+    )
+    archived = store.create_repository(
+        gh.id, GitRepositoryCreate(project="acme/archived", aifactory_project_id="old")
+    )
+    other = store.scoped("another")
+    other.create_connection(GitConnectionCreate(provider="github"))
+    projects = [
+        _project(
+            "live",
+            _repo("acme/new"),
+            _repo("acme/manual"),
+            _repo("acme/conflict"),
+            _repo("acme/enterprise", instance="GHE.EXAMPLE.COM:8443"),
+            _repo("acme/missing", instance="ghe.example.com"),
+            _repo("acme/bad", status="conflict"),
+            _repo("acme/unresolved", status="unresolved"),
+        ),
+        _project("old", _repo("acme/archived"), _repo("acme/archived-new"), archived=True),
+        _project("remote-less"),
+    ]
+    settings = Settings(
+        aifactory_registry="org:registry-key", aifactory_grants_url="https://registry.test"
+    )
+    monkeypatch.setattr(registry, "_snapshots", {})
+    monkeypatch.setattr(routes_projects, "get_settings", lambda: settings)
+    now = 100.0
+    monkeypatch.setattr(registry, "monotonic", lambda: now)
+    replies = {"org_id": "org", "projects": [p.model_dump(mode="json") for p in projects]}
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=replies))
+    registry.registry_projects(
+        settings, "default", reconcile=store.apply_registry, transport=transport
+    )
+
+    rows = {row.project: row for row in store.repositories()}
+    assert set(rows) == {
+        "acme/manual",
+        "acme/new",
+        "acme/conflict",
+        "acme/enterprise",
+        "acme/archived",
+    }
+    assert rows["acme/new"].connection_id == gh.id
+    assert rows["acme/enterprise"].connection_id == ghe.id
+    for path in ("acme/new", "acme/enterprise"):
+        row = rows[path]
+        assert (row.aifactory_project_id, row.import_enabled, row.source, row.is_default) == (
+            "live",
+            False,
+            "registry",
+            False,
+        )
+    assert (store.repository(linked.id).aifactory_project_id, rows["acme/manual"].source) == (
+        "live",
+        "manual",
+    )
+    assert rows["acme/manual"].import_enabled and rows["acme/manual"].is_default
+    assert store.repository(conflict.id).aifactory_project_id == "hand"
+    assert store.repository(archived.id).aifactory_project_id == "old"
+    assert other.repositories() == []
+    now += 60
+    registry.registry_projects(
+        settings, "default", reconcile=store.apply_registry, transport=transport
+    )
+    assert [(row.id, row.updated_at) for row in store.repositories()] == [
+        (row.id, row.updated_at) for row in rows.values()
+    ]
+
+    app = create_app()
+    app.dependency_overrides[cards_store_dep] = lambda: store
+    client = TestClient(app)
+    base = "/api/tenants/default/projects"
+    listing = {p["id"]: p for p in client.get(base).json()}
+    assert set(listing) == {"live", "hand", "old", "remote-less"}
+    assert listing["hand"]["registry"] is False
+    assert listing["old"]["archived"] is True
+    assert listing["old"]["repository_ids"] == [archived.id]
+    assert listing["remote-less"]["repositories"] == []
+    assert listing["remote-less"]["connect_required"] is False
+    live = listing["live"]
+    assert live["registry"] is True and live["connect_required"] is True
+    assert live["repositories"][0] == {
+        "repository_id": rows["acme/new"].id,
+        "path": "acme/new",
+        "provider": "github",
+        "primary": True,
+    }
+    assert {r["path"]: r["reason"] for r in live["repository_issues"]} == {
+        "acme/conflict": "conflict",
+        "acme/missing": "connect_required",
+        "acme/bad": "conflict",
+        "acme/unresolved": "unresolved",
+    }
+    assert client.get(base + "/resolve", params={"ref": "registry-live"}).json() == {
+        "project": live
+    }
+    fallback = listing["remote-less"]
+    assert fallback["slug"] == "remote-less-project"
+    assert client.get(base + "/resolve", params={"ref": fallback["slug"]}).json() == {
+        "project": fallback
+    }
+
+
+def test_ambiguous_authority_and_unsupported_mount_are_reported(store, monkeypatch):
+    store.create_connection(GitConnectionCreate(provider="github"))
+    store.create_connection(
+        GitConnectionCreate(provider="github", base_url="https://api.github.com:443")
+    )
+    store.create_connection(
+        GitConnectionCreate(
+            provider="gitlab", base_url="https://gitlab.example.com:8443/mount/api/v4"
+        )
+    )
+    snapshot = [
+        _project(
+            "live",
+            _repo("acme/ambiguous"),
+            _repo("mount/acme/widgets", provider="gitlab", instance="gitlab.example.com:8443"),
+            _repo("mountain/acme/widgets", provider="gitlab", instance="gitlab.example.com:8443"),
+        ),
+    ]
+    store.apply_registry(snapshot)
+    assert store.repositories() == []
+    monkeypatch.setattr(
+        routes_projects,
+        "get_settings",
+        lambda: Settings(
+            aifactory_registry="org:registry-key", aifactory_grants_url="https://registry.test"
+        ),
+    )
+    monkeypatch.setattr(registry, "fetch_registry", lambda *_args, **_kwargs: tuple(snapshot))
+    monkeypatch.setattr(registry, "_snapshots", {})
+    app = create_app()
+    app.dependency_overrides[cards_store_dep] = lambda: store
+    (view,) = TestClient(app).get("/api/tenants/default/projects").json()
+    assert view["connect_required"] is True
+    assert {r["path"]: r["reason"] for r in view["repository_issues"]} == {
+        "acme/ambiguous": "ambiguous",
+        "mount/acme/widgets": "unsupported_mount_prefix",
+        "mountain/acme/widgets": "connect_required",
+    }
+    assert view["repositories"] == []
+    assert store.repositories() == []
+
+
+def test_unbound_catalog_keeps_legacy_shape(store):
+    gh = store.create_connection(GitConnectionCreate(provider="github"))
+    row = store.create_repository(
+        gh.id, GitRepositoryCreate(project="acme/widgets", aifactory_project_id="p")
+    )
+    app = create_app()
+    app.dependency_overrides[cards_store_dep] = lambda: store
+    assert TestClient(app).get("/api/tenants/default/projects").json() == [
+        {
+            "id": "p",
+            "slug": "widgets",
+            "name": "widgets",
+            "created_at": row.created_at.isoformat(),
+            "repository_ids": [row.id],
+            "repo_paths": ["acme/widgets"],
+        }
+    ]

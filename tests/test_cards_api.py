@@ -16,11 +16,11 @@ import json
 
 import pytest
 from alembic import command
-from cfactory import api_deps, app as app_module, cards as cards_module, config, db, mcp
+from cfactory import api_deps, app as app_module, card_ops, cards as cards_module, config, db, mcp
 from cfactory.app import audit_dep, cards_store_dep, create_app
 from cfactory.audit import AuditStore
 from cfactory.auth import reset_keystore, set_keys
-from cfactory.cards import CardStore
+from cfactory.cards import CardCreate, CardStore
 from cfactory.config import Settings
 from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
 from fastapi.testclient import TestClient
@@ -526,3 +526,37 @@ def test_app_boot_adds_registry_columns_to_old_unstamped_schema(old_repository_s
     with TestClient(create_app()), engine.connect() as conn:
         defaults = conn.execute(text("SELECT DISTINCT import_enabled, source FROM git_repository"))
         assert defaults.all() == [(True, "manual")]
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"repository_id": 123},
+        {"issue_ref": None},
+        {"issue_ref": ""},
+        {"issue_ref": "acme/widgets#2"},
+    ],
+)
+def test_tenant_mode_locks_tracked_issue_target(client, cards, monkeypatch, patch):
+    card = cards.create(CardCreate(title="tracked", issue_ref="acme/widgets#1"))
+    before = cards.get(card.card_key)
+    monkeypatch.setattr(card_ops, "_github", lambda *_args: pytest.fail("upstream sync was called"))
+    response = client.patch(f"/api/cards/{card.card_key}", json=patch)
+    assert (response.status_code, response.json()) == (409, {"detail": "target_locked"})
+    assert cards.get(card.card_key) == before
+
+
+def test_patch_checks_issue_ref_after_acquiring_card_lock(client, cards, monkeypatch):
+    card = cards.create(CardCreate(title="about to be tracked"))
+    lock_card = cards._lock_card
+
+    def attach_before_lock(session, card_key):
+        cards.update(card_key, {"issue_ref": "acme/widgets#1"})
+        lock_card(session, card_key)
+
+    monkeypatch.setattr(cards, "_lock_card", attach_before_lock)
+    monkeypatch.setattr(card_ops, "_github", lambda *_args: pytest.fail("upstream sync was called"))
+    response = client.patch(f"/api/cards/{card.card_key}", json={"repository_id": 123})
+    assert (response.status_code, response.json()) == (409, {"detail": "target_locked"})
+    updated = cards.get(card.card_key)
+    assert updated.issue_ref == "acme/widgets#1" and updated.repository_id is None

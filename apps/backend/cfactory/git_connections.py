@@ -209,6 +209,8 @@ class GitRepository(BaseModel):
     default_labels: list[str] = Field(default_factory=list)
     work_item_project: str | None = None
     investigate_test_command: str | None = None
+    import_enabled: bool = True
+    source: Literal["manual", "registry"] = "manual"
     # Whether a card that names no repository resolves to this one.
     is_default: bool = False
     created_at: datetime | None = None
@@ -307,6 +309,7 @@ class GitRepositoryUpdate(BaseModel):
     default_labels: list[str] | None = None
     work_item_project: str | None = Field(default=None, max_length=256)
     investigate_test_command: str | None = Field(default=None, max_length=TEST_COMMAND_MAX)
+    import_enabled: bool = True
 
 
 # ── validation ───────────────────────────────────────────────────────────────
@@ -402,6 +405,8 @@ def repository_patch(
         fields["default_labels"] = validate_labels(body.default_labels)
     if "investigate_test_command" in sent:
         fields["investigate_test_command"] = validate_test_command(body.investigate_test_command)
+    if "import_enabled" in sent:
+        fields["import_enabled"] = body.import_enabled
     return fields
 
 
@@ -514,6 +519,8 @@ def repository_view(row: GitRepositoryRow) -> GitRepository:
         default_labels=[label for label in (row.default_labels or []) if isinstance(label, str)],
         work_item_project=row.work_item_project,
         investigate_test_command=row.investigate_test_command,
+        import_enabled=row.import_enabled,
+        source=row.source,
         is_default=row.is_default,
         created_at=row.created_at,
         updated_at=row.updated_at,

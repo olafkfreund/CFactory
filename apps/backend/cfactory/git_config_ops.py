@@ -22,6 +22,7 @@ from typing import Any
 
 import httpx
 
+from .access import TENANT_ACCESS, CardAccess
 from .card_ops import AuditContext
 from .cards import CardStore
 from .config import Settings, get_settings
@@ -314,22 +315,29 @@ def _result(
 
 
 def _connection_payload(
-    store: CardStore, row: GitConnectionRow, settings: Settings
+    store: CardStore, row: GitConnectionRow, settings: Settings, access: CardAccess = TENANT_ACCESS
 ) -> dict[str, Any]:
     """One connection, its repositories and its MASKED credential indicator.
 
     The credential is resolved for its ``info`` only — nothing here fetches a
     plaintext, so rendering the panel decrypts nothing.
     """
-    return connection_view(
+    repositories = store.repositories(row.id)
+    visible = [repo for repo in repositories if access.project_visible(repo.aifactory_project_id)]
+    payload = connection_view(
         row,
-        store.repositories(row.id),
+        visible,
         store.connection_credential(row.id, settings).info,
         store.install_row(row.id),
     ).model_dump(mode="json")
+    if len(visible) != len(repositories):
+        payload["verify_error"] = None  # A provider error may name the hidden repository.
+    return payload
 
 
-def list_git_connections(store: CardStore, settings: Settings | None = None) -> dict[str, Any]:
+def list_git_connections(
+    store: CardStore, settings: Settings | None = None, *, access: CardAccess = TENANT_ACCESS
+) -> dict[str, Any]:
     """Every git connection this tenant has, each with its repositories.
 
     Never a 404 and never an error: a tenant that has configured nothing gets an
@@ -342,16 +350,20 @@ def list_git_connections(store: CardStore, settings: Settings | None = None) -> 
     """
     settings = settings or get_settings()
     return {
-        "connections": [_connection_payload(store, row, settings) for row in store.connections()],
-        "default_repository_id": _default_repository_id(store),
+        "connections": [
+            _connection_payload(store, row, settings, access) for row in store.connections()
+        ],
+        "default_repository_id": _default_repository_id(store, access),
         "install_available": install_available(settings),
         "mixed_providers_enabled": settings.mixed_tenant_ui,
     }
 
 
-def _default_repository_id(store: CardStore) -> int | None:
+def _default_repository_id(store: CardStore, access: CardAccess = TENANT_ACCESS) -> int | None:
     resolved = store.default_repository()
-    return resolved.repository.id if resolved is not None else None
+    if resolved is not None and access.project_visible(resolved.repository.aifactory_project_id):
+        return resolved.repository.id
+    return None
 
 
 def create_git_connection(
@@ -645,7 +657,9 @@ def complete_git_install(
     return CompletedInstall(claimed.tenant_id, claimed.connection_id, provider, account)
 
 
-def list_git_repositories(store: CardStore, connection_id: int | None = None) -> dict[str, Any]:
+def list_git_repositories(
+    store: CardStore, connection_id: int | None = None, *, access: CardAccess = TENANT_ACCESS
+) -> dict[str, Any]:
     """This tenant's repositories, or just one connection's.
 
     The flat list, for a caller that wants "everything I can dispatch a card to"
@@ -655,8 +669,9 @@ def list_git_repositories(store: CardStore, connection_id: int | None = None) ->
         "repositories": [
             repository_view(row).model_dump(mode="json")
             for row in store.repositories(connection_id)
+            if access.project_visible(row.aifactory_project_id)
         ],
-        "default_repository_id": _default_repository_id(store),
+        "default_repository_id": _default_repository_id(store, access),
     }
 
 

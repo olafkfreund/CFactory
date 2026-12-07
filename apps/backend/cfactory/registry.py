@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from threading import Lock
@@ -12,6 +13,7 @@ from typing import Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, SecretStr
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from .config import Settings
@@ -49,6 +51,9 @@ class _RegistryResponse(BaseModel):
 
     org_id: str
     projects: tuple[RegistryProject, ...]
+
+
+RegistryRefresh = Callable[[tuple[RegistryProject, ...], str], None]
 
 
 def fetch_registry(
@@ -99,7 +104,11 @@ _snapshots_lock = Lock()
 
 
 def registry_projects(
-    settings: Settings, tenant: str, *, transport: httpx.BaseTransport | None = None
+    settings: Settings,
+    tenant: str,
+    *,
+    reconcile: RegistryRefresh | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> list[RegistryProject]:
     binding = settings.registry_binding(tenant)
     if binding is None:
@@ -112,6 +121,12 @@ def registry_projects(
     with snapshot.lock:
         if monotonic() >= snapshot.refresh_after:
             projects = fetch_registry(settings, tenant, transport=transport)
+            if projects is not None and reconcile is not None:
+                try:
+                    reconcile(projects, tenant)
+                except SQLAlchemyError:
+                    logger.warning("AIFactory registry reconciliation failed")
+                    projects = None
             snapshot.stale = projects is None
             if projects is not None:
                 snapshot.projects = projects
@@ -119,9 +134,12 @@ def registry_projects(
         return list(snapshot.projects)
 
 
-async def refresh_registry_forever(settings: Settings) -> None:
+async def refresh_registry_forever(settings: Settings, reconcile: RegistryRefresh) -> None:
     while True:
         await asyncio.gather(
-            *(run_in_threadpool(registry_projects, settings, t) for t in settings.registry_tenants)
+            *(
+                run_in_threadpool(registry_projects, settings, tenant, reconcile=reconcile)
+                for tenant in settings.registry_tenants
+            )
         )
         await asyncio.sleep(_TTL)

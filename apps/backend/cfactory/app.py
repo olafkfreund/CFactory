@@ -122,7 +122,7 @@ async def lifespan(_app: FastAPI):
         # cfactory.issue_import. Off unless CFACTORY_IMPORT_POLL is set.
         tasks.append(asyncio.create_task(poll_forever(get_cards_store(settings), settings)))
     if settings.registry_tenants:
-        tasks.append(asyncio.create_task(refresh_registry_forever(settings)))
+        tasks.append(asyncio.create_task(refresh_registry_forever(settings, cards.apply_registry)))
     progress_tasks = start_progress(get_progress_hub(), get_manager(), settings)
     try:
         yield

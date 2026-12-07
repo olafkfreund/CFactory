@@ -289,4 +289,4 @@ reached; the per-PR diff reviews are the backstop.
 
 ## Deviations
 
-None yet.
+Step A3: connections with a mount prefix are not reconciled (reported as unsupported_mount_prefix), because the existing clone and API URL builders drop or repeat the prefix (git_config.py:378); fixing them is CFactory#626.

@@ -60,6 +60,7 @@ from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from . import card_ops, git_config_ops, investigations, projects
+from .access import TENANT_ACCESS, CardAccess, card_access_dep
 from .api_deps import action_transport_dep, cards_store_dep
 from .audit import get_audit_store
 from .auth import COCKPIT, READ, WRITE, extract_key, get_keystore, secret_matches
@@ -1373,6 +1374,12 @@ def _tool_get_anomalies() -> dict[str, Any]:
 # Audit ``endpoint`` for a board mutation that arrived over MCP rather than REST,
 # so the trail records which surface an agent used.
 _MCP_ENDPOINT = "/mcp"
+_PROJECT_CATALOG_TOOLS = {
+    "cfactory_list_git_connections",
+    "cfactory_list_git_repositories",
+    "cfactory_list_projects",
+    "cfactory_resolve_project",
+}
 
 
 @dataclass(frozen=True)
@@ -1388,6 +1395,7 @@ class ToolContext:
     audit: card_ops.AuditContext
     transport: httpx.BaseTransport | None = None
     dev_open: bool = False
+    access: CardAccess = TENANT_ACCESS
 
 
 def _tool_card_sync_state(_args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1520,7 +1528,7 @@ def _tool_git_capabilities(_args: dict[str, Any], _ctx: ToolContext) -> Any:
 
 
 def _tool_list_git_connections(_args: dict[str, Any], ctx: ToolContext) -> Any:
-    return git_config_ops.list_git_connections(ctx.cards)
+    return git_config_ops.list_git_connections(ctx.cards, access=ctx.access)
 
 
 def _tool_create_git_connection(args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1569,16 +1577,18 @@ def _tool_delete_git_install(args: dict[str, Any], ctx: ToolContext) -> Any:
 def _tool_list_git_repositories(args: dict[str, Any], ctx: ToolContext) -> Any:
     raw = args.get("connection_id")
     return git_config_ops.list_git_repositories(
-        ctx.cards, _connection_id(args) if raw is not None else None
+        ctx.cards, _connection_id(args) if raw is not None else None, access=ctx.access
     )
 
 
 def _tool_list_projects(_args: dict[str, Any], ctx: ToolContext) -> Any:
-    return projects.list_projects(ctx.cards)
+    return projects.list_projects(ctx.cards, ctx.access, settings=get_settings())
 
 
 def _tool_resolve_project(args: dict[str, Any], ctx: ToolContext) -> Any:
-    return projects.resolve_project(ctx.cards, str(args.get("ref") or ""))
+    return projects.resolve_project(
+        ctx.cards, str(args.get("ref") or ""), ctx.access, settings=get_settings()
+    )
 
 
 def _tool_create_git_repository(args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1817,6 +1827,7 @@ _TOOL_ERRORS: tuple[tuple[type[Exception], Callable[[Any], dict[str, Any]]], ...
     ),
     (InvestigationCardError, lambda exc: {"error": str(exc), "reason": exc.reason}),
     (CardNotFoundError, lambda exc: {"error": f"no card {exc.args[0]!r}"}),
+    (card_ops.TargetLockedError, lambda exc: {"error": str(exc)}),
     (DuplicateCardKeyError, lambda exc: {"error": f"card already exists: {exc.args[0]!r}"}),
     (
         DuplicateIssueRefError,
@@ -1899,6 +1910,7 @@ def _tool_context(
     *,
     dev_open: bool = False,
     cards: CardStore | None = None,
+    access: CardAccess = TENANT_ACCESS,
 ) -> ToolContext:
     """Resolve the caller and the stores a board tool operates on.
 
@@ -1926,6 +1938,18 @@ def _tool_context(
         audit=card_ops.AuditContext(get_audit_store(), actor, endpoint=_MCP_ENDPOINT),
         transport=action_transport_dep(),
         dev_open=dev_open,
+        access=access,
+    )
+
+
+def _catalog_access(request: Request) -> CardAccess:
+    return card_access_dep(
+        keystore=get_keystore(),
+        transport=action_transport_dep(),
+        authorization=request.headers.get("authorization"),
+        x_api_key=request.headers.get("x-api-key"),
+        x_forwarded_id_token=request.headers.get("x-forwarded-id-token"),
+        x_tenant_id=request.headers.get("x-tenant-id"),
     )
 
 
@@ -2016,12 +2040,16 @@ async def mcp_endpoint(request: Request) -> Response:  # noqa: PLR0911
                 _result({"content": [{"type": "text", "text": json.dumps(payload)}]}, rpc_id)
             )
         _require_tool_scope(tool_name, granted)
+        catalog_read = tool_name in _PROJECT_CATALOG_TOOLS
+        access = (
+            await run_in_threadpool(_catalog_access, request) if catalog_read else TENANT_ACCESS
+        )
         try:
             cards_override = (
                 _notes_publication_cards(request) if tool_name in _NOTES_PUBLICATION_NAMES else None
             )
-            ctx = _tool_context(request, dev_open=dev_open, cards=cards_override)
-            if tool_name in _INVESTIGATION_NAMES or tool_name in _NOTES_PUBLICATION_NAMES:
+            ctx = _tool_context(request, dev_open=dev_open, cards=cards_override, access=access)
+            if catalog_read or tool_name in _INVESTIGATION_NAMES | _NOTES_PUBLICATION_NAMES:
                 payload = await run_in_threadpool(_dispatch_tool, tool_name, arguments, ctx)
             else:
                 payload = _dispatch_tool(tool_name, arguments, ctx)

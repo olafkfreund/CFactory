@@ -17,6 +17,7 @@ The three properties that carry weight, each with a test named for it:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -32,7 +33,7 @@ from cfactory.card_intake import maybe_dispatch
 from cfactory.card_ops import AuditContext, StageRefusedError
 from cfactory.cards import CardCreate, CardStore, DuplicateIssueRefError
 from cfactory.config import Settings
-from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
+from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate, GitRepositoryUpdate
 from cfactory.issue_import import import_issues
 from fastapi.testclient import TestClient
 from runners.github.providers.gitlab_provider import GitLabProvider
@@ -806,3 +807,29 @@ def test_import_works_on_gitlab_through_the_same_protocol(cards, monkeypatch):
     # And it is still idempotent on a host whose payloads look nothing alike.
     assert _import(cards, host, full=True)["imported"] == 0
     assert len(cards.list()) == 2
+
+
+@pytest.mark.parametrize("all_disabled", [True, False])
+def test_poll_only_imports_enabled_repositories(cards, monkeypatch, all_disabled):
+    connection = cards.create_connection(GitConnectionCreate(provider="github"))
+    disabled = cards.create_repository(connection.id, GitRepositoryCreate(project="acme/disabled"))
+    enabled = cards.create_repository(connection.id, GitRepositoryCreate(project="acme/enabled"))
+    cards.update_repository(disabled.id, GitRepositoryUpdate(import_enabled=False))
+    if all_disabled:
+        cards.update_repository(enabled.id, GitRepositoryUpdate(import_enabled=False))
+    polled = []
+
+    def record(_store, *, repository_id, **_kwargs):
+        polled.append(repository_id)
+        return {"ok": True}
+
+    monkeypatch.setattr(issue_import, "import_issues", record)
+    asyncio.run(
+        issue_import.poll_once(
+            cards,
+            Settings(github_repo="acme/env-fallback", import_poll_gap_seconds=0),
+            backoff=issue_import.PollBackoff(),
+            lease_seconds=0,
+        )
+    )
+    assert polled == ([] if all_disabled else [enabled.id])

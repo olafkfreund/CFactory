@@ -29,7 +29,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, SecretStr
 
 from . import git_config_ops
-from .access import org_admin_dep
+from .access import CardAccess, card_access_dep, org_admin_dep
 from .api_deps import action_transport_dep, audit_dep, cards_store_dep
 from .audit import AuditStore
 from .auth import require_scope
@@ -292,6 +292,7 @@ def list_git_connections(
     _tenant: Annotated[str, Depends(tenant_dep)],
     store: Annotated[CardStore, Depends(cards_store_dep)],
     _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> dict[str, object]:
     """Every git connection this tenant has, each with its repositories.
 
@@ -312,7 +313,7 @@ def list_git_connections(
     Never 404s and never empty-errors: a tenant that has configured nothing gets
     an empty list.
     """
-    return git_config_ops.list_git_connections(store)
+    return git_config_ops.list_git_connections(store, access=access)
 
 
 @router.post("/api/tenants/{tenant}/git-connections", dependencies=[Depends(org_admin_dep)])
@@ -613,6 +614,7 @@ def list_git_repositories(
     _tenant: Annotated[str, Depends(tenant_dep)],
     store: Annotated[CardStore, Depends(cards_store_dep)],
     _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
     connection_id: int | None = None,
 ) -> dict[str, object]:
     """This tenant's repositories as a flat list, newest connection last.
@@ -620,7 +622,7 @@ def list_git_repositories(
     Pass `connection_id` for just one connection's. `is_default` marks the one a
     card that names no repository resolves to.
     """
-    return git_config_ops.list_git_repositories(store, connection_id)
+    return git_config_ops.list_git_repositories(store, connection_id, access=access)
 
 
 @router.post(
@@ -676,7 +678,7 @@ def update_git_repository(
     _scope: Annotated[str | None, Depends(require_scope("write"))],
     actor: Annotated[str, Depends(identity_dep)],
 ) -> dict[str, object]:
-    """Change a repository's projects, AIFactory project or labels.
+    """Change a repository's projects, labels or automatic issue import.
 
     A patch: only the fields sent are applied, and sending `null` for
     `intake_project`, `work_item_project` or `aifactory_project_id` clears it.

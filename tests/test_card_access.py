@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 import pytest
@@ -470,17 +470,29 @@ _CARD_ROUTES = [
 ]
 
 
+def _mounted(app: Any) -> dict[tuple[str, str], tuple[str, ...]]:
+    """(METHOD, path) -> tags, from the OpenAPI document.
+
+    FastAPI 0.16x includes routers lazily, so ``app.routes`` no longer lists
+    them; the schema is the public, version-independent route list.
+    """
+    return {
+        (method.upper(), path): tuple(op.get("tags", ()))
+        for path, item in app.openapi()["paths"].items()
+        for method, op in item.items()
+        if method in {"get", "post", "put", "patch", "delete"}
+    }
+
+
 def test_route_sweep_matches_invisible_and_missing(board):
     hidden = board("hidden")
     missing = board("missing", seed=False)
     mounted = {
-        (method, route.path)
-        for route in hidden.client.app.routes
-        if hasattr(route, "methods")
-        and route.path.startswith(
+        key
+        for key in _mounted(hidden.client.app)
+        if key[1].startswith(
             ("/api/cards", "/api/investigations/cards", "/api/tenants/{tenant}/projects")
         )
-        for method in route.methods
     }
     assert mounted == {(method, path) for method, path, _ in _CARD_ROUTES}
     headers = _person("outsider")
@@ -556,9 +568,11 @@ def test_card_roles_and_explicit_project_assignment(board):
     assert assigned.status_code == 200 and assigned.json()["project_id"] == "private"
     assert assigned.json()["issue_ref"] == "acme/managed#1"
     assert env.client.get("/api/cards/managed", headers=headers).status_code == 404
-    assert env.client.delete("/api/cards/editable", headers=headers).status_code == 403
+    refused = env.client.delete("/api/cards/editable", headers=headers)
+    assert refused.status_code == 403
     env.store.create(CardCreate(card_key="to-delete", title="t"), project_id="managed")
-    assert env.client.delete("/api/cards/to-delete", headers=headers).status_code == 200
+    deleted = env.client.delete("/api/cards/to-delete", headers=headers)
+    assert deleted.status_code == 200
     visible = env.client.get("/api/tenants/default/projects", headers=headers).json()
     assert {project["id"] for project in visible} == {"visible", "editable", "managed", "alternate"}
     assert env.other_requests == []
@@ -714,10 +728,9 @@ def test_cockpit_cannot_get_credentials_or_use_legacy_mcp(board):
 def test_git_and_service_mutations_require_org_admin_in_grants_mode(board):
     env = board("settings")
     mutators = {
-        (method, route.path)
-        for route in env.client.app.routes
-        if hasattr(route, "methods") and "git-config" in getattr(route, "tags", ())
-        for method in route.methods - {"GET"}
+        key
+        for key, tags in _mounted(env.client.app).items()
+        if "git-config" in tags and key[0] != "GET"
     }
     assert len(mutators) == 16
     for method, path in sorted(mutators):

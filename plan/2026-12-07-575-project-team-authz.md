@@ -234,3 +234,10 @@ Step 4: Git configuration and service endpoint mutations require org admin in gr
   only in grants mode, so tenant-wide callers keep assigning projects as
   before (review P3-3). Git-config reads still list every repository
   (review P3-1): moved to the follow-up issue with the D5 surfaces.
+- CI on PR #624 (manager): the route sweep and git-config tests read the
+  route list from the OpenAPI document, because FastAPI 0.16x (CI) includes
+  routers lazily and `app.routes` no longer lists them; a typed partial card
+  in `card_ops.create_card` for the mypy ratchet; no side effects inside
+  asserts (CodeQL). `card.project_id` lands in the hub contract first
+  (Factory#4008), then `planning-card-conformance.yml`'s `HUB_PIN_SHA` moves
+  to that commit.

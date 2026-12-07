@@ -400,11 +400,13 @@ def create_card(  # noqa: PLR0913 — independent authorization and operation in
     access.require_project(project_id, "member")
     store = _checked_git(store, access)
     if access.mode == "grants" and (data.issue_ref or data.status == "ready"):
-        store.git_target_for_card(
-            Card.model_construct(
-                repository_id=data.repository_id, issue_ref=data.issue_ref, project_id=project_id
-            )
-        )
+        # A partial card: only the fields target resolution reads.
+        target_fields: dict[str, Any] = {
+            "repository_id": data.repository_id,
+            "issue_ref": data.issue_ref,
+            "project_id": project_id,
+        }
+        store.git_target_for_card(Card.model_construct(**target_fields))
     card = store.create(data, project_id=project_id)
     _record(ctx, kind="create_card", card_key=card.card_key, status_code=int(HTTPStatus.CREATED))
     if access.mode == "grants" and not (card.issue_ref or card.status == "ready"):

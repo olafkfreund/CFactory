@@ -66,6 +66,7 @@ MERGE_ENDPOINT = "/api/tasks/{task_id}/worktree/merge"
 APPLY_CORRECTION_ENDPOINT = "/api/tasks/{task_id}/apply-correction"
 RECOVER_ENDPOINT = "/api/tasks/{task_id}/recover"
 DELETE_TASK_ENDPOINT = "/api/tasks/{task_id}"
+STOP_TASK_ENDPOINT = "/api/tasks/{task_id}/stop"
 
 # PFactory plan-stage actions operate on plan *sessions* by bare session_id, NOT
 # the generic /api/tasks/{task_id} surface (PFactory only accepts that as the
@@ -87,6 +88,9 @@ ActionKind = Literal[
     # cfactory.card_intake, not by a propose_* tool — the "proposal" is the human
     # moving the card to the ready column, so it has no entry in PROPOSERS.
     "dispatch_card",
+    # #584: stop one exact stage attempt. Built by cfactory.card_intake.stop_stage
+    # after the stop is reserved on the card; it has no entry in PROPOSERS either.
+    "stop_stage",
 ]
 
 

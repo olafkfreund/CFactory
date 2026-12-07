@@ -120,6 +120,8 @@ def test_initialize_and_tools_list(mcp_client):
         "cfactory_code_card",
         "cfactory_test_card",
         "cfactory_run_card",
+        "cfactory_stop_card_stage",
+        "cfactory_get_card_stage_run",
         "cfactory_delete_card",
         # Tenant git configuration (RFC-0020 §3.3) — the twins of
         # GET/PUT /api/tenants/{tenant}/git-config and its :verify.
@@ -149,6 +151,8 @@ def test_initialize_and_tools_list(mcp_client):
         "cfactory_start_git_install",
         "cfactory_delete_git_install",
         "cfactory_list_git_repositories",
+        "cfactory_list_projects",
+        "cfactory_resolve_project",
         "cfactory_create_git_repository",
         "cfactory_update_git_repository",
         "cfactory_delete_git_repository",

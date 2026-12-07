@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 # contract (input/output/total tokens + cost + model) is defined once fleet-wide
 # instead of re-declared per service. The JSON shape is unchanged (see the
 # behaviour tests in tests/test_factory_contracts_consumption.py).
-from ._contracts.factory_contracts import Usage as _SharedUsage
+from ._contracts.factory_contracts import RuntimeEntry, Usage as _SharedUsage
 
 
 @overload
@@ -240,6 +240,8 @@ class CompletionEvent(BaseModel):
     time: datetime | None = None
     updated_at: datetime | None = None
     usage: TokenUsage | None = None
+    runtime: list[RuntimeEntry] = Field(default_factory=list, max_length=32, strict=True)
+    source_sha: str | None = None
     # v1.3 live per-worker sub-event. The SAME ``worker`` payload carries two
     # event kinds, distinguished by ``phase``:
     #  - ``phase:"worker"``        terminal per-worker record → upserts the

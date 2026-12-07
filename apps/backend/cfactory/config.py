@@ -8,13 +8,24 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import warnings
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Any, Literal, Self
+from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import (
+    AliasChoices,
+    Field,
+    PrivateAttr,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
+from pydantic.fields import FieldInfo
+from pydantic_settings import BaseSettings, NoDecode, PydanticBaseSettingsSource, SettingsConfigDict
 
 from .error_ref import InputRejectedError
 
@@ -26,6 +37,54 @@ logger = logging.getLogger(__name__)
 # CFACTORY_AUDIT_HMAC_SECRET. See check_audit_secret() below (#81).
 DEV_AUDIT_HMAC_SECRET = "dev-insecure-audit-hmac-secret-change-me"  # noqa: S105 — the dev default itself, see above
 
+# The single implicit tenant in local/single-tenant mode (#172).
+DEFAULT_TENANT = "default"
+_GRANTS_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
+_GRANTS_KEY = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+
+
+def _parse_grants_bindings(raw: SecretStr) -> dict[str, tuple[str, SecretStr]] | None:
+    entries = raw.get_secret_value().strip()
+    bindings: dict[str, tuple[str, SecretStr]] = {}
+    if not entries:
+        return bindings
+    for entry in entries.split(","):
+        head, colon, key = entry.partition(":")
+        tenant, equals, org_id = head.partition("=")
+        if not equals:
+            tenant, org_id = DEFAULT_TENANT, tenant
+        tenant, org_id, key = tenant.strip(), org_id.strip(), key.strip()
+        if (
+            not colon
+            or not _GRANTS_ID.fullmatch(tenant)
+            or not _GRANTS_ID.fullmatch(org_id)
+            or not _GRANTS_KEY.fullmatch(key)
+            or tenant in bindings
+        ):
+            return None
+        bindings[tenant] = (org_id, SecretStr(key))
+    return bindings
+
+
+@lru_cache(maxsize=1024)
+def warn_unbound_grants_tenant(tenant: str) -> None:
+    logger.warning("Project authorization has no grants binding for tenant %r", tenant)
+
+
+class _GrantsExcludedSource(PydanticBaseSettingsSource):
+    def __init__(self, source: PydanticBaseSettingsSource) -> None:
+        super().__init__(source.settings_cls)
+        self.source = source
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        return self.source.get_field_value(field, field_name)
+
+    def __call__(self) -> dict[str, Any]:
+        values = self.source()
+        values.pop("aifactory_grants_url", None)
+        values.pop("aifactory_grants", None)
+        return values
+
 
 class Settings(BaseSettings):
     """Deployment configuration, including every secret the cockpit holds.
@@ -36,7 +95,7 @@ class Settings(BaseSettings):
     in the traceback frame of anything that reads configuration, which put nine
     live secrets one unhandled exception away from the log sink.
 
-    ``repr=False`` rather than ``SecretStr`` here, deliberately. Settings values
+    Most credentials use ``repr=False`` rather than ``SecretStr``. These values
     are interpolated directly — ``f"Bearer {token}"`` (from ``token_for``) in
     :mod:`cfactory.actions` and :mod:`cfactory.upstream_ws` — and under
     ``SecretStr`` that line still compiles while silently sending
@@ -44,13 +103,30 @@ class Settings(BaseSettings):
     is a broken auth path, not a secure one. ``repr=False`` loses nothing that
     ``SecretStr`` would gain, because no Settings instance is ever
     ``model_dump()``-ed. Request models, whose secret is read at exactly one call
-    site where a miss fails loudly, use ``SecretStr`` instead — see
-    :class:`cfactory.routes_git_config.GitCredentialUpdate`.
+    site where a miss fails loudly, use ``SecretStr`` — see
+    :class:`cfactory.routes_git_config.GitCredentialUpdate`. Grants bindings also
+    use ``SecretStr`` so parsed keys stay masked until the grants client sends them.
     """
 
     model_config = SettingsConfigDict(
         env_prefix="CFACTORY_", env_file=".env", extra="ignore", populate_by_name=True
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],  # noqa: ARG003 — BaseSettings hook signature
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (
+            init_settings,
+            env_settings,
+            _GrantsExcludedSource(dotenv_settings),
+            _GrantsExcludedSource(file_secret_settings),
+        )
 
     # Server
     backend_port: int = 3111
@@ -99,6 +175,10 @@ class Settings(BaseSettings):
     aifactory_org_tokens: str | None = Field(default=None, repr=False)
     pfactory_org_tokens: str | None = Field(default=None, repr=False)
     tfactory_org_tokens: str | None = Field(default=None, repr=False)
+
+    aifactory_grants: SecretStr = Field(default=SecretStr(""), repr=False, frozen=True)
+    aifactory_grants_url: str = Field(default="", frozen=True)
+    _grants_bindings: dict[str, tuple[str, SecretStr]] = PrivateAttr(default_factory=dict)
 
     # ── DEPRECATED: a one-release SEED, not configuration (RFC-0020 §3.3) ────
     # AIFactory project a dispatched planning card is built in (RFC-0019 §3.2).
@@ -221,6 +301,86 @@ class Settings(BaseSettings):
     # "on": everything; "drain": no new cards or runs, but lease, stop and reads
     # keep working so a rollback can wait for live runs to finish.
     investigations: Literal["off", "on", "drain"] = "off"
+
+    # Standup notes publication (#601). Unset hides and disables the MCP tools.
+    notes_publication_tenant: str | None = None
+    notes_publication_public_allowlist: Annotated[dict[str, list[int]], NoDecode] = Field(
+        default_factory=dict
+    )
+    # Omitted preserves private publication. An explicit empty map denies it.
+    notes_publication_private_allowlist: Annotated[dict[str, list[int]] | None, NoDecode] = Field(
+        default=None, validate_default=False
+    )
+    notes_publication_github_token_file: Path | None = None
+
+    @field_validator("notes_publication_github_token_file")
+    @classmethod
+    def _validate_notes_publication_github_token_file(
+        cls, path: Path | None, info: ValidationInfo
+    ) -> Path | None:
+        if path is None:
+            return None
+        if not path.is_absolute() or "\0" in str(path):
+            raise ValueError("notes publication GitHub token file must be an absolute path")
+        private = info.data.get("notes_publication_private_allowlist")
+        if (
+            not info.data.get("notes_publication_tenant")
+            or info.data.get("notes_publication_public_allowlist") != {}
+            or not private
+            or len(private) != 1
+            or any(len(ids) != 1 or ids[0] >= 2**63 for ids in private.values())
+        ):
+            raise ValueError(
+                "notes publication GitHub token file requires a pinned tenant, "
+                "one private project and repository ID, and an empty public allowlist"
+            )
+        return path
+
+    @field_validator("notes_publication_tenant", mode="before")
+    @classmethod
+    def _normalize_notes_publication_tenant(cls, v: object) -> str | None:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("CFACTORY_NOTES_PUBLICATION_TENANT must be a string")
+        cleaned = v.strip()
+        return cleaned or None
+
+    @field_validator(
+        "notes_publication_public_allowlist", "notes_publication_private_allowlist", mode="before"
+    )
+    @classmethod
+    def _validate_notes_publication_allowlist(
+        cls, v: object, info: ValidationInfo
+    ) -> dict[str, list[int]]:
+        if info.field_name == "notes_publication_public_allowlist" and (
+            v is None or (isinstance(v, str) and not v.strip())
+        ):
+            return {}
+        setting = f"CFACTORY_{info.field_name}".upper()
+        parsed: object
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v.strip())
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{setting} must be valid JSON") from exc
+        else:
+            parsed = v
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{setting} must be a JSON object")
+        out: dict[str, list[int]] = {}
+        for project_id, repo_ids in parsed.items():
+            if not isinstance(project_id, str) or not project_id.strip():
+                raise ValueError("allowlist project IDs must be non-empty strings")
+            if not isinstance(repo_ids, list):
+                raise ValueError("allowlist entries must be lists of positive integers")
+            cleaned_ids: list[int] = []
+            for repo_id in repo_ids:
+                if isinstance(repo_id, bool) or not isinstance(repo_id, int) or repo_id <= 0:
+                    raise ValueError("allowlist repository IDs must be positive integers")
+                cleaned_ids.append(repo_id)
+            out[project_id.strip()] = cleaned_ids
+        return out
 
     # WorkItem correlation store (set when Postgres is wired in #6).
     database_url: str | None = None
@@ -432,6 +592,53 @@ class Settings(BaseSettings):
     # duplicate or dangling entry is reported whatever is listed here.
     audit_acknowledged_forks: str = ""
 
+    @model_validator(mode="after")
+    def _validate_grants_config(self) -> Self:
+        bindings = _parse_grants_bindings(self.aifactory_grants)
+        if bindings is None:
+            raise RuntimeError(
+                "Invalid CFACTORY_AIFACTORY_GRANTS binding. "
+                "Use comma-separated tenant=org_id:key entries with unique tenants."
+            )
+        self._grants_bindings = bindings
+        if bindings:
+            self._validate_grants_url()
+        if self.oidc_issuer:
+            if bindings:
+                from .auth import COCKPIT, parse_api_keys  # noqa: PLC0415 — auth imports Settings
+
+                if not any(COCKPIT in scopes for scopes in parse_api_keys(self.api_keys).values()):
+                    raise RuntimeError(
+                        "OIDC grants require a CFACTORY_API_KEYS entry with the cockpit scope"
+                    )
+            if DEFAULT_TENANT not in bindings:
+                warn_unbound_grants_tenant(DEFAULT_TENANT)
+        return self
+
+    def _validate_grants_url(self) -> None:
+        url = self.aifactory_grants_url
+        try:
+            parsed = urlsplit(url)
+            valid = (
+                parsed.scheme in {"http", "https"}
+                and bool(parsed.hostname)
+                and parsed.username is None
+                and not parsed.query
+                and not parsed.fragment
+                and not any(c.isspace() or not c.isprintable() or c == "\\" for c in url)
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise RuntimeError(
+                "CFACTORY_AIFACTORY_GRANTS_URL must be an HTTP(S) base URL "
+                "when grants are configured"
+            )
+
+    def grants_binding(self, tenant: str) -> tuple[str, SecretStr] | None:
+        """Return the AIFactory org and grants key bound to this tenant."""
+        return self._grants_bindings.get(tenant)
+
     def token_for(self, service: str) -> str | None:
         """Bearer token for ``service``: its own key, else the shared upstream one."""
         own = {
@@ -484,12 +691,6 @@ class Settings(BaseSettings):
             "aifactory": to_ws(self.aifactory_api_url),
             "tfactory": to_ws(self.tfactory_api_url),
         }
-
-
-# The single implicit tenant in local/single-tenant mode (#172). Existing rows
-# are backfilled to this value, and writers without a request context (poll
-# loops, WS subscribers) stamp it.
-DEFAULT_TENANT = "default"
 
 
 def resolve_tenant(x_tenant_id: str | None = None, settings: Settings | None = None) -> str:

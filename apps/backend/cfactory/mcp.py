@@ -59,19 +59,20 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import card_ops, git_config_ops, investigations
+from . import card_ops, git_config_ops, investigations, projects
 from .api_deps import action_transport_dep, cards_store_dep
 from .audit import get_audit_store
-from .auth import READ, WRITE, extract_key, get_keystore, secret_matches
+from .auth import COCKPIT, READ, WRITE, extract_key, get_keystore, secret_matches
 from .capabilities import capability_matrix
 from .card_intake import InvestigationCardError
-from .card_ops import CardNotFoundError, StageRefusedError
+from .card_ops import CardNotFoundError, StageRefusedError, UnknownStageError
 from .cards import (
     CardCreate,
     CardStore,
     CardUpdate,
     DuplicateCardKeyError,
     DuplicateIssueRefError,
+    get_cards_store,
 )
 from .config import get_settings
 from .copilot.anomalies import detect_anomalies
@@ -87,6 +88,7 @@ from .git_connections import (
     GitResourceNotFoundError,
 )
 from .git_install import InstallError
+from .notes_publication import NotesPublicationService
 from .routes_investigations import CreateInvestigationCard, DispatchInvestigation
 from .store import get_store
 
@@ -165,6 +167,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
 # ---------------------------------------------------------------------------
 
 _CARD_KEY_PROP = {"type": "string", "description": "Stable card id, e.g. 'FCT-42'."}
+# The identity of one stage attempt (#584), declared once for the two run tools.
+_RUN_REPOSITORY_PROP = {
+    "type": ["integer", "null"],
+    "description": "The repository_id recorded on the attempt (null when it has none).",
+}
+_RUN_STAGE_PROP = {"type": "string", "enum": ["plan", "code", "test"]}
+_RUN_ID_PROP = {"type": "string", "description": "The attempt's run_id from stage_runs."}
 
 # The two ids the phase-8 git surface addresses, declared once so every tool
 # describes them the same way (RFC-0020 §3.3).
@@ -431,6 +440,50 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "required": ["card_key"],
             "properties": {"card_key": _CARD_KEY_PROP},
+        },
+    },
+    {
+        "name": "cfactory_stop_card_stage",
+        "description": (
+            "Stop exactly ONE attempt of one stage of a card, named by its full identity: "
+            "repository_id, card_key, stage, run_id and expected_revision must all match "
+            "the attempt as stored (read them with cfactory_get_card_stage_run or off the "
+            "card's stage_runs). A stale identity stops nothing: the answer is outcome "
+            "'refused' with a reason (run_not_found, revision_mismatch, already_terminal, "
+            "stop_in_progress, not_stoppable). Otherwise outcome is 'stopped', or "
+            "'stop_accepted' when the upstream has not confirmed the stop (see reason)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["repository_id", "card_key", "stage", "run_id", "expected_revision"],
+            "properties": {
+                "repository_id": _RUN_REPOSITORY_PROP,
+                "card_key": _CARD_KEY_PROP,
+                "stage": _RUN_STAGE_PROP,
+                "run_id": _RUN_ID_PROP,
+                "expected_revision": {
+                    "type": "integer",
+                    "description": "The attempt's revision as last read.",
+                },
+            },
+        },
+    },
+    {
+        "name": "cfactory_get_card_stage_run",
+        "description": (
+            "Read one attempt of one stage of a card by its identity: the current attempt "
+            "or one kept in the stage's history ('current' says which). Returns its "
+            "revision, status, service, dispatched_at and detail."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["repository_id", "card_key", "stage", "run_id"],
+            "properties": {
+                "repository_id": _RUN_REPOSITORY_PROP,
+                "card_key": _CARD_KEY_PROP,
+                "stage": _RUN_STAGE_PROP,
+                "run_id": _RUN_ID_PROP,
+            },
         },
     },
     {
@@ -833,6 +886,20 @@ BOARD_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "cfactory_list_projects",
+        "description": "List this tenant's derived projects and canonical slugs.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "cfactory_resolve_project",
+        "description": "Resolve a project by canonical slug, id, or alias within this tenant.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref"],
+            "properties": {"ref": {"type": "string"}},
+        },
+    },
+    {
         "name": "cfactory_create_git_repository",
         "description": (
             "Add a repository to one of this tenant's connections: the project the board syncs "
@@ -1038,6 +1105,69 @@ INVESTIGATION_TOOLS: list[dict[str, Any]] = [
 MCP_TOOLS += INVESTIGATION_TOOLS
 _INVESTIGATION_NAMES = {tool["name"] for tool in INVESTIGATION_TOOLS}
 
+NOTES_READ = "notes_read"
+NOTES_WRITE = "notes_write"
+_NOTES_PUBLICATION_WRITES = {"cfactory_publish_notes_pr"}
+NOTES_PUBLICATION_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "cfactory_notes_publication_destination",
+        "description": "Resolve the authorized GitHub destination for standup notes publication.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "repository_id"],
+            "properties": {
+                "project_id": {"type": "string", "minLength": 1},
+                "repository_id": {"type": "integer", "minimum": 1},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cfactory_publish_notes_pr",
+        "description": "Publish approved standup notes to a GitHub pull request.",
+        "inputSchema": {
+            "type": "object",
+            "required": [
+                "operation_id",
+                "project_id",
+                "repository_id",
+                "repository_url",
+                "github_repository_id",
+                "visibility",
+                "path",
+                "content",
+                "content_sha256",
+            ],
+            "properties": {
+                "operation_id": {"type": "string", "minLength": 1},
+                "project_id": {"type": "string", "minLength": 1},
+                "repository_id": {"type": "integer", "minimum": 1},
+                "repository_url": {"type": "string", "minLength": 1},
+                "github_repository_id": {"type": "integer", "minimum": 1},
+                "visibility": {"type": "string", "enum": ["private", "public"]},
+                "path": {"type": "string", "minLength": 1},
+                "content": {"type": "string"},
+                "content_sha256": {"type": "string", "minLength": 1},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cfactory_notes_publication_status",
+        "description": "Read the status of a standup notes publication operation.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["operation_id"],
+            "properties": {
+                "operation_id": {"type": "string", "minLength": 1},
+            },
+            "additionalProperties": False,
+        },
+    },
+]
+MCP_TOOLS += NOTES_PUBLICATION_TOOLS
+_NOTES_PUBLICATION_NAMES = {tool["name"] for tool in NOTES_PUBLICATION_TOOLS}
+
 
 # The scope each tool requires. Kept beside the catalog rather than inside the
 # tool dicts so ``tools/list`` stays byte-for-byte the MCP shape clients already
@@ -1064,6 +1194,10 @@ TOOL_SCOPES: dict[str, str] = {
     "cfactory_code_card": WRITE,
     "cfactory_test_card": WRITE,
     "cfactory_run_card": WRITE,
+    # #584: the stop relays a write upstream; the read exposes nothing a card read
+    # does not.
+    "cfactory_stop_card_stage": WRITE,
+    "cfactory_get_card_stage_run": READ,
     "cfactory_delete_card": WRITE,
     # Tenant git configuration (RFC-0020 §3.3). Verify is a WRITE: it makes an
     # authenticated call to somebody's git host and records the result.
@@ -1095,11 +1229,17 @@ TOOL_SCOPES: dict[str, str] = {
     "cfactory_start_git_install": WRITE,
     "cfactory_delete_git_install": WRITE,
     "cfactory_list_git_repositories": READ,
+    "cfactory_list_projects": READ,
+    "cfactory_resolve_project": READ,
     "cfactory_create_git_repository": WRITE,
     "cfactory_update_git_repository": WRITE,
     "cfactory_delete_git_repository": WRITE,
     "cfactory_set_default_git_repository": WRITE,
     **{name: WRITE if name in _INVESTIGATION_WRITES else READ for name in _INVESTIGATION_NAMES},
+    **{
+        name: NOTES_WRITE if name in _NOTES_PUBLICATION_WRITES else NOTES_READ
+        for name in _NOTES_PUBLICATION_NAMES
+    },
 }
 
 
@@ -1118,6 +1258,10 @@ def _authenticate(request: Request) -> tuple[frozenset[str], bool]:
     """
     settings = get_settings()
     token = extract_key(request.headers.get("authorization"), request.headers.get("x-api-key"))
+    keystore = get_keystore()
+    scopes = keystore.scopes_for(token)
+    if settings.oidc_issuer and scopes is not None and COCKPIT in scopes:
+        raise HTTPException(status_code=403, detail="Cockpit keys cannot access MCP")
 
     # 1. Legacy full-scope bearer — count every match before checking scoped keys.
     if settings.mcp_secret and secret_matches(token, settings.mcp_secret):
@@ -1140,11 +1284,8 @@ def _authenticate(request: Request) -> tuple[frozenset[str], bool]:
         )
 
     # 2. Scoped API keys — the same keystore that gates /api and /connect.
-    keystore = get_keystore()
-    if keystore.configured:
-        scopes = keystore.scopes_for(token)
-        if scopes is not None:
-            return frozenset(scopes), False
+    if scopes is not None:
+        return frozenset(scopes), False
 
     # 3. Nothing matched. If something IS configured this is a bad token;
     #    if nothing is configured it is an unconfigured server (deny, not open).
@@ -1272,7 +1413,14 @@ def _tool_card_comments(args: dict[str, Any], ctx: ToolContext) -> Any:
 
 
 def _tool_create_card(args: dict[str, Any], ctx: ToolContext) -> Any:
-    card = card_ops.create_card(ctx.cards, ctx.audit, CardCreate(**args), transport=ctx.transport)
+    data = CardCreate(**args)
+    card = card_ops.create_card(
+        ctx.cards,
+        ctx.audit,
+        data,
+        project_id=ctx.cards.project_id_for_card_create(data),
+        transport=ctx.transport,
+    )
     return card.model_dump(mode="json")
 
 
@@ -1425,6 +1573,14 @@ def _tool_list_git_repositories(args: dict[str, Any], ctx: ToolContext) -> Any:
     )
 
 
+def _tool_list_projects(_args: dict[str, Any], ctx: ToolContext) -> Any:
+    return projects.list_projects(ctx.cards)
+
+
+def _tool_resolve_project(args: dict[str, Any], ctx: ToolContext) -> Any:
+    return projects.resolve_project(ctx.cards, str(args.get("ref") or ""))
+
+
 def _tool_create_git_repository(args: dict[str, Any], ctx: ToolContext) -> Any:
     fields = {k: v for k, v in args.items() if k != "connection_id"}
     return git_config_ops.create_git_repository(
@@ -1466,6 +1622,33 @@ def _tool_stage_card(stage: str) -> Callable[[dict[str, Any], ToolContext], Any]
         )
 
     return handler
+
+
+def _tool_stop_card_stage(args: dict[str, Any], ctx: ToolContext) -> Any:
+    # Raw argument values on purpose: the shared type-strict identity check in
+    # card_intake decides, so MCP and REST cannot disagree about what matches.
+    # A missing repository_id is "" (matches nothing), never null: null is itself a
+    # valid identity, and an omitted argument must not stand in for it.
+    return card_ops.stop_card_stage(
+        ctx.cards,
+        ctx.audit,
+        args.get("card_key", ""),
+        repository_id=args.get("repository_id", ""),
+        stage=args.get("stage"),
+        run_id=args.get("run_id"),
+        expected_revision=args.get("expected_revision"),
+        transport=ctx.transport,
+    )
+
+
+def _tool_get_card_stage_run(args: dict[str, Any], ctx: ToolContext) -> Any:
+    return card_ops.get_card_stage_run(
+        ctx.cards,
+        args.get("card_key", ""),
+        repository_id=args.get("repository_id", ""),
+        stage=args.get("stage"),
+        run_id=args.get("run_id"),
+    )
 
 
 def _tool_investigation(name: str, args: dict[str, Any], ctx: ToolContext) -> Any:  # noqa: PLR0911, PLR0912
@@ -1527,6 +1710,38 @@ def _tool_investigation(name: str, args: dict[str, Any], ctx: ToolContext) -> An
     return investigations.stop(ctx.cards, ctx.audit, settings, key, run_id, ctx.transport)
 
 
+def _tool_notes_publication(name: str, arguments: Any, ctx: ToolContext) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        if name == "cfactory_notes_publication_status":
+            return {"outcome": "unconfirmed"}
+        if name == "cfactory_notes_publication_destination":
+            return {"error": "invalid arguments"}
+        return {"outcome": "refused", "error": "invalid arguments"}
+    settings = get_settings()
+    try:
+        service = NotesPublicationService(
+            ctx.cards,
+            ctx.audit,
+            settings.notes_publication_public_allowlist,
+            transport=ctx.transport,
+            private_allowlist=settings.notes_publication_private_allowlist,
+            github_token_file=settings.notes_publication_github_token_file,
+        )
+        if name == "cfactory_notes_publication_destination":
+            result = service.destination(arguments)
+        elif name == "cfactory_publish_notes_pr":
+            result = service.publish(arguments)
+        else:
+            result = service.status(arguments)
+        if isinstance(result, dict):
+            return result
+    except Exception:  # noqa: BLE001 — provider failures may follow a remote write.
+        logger.warning("[cfactory-mcp] notes publication failed tool=%s", name)
+    if name == "cfactory_notes_publication_destination":
+        return {"error": "notes publication unavailable"}
+    return {"outcome": "unconfirmed"}
+
+
 _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "cfactory_list_workitems": lambda _a, _c: _tool_list_workitems(),
     "cfactory_get_workitem": lambda args, _c: _tool_get_workitem(args.get("correlation_key", "")),
@@ -1547,6 +1762,8 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "cfactory_code_card": _tool_stage_card("code"),
     "cfactory_test_card": _tool_stage_card("test"),
     "cfactory_run_card": _tool_stage_card(""),
+    "cfactory_stop_card_stage": _tool_stop_card_stage,
+    "cfactory_get_card_stage_run": _tool_get_card_stage_run,
     "cfactory_delete_card": _tool_delete_card,
     "cfactory_get_git_config": _tool_get_git_config,
     "cfactory_set_git_config": _tool_set_git_config,
@@ -1564,6 +1781,8 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "cfactory_start_git_install": _tool_start_git_install,
     "cfactory_delete_git_install": _tool_delete_git_install,
     "cfactory_list_git_repositories": _tool_list_git_repositories,
+    "cfactory_list_projects": _tool_list_projects,
+    "cfactory_resolve_project": _tool_resolve_project,
     "cfactory_create_git_repository": _tool_create_git_repository,
     "cfactory_update_git_repository": _tool_update_git_repository,
     "cfactory_delete_git_repository": _tool_delete_git_repository,
@@ -1573,6 +1792,12 @@ _TOOL_HANDLERS.update(
     {
         name: (lambda args, ctx, name=name: _tool_investigation(name, args, ctx))
         for name in _INVESTIGATION_NAMES
+    }
+)
+_TOOL_HANDLERS.update(
+    {
+        name: (lambda args, ctx, name=name: _tool_notes_publication(name, args, ctx))
+        for name in _NOTES_PUBLICATION_NAMES
     }
 )
 
@@ -1600,6 +1825,8 @@ _TOOL_ERRORS: tuple[tuple[type[Exception], Callable[[Any], dict[str, Any]]], ...
     # The REST twin answers 409 {reason, message}; over JSON-RPC the same two
     # fields, so an agent can branch on the code and quote the sentence.
     (StageRefusedError, lambda exc: {"error": exc.message, "reason": exc.code}),
+    # 422 over REST; only the run-identity tools take a stage argument (#584).
+    (UnknownStageError, lambda exc: {"error": f"unknown stage {exc.args[0]!r}"}),
     # A rejected git configuration: 400 over REST, the same sentence here.
     (GitConfigError, lambda exc: {"error": str(exc)}),
     # A connection or repository this tenant does not have: 404 over REST. "Not
@@ -1667,7 +1894,12 @@ def _error(code: int, message: str, rpc_id: Any) -> dict:
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
 
-def _tool_context(request: Request, *, dev_open: bool = False) -> ToolContext:
+def _tool_context(
+    request: Request,
+    *,
+    dev_open: bool = False,
+    cards: CardStore | None = None,
+) -> ToolContext:
     """Resolve the caller and the stores a board tool operates on.
 
     Reuses the REST seams as plain functions rather than re-deriving any of
@@ -1690,11 +1922,35 @@ def _tool_context(request: Request, *, dev_open: bool = False) -> ToolContext:
         keystore=get_keystore(),
     )
     return ToolContext(
-        cards=cards_store_dep(request.headers.get("X-Tenant-Id")),
+        cards=cards if cards is not None else cards_store_dep(request.headers.get("X-Tenant-Id")),
         audit=card_ops.AuditContext(get_audit_store(), actor, endpoint=_MCP_ENDPOINT),
         transport=action_transport_dep(),
         dev_open=dev_open,
     )
+
+
+def _notes_publication_cards(request: Request) -> CardStore:
+    configured_tenant = get_settings().notes_publication_tenant
+    if configured_tenant is None:
+        raise HTTPException(status_code=403, detail="request refused")
+    header_tenant = request.headers.get("X-Tenant-Id")
+    if (
+        header_tenant is not None
+        and header_tenant.strip()
+        and header_tenant.strip() != configured_tenant
+    ):
+        raise HTTPException(status_code=403, detail="request refused")
+    return get_cards_store().scoped(configured_tenant)
+
+
+def _tool_call_error(tool_name: str, exc: Exception, rpc_id: Any) -> dict[str, Any]:
+    if tool_name in _NOTES_PUBLICATION_NAMES:
+        if isinstance(exc, HTTPException):
+            raise exc
+        logger.warning("[cfactory-mcp] notes publication setup failed tool=%s", tool_name)
+    else:
+        logger.exception("[cfactory-mcp] tool call failed tool=%s", sanitize_log(tool_name))
+    return _error(-32603, "Internal error", rpc_id)
 
 
 @router.post("/mcp")
@@ -1733,34 +1989,44 @@ async def mcp_endpoint(request: Request) -> Response:  # noqa: PLR0911
         )
 
     if method == "tools/list":
-        switch = get_settings().investigations
+        settings = get_settings()
+        switch = settings.investigations
+        notes_enabled = settings.notes_publication_tenant is not None
         tools = [
             t
             for t in MCP_TOOLS
-            if t["name"] not in _INVESTIGATION_NAMES
-            or switch == "on"
-            or (switch == "drain" and t["name"] not in _INVESTIGATION_DRAIN_HIDDEN)
+            if (
+                t["name"] not in _INVESTIGATION_NAMES
+                or switch == "on"
+                or (switch == "drain" and t["name"] not in _INVESTIGATION_DRAIN_HIDDEN)
+            )
+            and (t["name"] not in _NOTES_PUBLICATION_NAMES or notes_enabled)
         ]
         return JSONResponse(_result({"tools": tools}, rpc_id))
 
     if method == "tools/call":
         tool_name = params.get("name", "")
         arguments = params.get("arguments", {}) or {}
-        if tool_name in _INVESTIGATION_NAMES and get_settings().investigations == "off":
+        settings = get_settings()
+        if (tool_name in _INVESTIGATION_NAMES and settings.investigations == "off") or (
+            tool_name in _NOTES_PUBLICATION_NAMES and settings.notes_publication_tenant is None
+        ):
             payload = {"error": f"unknown tool: {tool_name}"}
             return JSONResponse(
                 _result({"content": [{"type": "text", "text": json.dumps(payload)}]}, rpc_id)
             )
         _require_tool_scope(tool_name, granted)
         try:
-            ctx = _tool_context(request, dev_open=dev_open)
-            if tool_name in _INVESTIGATION_NAMES:
+            cards_override = (
+                _notes_publication_cards(request) if tool_name in _NOTES_PUBLICATION_NAMES else None
+            )
+            ctx = _tool_context(request, dev_open=dev_open, cards=cards_override)
+            if tool_name in _INVESTIGATION_NAMES or tool_name in _NOTES_PUBLICATION_NAMES:
                 payload = await run_in_threadpool(_dispatch_tool, tool_name, arguments, ctx)
             else:
                 payload = _dispatch_tool(tool_name, arguments, ctx)
-        except Exception:
-            logger.exception("[cfactory-mcp] tool call failed tool=%s", sanitize_log(tool_name))
-            content = _error(-32603, "Internal error", rpc_id)
+        except Exception as exc:  # noqa: BLE001 — JSON-RPC boundary.
+            content = _tool_call_error(tool_name, exc, rpc_id)
         else:
             content = _result(
                 {"content": [{"type": "text", "text": json.dumps(payload, indent=2)}]},

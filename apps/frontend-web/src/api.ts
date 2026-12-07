@@ -1560,10 +1560,12 @@ export type CardStage = z.infer<typeof CardStageSchema>;
 
 // One stage's dispatch record: what the factory was actually asked to do, and
 // how it turned out. `queued` is committed to by a sequence but not yet sent.
+// `stopping`/`stopped` are a stop someone asked for (#584); the attempt's identity
+// (`run_id`, `revision`, `history`, ...) passes through `.loose()`.
 export const StageRunSchema = z
   .object({
     service: z.string().optional(),
-    status: z.enum(["queued", "dispatched", "done", "failed"]),
+    status: z.enum(["queued", "dispatched", "done", "failed", "stopping", "stopped"]),
     dispatched_at: z.string().nullable().optional(),
     ref: z.string().nullable().optional(),
     detail: z.string().nullable().optional(),
@@ -1619,6 +1621,8 @@ export const CardSchema = z
     // Null/absent means the tenant DEFAULT repository, which is what every card
     // created before there was more than one means.
     repository_id: z.number().nullish(),
+    // The AIFactory project this card belongs to (#575); null = none yet.
+    project_id: z.string().nullish(),
     issue_state: z.string().nullish(),
     labels: z.array(z.string()).default([]),
     // Why the last sync with the git host failed, or null when it succeeded.

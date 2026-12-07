@@ -1375,6 +1375,14 @@ components:
             Which of the tenant's repositories this card targets (RFC-0020
             §3.3). Null means the tenant DEFAULT, which is what every card
             created before there was more than one means.
+        project_id:
+          type: string
+          nullable: true
+          description: >-
+            The AIFactory project this card belongs to (#575): backfilled from
+            the card's repository, set on create from the target repository,
+            changed only by an org admin. Null cards are visible to org admins
+            only when per-project authorization is on.
         issue_state:
           type: string
           nullable: true
@@ -1402,7 +1410,12 @@ components:
           type: object
           description: >-
             Per-stage dispatch records keyed by stage (`plan`/`code`/`test`),
-            each `{service, status, dispatched_at, ref, detail}`. Read-only on
+            each `{service, status, dispatched_at, ref, detail}` plus the
+            attempt's identity (#584): `run_id` (one per attempt); `revision`
+            (1 for a new attempt and +1 on every change to it); `upstream_id`;
+            `repository_id`; `stop_relay_at`; and `history` (at most five
+            earlier attempts - newest first). `status` is one of `queued`
+            `dispatched` `done` `failed` `stopping` `stopped`. Read-only on
             the wire: it records what the factory was actually ASKED to do, so a
             caller must not be able to assert a dispatch that never happened.
             This is where per-stage idempotency lives, because `correlation_key`

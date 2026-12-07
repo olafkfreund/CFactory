@@ -15,6 +15,7 @@ import App from "./App";
 const api = vi.hoisted(() => ({
   fetchWorkItems: vi.fn(),
   fetchCards: vi.fn(),
+  patchCard: vi.fn(),
   fetchSettings: vi.fn(),
   fetchGitConnections: vi.fn(),
   fetchProgress: vi.fn(),
@@ -24,12 +25,14 @@ const api = vi.hoisted(() => ({
   searchWorkItems: vi.fn(),
   openFeed: vi.fn(),
   refresh: vi.fn(),
+  fetchLiveAgents: vi.fn(),
+  proposeAction: vi.fn(),
 }));
 vi.mock("./api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./api")>()),
   ...api,
 }));
-vi.mock("./LiveAgents", () => ({ default: () => null, AgentTerminal: () => null }));
+vi.mock("./LiveAgents", () => ({ default: ({ onOpenConsole }: { onOpenConsole?: (agent: unknown) => void }) => <button onClick={() => onOpenConsole?.({ correlation_key: "alpha-task", ws_path: "/console", title: "Alpha agent", phase: null })}>Live agent console</button>, AgentTerminal: () => null }));
 
 const connections: GitConnections = GitConnectionsSchema.parse({
   default_repository_id: 1,
@@ -112,9 +115,11 @@ beforeEach(() => {
     window: dom.window,
     document: dom.window.document,
     Node: dom.window.Node,
+    Event: dom.window.Event,
     HTMLElement: dom.window.HTMLElement,
     IS_REACT_ACT_ENVIRONMENT: true,
-    requestAnimationFrame: (callback: FrameRequestCallback) => setTimeout(callback, 0),
+    requestAnimationFrame: (callback: FrameRequestCallback) => dom.window.setTimeout(() => { callback(performance.now()); }, 0),
+    cancelAnimationFrame: (id: number) => { dom.window.clearTimeout(id); },
   });
   dom.window.HTMLElement.prototype.scrollIntoView = () => undefined;
   Object.assign(dom.window.HTMLElement.prototype, {
@@ -129,6 +134,7 @@ beforeEach(() => {
     work("beta-task", "acme/beta"),
   ]);
   api.fetchCards.mockResolvedValue([card("alpha-task", 1), card("beta-task", 2)]);
+  api.patchCard.mockImplementation((key: string, patch: object) => Promise.resolve({ ...card(key, 1), ...patch }));
   api.fetchSettings.mockResolvedValue({ tenant: "default" });
   api.fetchGitConnections.mockResolvedValue(connections);
   api.fetchProgress.mockResolvedValue([]);
@@ -160,6 +166,7 @@ beforeEach(() => {
     return { close: () => undefined };
   });
   api.refresh.mockResolvedValue(undefined);
+  api.fetchLiveAgents.mockResolvedValue({ rmux_enabled: true, agents: [] });
   api.createCard.mockResolvedValue(card("new", 2));
 });
 afterEach(async () => {
@@ -218,6 +225,22 @@ describe("mounted project routes", () => {
     await mount(<RouteProbe />);
     expect(dom.window.location.pathname).toBe("/tokens");
     expect(host.querySelector('[data-testid="path"]')?.textContent).toBe("all:tokens");
+  });
+
+  it("keeps project settings scoped and routes preferences separately", async () => {
+    dom.window.history.replaceState({}, "", "/p/alpha/settings");
+    await mount(<App />);
+    expect(dom.window.location.pathname).toBe("/p/alpha/settings");
+    expect(host.textContent).toContain("Project Settings");
+    expect(host.textContent).toContain("acme/alpha");
+    expect(host.textContent).not.toContain("Copilot model");
+    dom.window.history.pushState({}, "", "/preferences");
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+      await Promise.resolve();
+    });
+    expect(host.querySelector("h1")?.textContent).toBe("Preferences");
+    expect(host.querySelector('[aria-label="Colour theme"]')).not.toBeNull();
   });
 
   it("keeps another project's live failure out of pins and alarm", async () => {
@@ -307,6 +330,159 @@ describe("mounted project routes", () => {
 });
 
 describe("mounted project controls", () => {
+  it("switches projects by keyboard and keeps the fleet entry available", async () => {
+    await mount(<App />);
+    const trigger = must(host.querySelector(".f-project-switcher__trigger"));
+    await click(trigger);
+    const input = must(host.querySelector(".f-project-switcher__input"));
+    await act(async () => {
+      input.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+      input.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(dom.window.location.pathname).toMatch(/^\/p\//);
+    await click(must(host.querySelector(".f-project-switcher__trigger")));
+    await click(must([...host.querySelectorAll(".f-project-switcher__action")].find((button) => button.textContent === "All projects")));
+    expect(dom.window.location.pathname).toBe("/");
+  });
+
+  it("opens navigation by Ctrl+1 through Ctrl+9, search by Ctrl+K, and fleet settings", async () => {
+    api.fetchSettings.mockResolvedValue({ tenant: "default", provider: "claude", model: "claude-opus-5-5", providers: ["claude"] });
+    await mount(<App />);
+    const paths = ["/", "/needs", "/backlog", "/planning", "/pipeline", "/running", "/tokens", "/audit", "/services"];
+    for (let index = 1; index <= 9; index++) {
+      await act(async () => {
+        dom.window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: String(index), ctrlKey: true, bubbles: true }));
+        await Promise.resolve();
+      });
+      expect(dom.window.location.pathname).toBe(paths[index - 1]);
+    }
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    await click(must(host.querySelector('[aria-label="Fleet settings"]')));
+    expect(dom.window.location.pathname).toBe("/settings");
+  });
+
+  it("toggles strip stages and clears stage and failure filters together", async () => {
+    api.fetchWorkItems.mockResolvedValue([work("failed-plan", "acme/alpha", "failed"), work("queued-plan", "acme/alpha", "queued")]);
+    await mount(<App />);
+    await click(must(host.querySelector(".f-strip__fail")));
+    expect(host.querySelector(".rt-chip--failed.active")).not.toBeNull();
+    await click(must(host.querySelector(".f-strip__clear")));
+    expect(host.querySelector(".rt-chip--failed.active")).toBeNull();
+    const stage = must(host.querySelector(".f-strip__node"));
+    await click(stage);
+    expect(stage.getAttribute("aria-pressed")).toBe("true");
+    await click(stage);
+    expect(stage.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("clears a failed chip when the palette selects Code", async () => {
+    api.fetchWorkItems.mockResolvedValue([work("failed-plan", "acme/alpha", "failed"), work("queued-plan", "acme/alpha", "queued")]);
+    await mount(<App />);
+    await click(must(host.querySelector(".f-strip__fail")));
+    expect(host.querySelector(".rt-chip--failed.active")).not.toBeNull();
+    await click(must([...host.querySelectorAll("button.f-side__item")].find((button) => button.textContent === "Mission Control")));
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+      await Promise.resolve();
+    });
+    await click(must([...host.querySelectorAll('[role="option"]')].find((row) => row.textContent.includes("Filter board · Code stage"))));
+    expect(dom.window.location.pathname).toBe("/pipeline");
+    expect(host.querySelector(".rt-chip--failed.active")).toBeNull();
+  });
+
+  it("keeps a live console across views and closes it when project scope changes", async () => {
+    await mount(<App />);
+    await click(must([...host.querySelectorAll("button")].find((button) => button.textContent === "Live agent console")));
+    expect(host.querySelector(".mc-term-modal")?.textContent).toContain("Alpha agent");
+    await click(must([...host.querySelectorAll("button.f-side__item")].find((button) => button.textContent === "Pipeline")));
+    expect(host.querySelector(".mc-term-modal")?.textContent).toContain("Alpha agent");
+    dom.window.history.pushState({}, "", "/p/beta/running");
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+      await Promise.resolve();
+    });
+    expect(host.querySelector(".mc-term-modal")).toBeNull();
+  });
+
+  it("keeps a scoped Active Tasks console across views without polling hidden tasks", async () => {
+    api.fetchWorkItems.mockResolvedValue([work("alpha-task", "acme/alpha", "running"), work("beta-task", "acme/beta", "running")]);
+    api.fetchLiveAgents.mockResolvedValue({ rmux_enabled: true, agents: [{ correlation_key: "alpha-task", ws_path: "/console", title: "Alpha agent", phase: null, streamable: true }] });
+    dom.window.history.replaceState({}, "", "/p/alpha/settings");
+    await mount(<App />);
+    expect(api.fetchLiveAgents).not.toHaveBeenCalled();
+    await click(must([...host.querySelectorAll("button.f-side__item")].find((button) => button.textContent === "Active tasks")));
+    expect(api.fetchLiveAgents).toHaveBeenCalled();
+    await click(must(host.querySelector(".rt-console-btn")));
+    expect(host.querySelector(".mc-term-modal")?.textContent).toContain("Alpha agent");
+    await click(must([...host.querySelectorAll("button.f-side__item")].find((button) => button.textContent === "Pipeline")));
+    expect(host.querySelector(".mc-term-modal")?.textContent).toContain("Alpha agent");
+    dom.window.history.pushState({}, "", "/p/beta/running");
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+      await Promise.resolve();
+    });
+    expect(host.querySelector(".mc-term-modal")).toBeNull();
+  });
+
+  it("keeps Observe in a new tab and mounts when storage is blocked", async () => {
+    vi.spyOn(dom.window.Storage.prototype, "getItem").mockImplementation(() => { throw new dom.window.DOMException("blocked", "SecurityError"); });
+    vi.spyOn(dom.window.Storage.prototype, "setItem").mockImplementation(() => { throw new dom.window.DOMException("blocked", "SecurityError"); });
+    await mount(<App />);
+    expect(host.textContent).toContain("Mission Control");
+    const observe = must(host.querySelector<HTMLAnchorElement>('a[href="https://observe.freundcloud.org.uk"]'));
+    expect(observe.target).toBe("_blank");
+    expect(observe.rel).toContain("noopener");
+    await click(must(host.querySelector('[aria-label="Collapse sidebar"]')));
+    expect(host.textContent).toContain("Mission Control");
+    vi.restoreAllMocks();
+  });
+
+  it("caps finished cards at eight and restores project expansion", async () => {
+    api.fetchWorkItems.mockResolvedValue(Array.from({ length: 9 }, (_, i) => work(`done-${String(i)}`, "acme/alpha", "done")));
+    dom.window.history.replaceState({}, "", "/p/alpha/pipeline");
+    await mount(<App />);
+    await click(must([...host.querySelectorAll("button")].find((button) => button.textContent.startsWith("Finished"))));
+    expect(host.querySelectorAll(".board-finished .f-card")).toHaveLength(8);
+    await click(must([...host.querySelectorAll("button")].find((button) => button.textContent === "Show 1 more")));
+    expect(host.querySelectorAll(".board-finished .f-card")).toHaveLength(9);
+    await click(must(host.querySelector('[aria-label="Expand done-0"]')));
+    expect(host.querySelector('[aria-label="Collapse done-0"]')).not.toBeNull();
+    await click(must([...host.querySelectorAll("button.f-side__item")].find((button) => button.textContent === "Mission Control")));
+    await click(must([...host.querySelectorAll("button.f-side__item")].find((button) => button.textContent === "Pipeline")));
+    await click(must([...host.querySelectorAll("button")].find((button) => button.textContent.startsWith("Finished"))));
+    expect(host.querySelector('[aria-label="Collapse done-0"]')).not.toBeNull();
+  });
+
+  it("shows the worker subtask when Pipeline progress has no percentage", async () => {
+    api.fetchWorkItems.mockResolvedValue([work("alpha-task", "acme/alpha", "running")]);
+    api.fetchProgress.mockResolvedValue([{ correlation_key: "alpha-task", service: "aifactory", phase: "Coding", percent: null, subtask: "Writing tests", updated_at: "2026-01-01" }]);
+    dom.window.history.replaceState({}, "", "/p/alpha/pipeline");
+    await mount(<App />);
+    expect(host.querySelector(".f-card__subtitle")?.textContent).toContain("Writing tests");
+  });
+
+  it("keeps Open available on pending and rejected pipeline cards", async () => {
+    api.fetchWorkItems.mockResolvedValue([work("pending-plan", "acme/alpha", "pending"), work("rejected-plan", "acme/alpha", "rejected")]);
+    dom.window.history.replaceState({}, "", "/pipeline");
+    await mount(<App />);
+    for (const key of ["pending-plan", "rejected-plan"]) {
+      if (key === "rejected-plan") await click(must([...host.querySelectorAll("button")].find((button) => button.textContent.startsWith("Finished"))));
+      const card = must([...host.querySelectorAll(".f-card")].find((item) => item.textContent.includes(key)));
+      await click(must(card.querySelector(".f-card__open")));
+      expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+      const approve = must(host.querySelector<HTMLButtonElement>(".act--approve"));
+      expect(approve.getAttribute("aria-disabled")).toBe("true");
+      await click(approve);
+      expect(api.proposeAction).not.toHaveBeenCalled();
+      await click(must(host.querySelector('[aria-label="Close task detail"]')));
+    }
+  });
+
   it("restores breadcrumb focus after selection and Escape from footer", async () => {
     const picked = vi.fn();
     const viewAll = vi.fn();
@@ -442,5 +618,120 @@ describe("mounted project controls", () => {
       await new Promise((resolve) => setTimeout(resolve, 180));
     });
     expect(host.textContent).not.toContain("Beta secret");
+  });
+
+  it("switches to Pipeline with Failed chip selected when clicking the strip failure badge, showing finished/other-stage failures (#576 B15)", async () => {
+    api.fetchWorkItems.mockResolvedValueOnce([
+      // A task whose plan stage failed and has no active stage (would otherwise be in Finished)
+      WorkItemSchema.parse({
+        correlation_key: "plan-fail-finished",
+        title: "Plan failed task",
+        timeline: [],
+        pfactory: { task_id: "pf-1", status: "failed", phase: "plan", repo: "acme/alpha" },
+        aifactory: { task_id: null, status: null, phase: null },
+        tfactory: { task_id: null, status: null, phase: null },
+      }),
+      // A task whose code stage failed while test stage is still running (in another active column)
+      WorkItemSchema.parse({
+        correlation_key: "code-fail-active-test",
+        title: "Code failed but test active",
+        timeline: [],
+        pfactory: { task_id: "pf-2", status: "done", phase: "plan", repo: "acme/alpha" },
+        aifactory: { task_id: "ai-2", status: "failed", phase: "code", repo: "acme/alpha" },
+        tfactory: { task_id: "tf-2", status: "running", phase: "test", repo: "acme/alpha" },
+      }),
+      work("running-no-failure", "acme/alpha", "running"),
+      work("queued-no-failure", "acme/alpha", "queued"),
+    ]);
+    dom.window.history.replaceState({}, "", "/");
+    await mount(<App />);
+    const failBadges = [...host.querySelectorAll("button.f-strip__fail")];
+    expect(failBadges.length).toBeGreaterThanOrEqual(2);
+    // Click the Plan stage failure badge
+    await click(must(failBadges[0]));
+    expect(dom.window.location.pathname).toBe("/pipeline");
+    expect(host.querySelector(".rt-chip--failed.active")).not.toBeNull();
+    expect(host.textContent).toContain("Plan failed task");
+
+    // Click the Code stage failure badge — shows the task even though its activeStage is tfactory
+    const codeFailBadge = must(
+      [...host.querySelectorAll("button.f-strip__fail")].find((b) =>
+        (b.getAttribute("aria-label") ?? "").includes("Code"),
+      ),
+    );
+    await click(codeFailBadge);
+    expect(host.textContent).toContain("Code failed but test active");
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("Finished"))));
+    expect(host.querySelector(".board-finished")?.textContent).not.toContain("Code failed but test active");
+    expect(host.querySelector(".board-finished")?.textContent).not.toContain("Plan failed task");
+    expect(host.querySelector(".board-finished")?.textContent).not.toContain("running-no-failure");
+    expect(host.querySelector(".board-finished")?.textContent).not.toContain("queued-no-failure");
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.startsWith("All "))));
+    expect(host.querySelector(".rt-chip--failed.active")).toBeNull();
+    await click(must(host.querySelector(".f-side__item:not([aria-current])")));
+    await click(must([...host.querySelectorAll("button.f-side__item")].find((b) => b.textContent === "Pipeline")));
+    expect(host.querySelector(".rt-chip--failed.active")).toBeNull();
+  });
+
+  it("reopens a compact done card on PlanningBoard and persists local Dismiss / Show hidden in NeedsYouView (#576 B14, B16)", async () => {
+    const doneCard = CardSchema.parse({
+      ...card("alpha-task", 1),
+      status: "done",
+      updated_at: "2026-07-26T10:00:00Z",
+    });
+    api.fetchCards.mockResolvedValue([doneCard]);
+    await mount(<PlanningBoard reloadSignal={0} />);
+    const doneCol = must(host.querySelector(".column--card-done"));
+    expect(doneCol.querySelector(".card-pl--compact")).not.toBeNull();
+    expect(doneCol.textContent).not.toContain("▲");
+    const status = must(doneCol.querySelector<HTMLSelectElement>("select.card-select--move"));
+    await act(async () => {
+      status.value = "ready";
+      status.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(api.patchCard).toHaveBeenCalledWith("alpha-task", { status: "ready" });
+    expect(host.querySelector(".column--card-ready .card-pl:not(.card-pl--compact)")).not.toBeNull();
+
+    // Dismiss in NeedsYouView hides the item into localStorage and offers Show hidden
+    const reviewItem = WorkItemSchema.parse({
+      correlation_key: "needs-1",
+      title: "Review me",
+      timeline: [],
+      updated_at: new Date().toISOString(),
+      pfactory: { task_id: "sess-1", status: "human_review", phase: "plan", repo: "acme/alpha" },
+      aifactory: { task_id: null, status: null, phase: null },
+      tfactory: { task_id: null, status: null, phase: null },
+    });
+    api.fetchWorkItems.mockResolvedValue([reviewItem]);
+    dom.window.history.replaceState({}, "", "/needs");
+    await mount(<App />);
+    expect(host.textContent).toContain("Review me");
+    const dismissBtn = must(
+      [...host.querySelectorAll("button.ny-dismiss")].find((b) => b.textContent === "Dismiss"),
+    );
+    await click(dismissBtn);
+    expect(host.querySelector(".ny")?.textContent).not.toContain("Review me");
+    await mount(<div />);
+    await mount(<App />);
+    expect(host.querySelector(".ny")?.textContent).not.toContain("Review me");
+    const showHiddenBtn = must(
+      [...host.querySelectorAll("button.ny-chip")].find((b) =>
+        b.textContent.includes("Show hidden"),
+      ),
+    );
+    await click(showHiddenBtn);
+    expect(host.textContent).toContain("Review me");
+    await click(must(host.querySelector("button.ny-open")));
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    const codeReview = WorkItemSchema.parse({
+      ...reviewItem,
+      pfactory: { ...reviewItem.pfactory, status: "done" },
+      aifactory: { ...reviewItem.aifactory, status: "human_review" },
+    });
+    api.fetchWorkItems.mockResolvedValue([codeReview]);
+    await mount(<div />);
+    await mount(<App />);
+    expect(host.textContent).toContain("Review me");
   });
 });

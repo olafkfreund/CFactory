@@ -29,6 +29,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, SecretStr
 
 from . import git_config_ops
+from .access import org_admin_dep
 from .api_deps import action_transport_dep, audit_dep, cards_store_dep
 from .audit import AuditStore
 from .auth import require_scope
@@ -118,7 +119,7 @@ def get_git_config(
     return git_config_ops.get_git_config(store)
 
 
-@router.put("/api/tenants/{tenant}/git-config")
+@router.put("/api/tenants/{tenant}/git-config", dependencies=[Depends(org_admin_dep)])
 def put_git_config(
     # params are injected seams, not a call-site argument list.
     update: GitConfigUpdate,
@@ -154,7 +155,7 @@ def put_git_config(
         ) from None
 
 
-@router.post("/api/tenants/{tenant}/git-config:verify")
+@router.post("/api/tenants/{tenant}/git-config:verify", dependencies=[Depends(org_admin_dep)])
 def verify_git_config(
     _tenant: Annotated[str, Depends(tenant_dep)],
     store: Annotated[CardStore, Depends(cards_store_dep)],
@@ -206,7 +207,7 @@ class GitCredentialUpdate(BaseModel):
     email: SecretStr | None = Field(default=None, max_length=320)
 
 
-@router.put("/api/tenants/{tenant}/git-credential")
+@router.put("/api/tenants/{tenant}/git-credential", dependencies=[Depends(org_admin_dep)])
 def put_git_credential(
     body: GitCredentialUpdate,
     _tenant: Annotated[str, Depends(tenant_dep)],
@@ -246,7 +247,7 @@ def put_git_credential(
         ) from None
 
 
-@router.delete("/api/tenants/{tenant}/git-credential")
+@router.delete("/api/tenants/{tenant}/git-credential", dependencies=[Depends(org_admin_dep)])
 def delete_git_credential(
     _tenant: Annotated[str, Depends(tenant_dep)],
     store: Annotated[CardStore, Depends(cards_store_dep)],
@@ -314,7 +315,7 @@ def list_git_connections(
     return git_config_ops.list_git_connections(store)
 
 
-@router.post("/api/tenants/{tenant}/git-connections")
+@router.post("/api/tenants/{tenant}/git-connections", dependencies=[Depends(org_admin_dep)])
 def create_git_connection(
     body: GitConnectionCreate,
     _tenant: Annotated[str, Depends(tenant_dep)],
@@ -345,7 +346,9 @@ def create_git_connection(
         ) from None
 
 
-@router.patch("/api/tenants/{tenant}/git-connections/{connection_id}")
+@router.patch(
+    "/api/tenants/{tenant}/git-connections/{connection_id}", dependencies=[Depends(org_admin_dep)]
+)
 def update_git_connection(
     body: GitConnectionUpdate,
     connection_id: int,
@@ -381,7 +384,9 @@ def update_git_connection(
         ) from None
 
 
-@router.delete("/api/tenants/{tenant}/git-connections/{connection_id}")
+@router.delete(
+    "/api/tenants/{tenant}/git-connections/{connection_id}", dependencies=[Depends(org_admin_dep)]
+)
 def delete_git_connection(
     connection_id: int,
     _tenant: Annotated[str, Depends(tenant_dep)],
@@ -410,7 +415,10 @@ def delete_git_connection(
         ) from None
 
 
-@router.post("/api/tenants/{tenant}/git-connections/{connection_id}:verify")
+@router.post(
+    "/api/tenants/{tenant}/git-connections/{connection_id}:verify",
+    dependencies=[Depends(org_admin_dep)],
+)
 def verify_git_connection(
     connection_id: int,
     _tenant: Annotated[str, Depends(tenant_dep)],
@@ -444,7 +452,10 @@ def verify_git_connection(
         ) from None
 
 
-@router.put("/api/tenants/{tenant}/git-connections/{connection_id}/credential")
+@router.put(
+    "/api/tenants/{tenant}/git-connections/{connection_id}/credential",
+    dependencies=[Depends(org_admin_dep)],
+)
 def put_connection_credential(
     body: GitCredentialUpdate,
     connection_id: int,
@@ -493,7 +504,10 @@ def put_connection_credential(
         ) from None
 
 
-@router.delete("/api/tenants/{tenant}/git-connections/{connection_id}/credential")
+@router.delete(
+    "/api/tenants/{tenant}/git-connections/{connection_id}/credential",
+    dependencies=[Depends(org_admin_dep)],
+)
 def delete_connection_credential(
     connection_id: int,
     _tenant: Annotated[str, Depends(tenant_dep)],
@@ -517,7 +531,10 @@ def delete_connection_credential(
         ) from None
 
 
-@router.post("/api/tenants/{tenant}/git-connections/{connection_id}/install:start")
+@router.post(
+    "/api/tenants/{tenant}/git-connections/{connection_id}/install:start",
+    dependencies=[Depends(org_admin_dep)],
+)
 def start_git_install(
     connection_id: int,
     _tenant: Annotated[str, Depends(tenant_dep)],
@@ -559,7 +576,10 @@ def start_git_install(
         ) from None
 
 
-@router.delete("/api/tenants/{tenant}/git-connections/{connection_id}/install")
+@router.delete(
+    "/api/tenants/{tenant}/git-connections/{connection_id}/install",
+    dependencies=[Depends(org_admin_dep)],
+)
 def delete_git_install(
     connection_id: int,
     _tenant: Annotated[str, Depends(tenant_dep)],
@@ -603,7 +623,10 @@ def list_git_repositories(
     return git_config_ops.list_git_repositories(store, connection_id)
 
 
-@router.post("/api/tenants/{tenant}/git-connections/{connection_id}/repositories")
+@router.post(
+    "/api/tenants/{tenant}/git-connections/{connection_id}/repositories",
+    dependencies=[Depends(org_admin_dep)],
+)
 def create_git_repository(
     body: GitRepositoryCreate,
     connection_id: int,
@@ -641,7 +664,9 @@ def create_git_repository(
         ) from None
 
 
-@router.patch("/api/tenants/{tenant}/git-repositories/{repository_id}")
+@router.patch(
+    "/api/tenants/{tenant}/git-repositories/{repository_id}", dependencies=[Depends(org_admin_dep)]
+)
 def update_git_repository(
     body: GitRepositoryUpdate,
     repository_id: int,
@@ -671,7 +696,9 @@ def update_git_repository(
         ) from None
 
 
-@router.delete("/api/tenants/{tenant}/git-repositories/{repository_id}")
+@router.delete(
+    "/api/tenants/{tenant}/git-repositories/{repository_id}", dependencies=[Depends(org_admin_dep)]
+)
 def delete_git_repository(
     repository_id: int,
     _tenant: Annotated[str, Depends(tenant_dep)],
@@ -696,7 +723,10 @@ def delete_git_repository(
         ) from None
 
 
-@router.post("/api/tenants/{tenant}/git-repositories/{repository_id}:default")
+@router.post(
+    "/api/tenants/{tenant}/git-repositories/{repository_id}:default",
+    dependencies=[Depends(org_admin_dep)],
+)
 def set_default_git_repository(
     repository_id: int,
     _tenant: Annotated[str, Depends(tenant_dep)],

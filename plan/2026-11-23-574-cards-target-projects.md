@@ -260,6 +260,14 @@ and would poll them; then revert and downgrade.
 Codex `gpt-6-luna` round 1 (2026-12-07): NOT READY, eight P1 and two P2,
 all confirmed; folded in as spec amendments B1-B10 and the steps above.
 
+Round 2 (2026-12-07): NOT READY, seven P1. Six are folded in as spec
+amendments B11-B15 (grants on repository reads, intent revisions, pinned and
+uniquely marked creates, late-column guards, provenance for rollback); the
+steps above are to be read with them and are rewritten before approval. The
+seventh (whether a REST status change is a sufficient human click for an
+upstream close/reopen, AGENTS.md human-in-the-loop) is an owner decision.
+Review cap reached.
+
 ## Deviations
 
 None yet.

@@ -171,6 +171,32 @@ rules replace the text above where they differ.
   import toggle; rollback disables reconciler-created rows' polling before
   downgrading (old code ignores the flag).
 
+### Amendments after review round 2 (2026-12-07)
+
+- **B11. Repository reads obey grants.** In grants mode,
+  `git_config_ops.list_git_connections` and `list_git_repositories` (REST
+  and MCP) return only repositories whose project the caller may see (org
+  admins: all). This takes the git-config read part of CFactory#623.
+- **B12. Intents carry a revision.** `issue_state_wanted` is paired with
+  `issue_state_rev` (incremented per intent). Delivery is serialised per card
+  (row lock held while choosing the intent, released for the provider call,
+  re-taken to clear); a delivery clears the intent only if the revision is
+  unchanged, so a late close cannot erase a newer reopen.
+- **B13. Create is pinned and uniquely marked.** Before any network I/O the
+  card stores `issue_create_attempt` (a random id), the resolved target
+  (connection id and repository path) and the start time, under the row
+  lock. The issue body carries the attempt id. A retry uses the stored
+  target only, adopts only an issue with that exact attempt id (exactly one
+  match), and while an attempt is unresolved the card's target is locked as
+  if it had an `issue_ref`.
+- **B14. Old schemas boot.** `import_enabled` is added to
+  `_LATE_REPOSITORY_COLUMNS` (default true) and the new card columns to
+  `_LATE_COLUMNS`, with a boot test against a pre-migration schema.
+- **B15. Provenance for rollback.** `git_repository.source` (`manual` |
+  `registry`, default `manual`) marks reconciler-created rows. Rollback
+  disables polling for `source=registry` rows and deletes only those with no
+  cards; referenced rows stay.
+
 ## Alternatives rejected
 
 - **A local registry table synced from AIFactory**: an in-memory snapshot is

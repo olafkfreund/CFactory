@@ -291,6 +291,7 @@ defaults to `off` (`off` | `on` | `drain`).
 - `CFACTORY_PUBLIC_API_URL` — shown on `/settings/token` as the editor API URL.
 - `CFACTORY_OIDC_ISSUER` / `CFACTORY_OIDC_AUDIENCE` — who the audit trail names
   (above). Both unset = `unattributed:key-<digest>`.
+- `CFACTORY_AIFACTORY_GRANTS` / `CFACTORY_AIFACTORY_REGISTRY` — AIFactory service keys CFactory sends to AIFactory (scopes `grants:read` and `registry:read`), not cockpit keys; see `docs/dev/environment-reference.md`.
 - `CFACTORY_INVESTIGATIONS` (Helm `config.investigations`) — `off` (default) | `on` | `drain`; gates investigation routes and MCP tools (requires real write keys, refuses dev-open, single-tenant only; rollback `on` -> `drain` -> `off`).
 
 **Extension settings**

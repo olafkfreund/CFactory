@@ -662,7 +662,12 @@ _LATE_COLUMNS = {
 # table, so ``create_all`` will not add it and every config read would fail.
 _LATE_CONFIG_COLUMNS = {"credential_rejected": ""}
 _LATE_CONNECTION_COLUMNS = {"work_item_connection_id": ""}
-_LATE_REPOSITORY_COLUMNS = {"work_item_project": "", "investigate_test_command": ""}
+_LATE_REPOSITORY_COLUMNS = {
+    "work_item_project": "",
+    "investigate_test_command": "",
+    "import_enabled": "NOT NULL DEFAULT TRUE",
+    "source": "NOT NULL DEFAULT 'manual'",
+}
 
 # And for ``card_import_state``, which #374 gives the poll lease. A board created
 # by §3.6 already HAS the table, so ``create_all`` will not add the column and

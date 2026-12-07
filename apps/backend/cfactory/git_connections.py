@@ -39,9 +39,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Boolean, DateTime, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Index, Integer, String, Text, true
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import JSON
 
@@ -153,6 +154,10 @@ class GitRepositoryRow(Base):
     # a repository path. See :mod:`cfactory.git_config` for why the two are
     # separate fields.
     aifactory_project_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    import_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    source: Mapped[Literal["manual", "registry"]] = mapped_column(
+        String(8), default="manual", server_default="manual"
+    )
     default_labels: Mapped[list[str]] = mapped_column(JSON, default=list)
     # The project path on the connection's WORK-ITEM provider (RFC-0022 Phase 4).
     # Only meaningful when the connection references a work-item connection.

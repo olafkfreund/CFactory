@@ -71,7 +71,7 @@ def warn_unbound_grants_tenant(tenant: str) -> None:
     logger.warning("Project authorization has no grants binding for tenant %r", tenant)
 
 
-class _GrantsExcludedSource(PydanticBaseSettingsSource):
+class _ServiceReadExcludedSource(PydanticBaseSettingsSource):
     def __init__(self, source: PydanticBaseSettingsSource) -> None:
         super().__init__(source.settings_cls)
         self.source = source
@@ -83,6 +83,7 @@ class _GrantsExcludedSource(PydanticBaseSettingsSource):
         values = self.source()
         values.pop("aifactory_grants_url", None)
         values.pop("aifactory_grants", None)
+        values.pop("aifactory_registry", None)
         return values
 
 
@@ -124,8 +125,8 @@ class Settings(BaseSettings):
         return (
             init_settings,
             env_settings,
-            _GrantsExcludedSource(dotenv_settings),
-            _GrantsExcludedSource(file_secret_settings),
+            _ServiceReadExcludedSource(dotenv_settings),
+            _ServiceReadExcludedSource(file_secret_settings),
         )
 
     # Server
@@ -177,8 +178,10 @@ class Settings(BaseSettings):
     tfactory_org_tokens: str | None = Field(default=None, repr=False)
 
     aifactory_grants: SecretStr = Field(default=SecretStr(""), repr=False, frozen=True)
+    aifactory_registry: SecretStr = Field(default=SecretStr(""), repr=False, frozen=True)
     aifactory_grants_url: str = Field(default="", frozen=True)
     _grants_bindings: dict[str, tuple[str, SecretStr]] = PrivateAttr(default_factory=dict)
+    _registry_bindings: dict[str, tuple[str, SecretStr]] = PrivateAttr(default_factory=dict)
 
     # ── DEPRECATED: a one-release SEED, not configuration (RFC-0020 §3.3) ────
     # AIFactory project a dispatched planning card is built in (RFC-0019 §3.2).
@@ -601,7 +604,14 @@ class Settings(BaseSettings):
                 "Use comma-separated tenant=org_id:key entries with unique tenants."
             )
         self._grants_bindings = bindings
-        if bindings:
+        registry = _parse_grants_bindings(self.aifactory_registry)
+        if registry is None:
+            raise RuntimeError(
+                "Invalid CFACTORY_AIFACTORY_REGISTRY binding. "
+                "Use comma-separated tenant=org_id:key entries with unique tenants."
+            )
+        self._registry_bindings = registry
+        if bindings or registry:
             self._validate_grants_url()
         if self.oidc_issuer:
             if bindings:
@@ -632,12 +642,19 @@ class Settings(BaseSettings):
         if not valid:
             raise RuntimeError(
                 "CFACTORY_AIFACTORY_GRANTS_URL must be an HTTP(S) base URL "
-                "when grants are configured"
+                "when grants or registry bindings are configured"
             )
 
     def grants_binding(self, tenant: str) -> tuple[str, SecretStr] | None:
         """Return the AIFactory org and grants key bound to this tenant."""
         return self._grants_bindings.get(tenant)
+
+    def registry_binding(self, tenant: str) -> tuple[str, SecretStr] | None:
+        return self._registry_bindings.get(tenant)
+
+    @property
+    def registry_tenants(self) -> tuple[str, ...]:
+        return tuple(self._registry_bindings)
 
     def token_for(self, service: str) -> str | None:
         """Bearer token for ``service``: its own key, else the shared upstream one."""

@@ -49,9 +49,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+from fastapi import HTTPException
 from runners.github.providers.protocol import IssueData, IssueFilters
 from starlette.concurrency import run_in_threadpool
 
+from .access import TENANT_ACCESS, CardAccess
 from .audit import AuditStore
 from .cards import (
     SYSTEM_ACTOR,
@@ -65,6 +67,7 @@ from .cards import (
 from .config import Settings, get_settings
 from .error_ref import error_reference
 from .git_config import project_is_addressable
+from .git_connections import GitResourceNotFoundError
 from .git_providers import IssueProvider, build_provider, run_sync
 from .github_sync import IssueRef, sync_enabled
 
@@ -254,9 +257,15 @@ def _next_watermark(issues: list[IssueData], previous: datetime | None) -> datet
     return newest - _OVERLAP
 
 
-def _import_one(
-    store: CardStore, ref: IssueRef, issue: IssueData, repository_id: int | None = None
-) -> str:
+def _import_one(  # noqa: PLR0913 — independent authorization and operation inputs
+    store: CardStore,
+    ref: IssueRef,
+    issue: IssueData,
+    repository_id: int | None = None,
+    *,
+    project_id: str | None = None,
+    access: CardAccess = TENANT_ACCESS,
+) -> str | None:
     """Upsert one issue into a card. Returns what happened, for the tally.
 
     ``skipped`` covers the one case where an issue must NOT produce a card: the
@@ -282,16 +291,18 @@ def _import_one(
                     # repository rather than against whatever the tenant's default
                     # happens to be later.
                     repository_id=repository_id,
-                )
+                ),
+                project_id=project_id,
             )
             # The two mirrored columns are absent from CardCreate on purpose — a
             # caller must not be able to assert something the host never said —
             # so a freshly created card picks them up here.
-            store.update(
+            updated = store.update(
                 card.card_key,
                 {"labels": fields["labels"], "issue_state": fields["issue_state"]},
+                expected=card if access.mode == "grants" else None,
             )
-            return "imported"
+            return None if updated is None and access.mode == "grants" else "imported"
         except DuplicateIssueRefError:
             # A concurrent import won the race. The constraint did its job; this
             # pass switches to updating the row that landed.
@@ -299,11 +310,15 @@ def _import_one(
             if existing is None:  # pragma: no cover — the row must exist by now
                 return "skipped"
 
+    if not access.can(existing, "member"):
+        return None
     if existing.deleted_at is not None or existing.is_investigation:
         return "skipped"
     changes = _changes_for(existing, issue)
     if changes:
-        store.update(existing.card_key, changes)
+        expected = existing if access.mode == "grants" else None
+        if store.update(existing.card_key, changes, expected=expected) is None and expected:
+            return None
     return "updated"
 
 
@@ -320,6 +335,7 @@ def _sync_comments(
     provider: IssueProvider,
     project: str,
     settings: Settings,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, Any]:
     """Refresh the stored comment threads for one project's cards (Factory#375).
 
@@ -351,7 +367,7 @@ def _sync_comments(
     cards = [
         card
         for card in store.cards_for_project(project)
-        if card.issue_ref and not card.is_investigation
+        if card.issue_ref and not card.is_investigation and access.can(card, "member")
     ]
     if not cards:
         return {"ok": True, "cards": 0, "comments": 0, "backfilled": 0, "refreshed": 0}
@@ -420,6 +436,7 @@ def _sync_comments(
                         for comment in comments
                     ],
                     synced_at=synced_at,
+                    expected=target if access.mode == "grants" else None,
                 )
             except Exception as exc:  # noqa: BLE001 — one card's write must not
                 # abandon the rest of the thread pass; the marker stays unset, so
@@ -439,7 +456,7 @@ def _sync_comments(
     }
 
 
-def import_issues(  # noqa: PLR0913 — every parameter after `store` is keyword-only
+def import_issues(  # noqa: PLR0912, PLR0913 — every parameter after `store` is keyword-only
     # and independent (which repository, which project, which transport, full or
     # incremental). Collapsing them into an options object would hide the call
     # sites rather than simplify them, the same reasoning routes_cards.import_cards
@@ -453,6 +470,7 @@ def import_issues(  # noqa: PLR0913 — every parameter after `store` is keyword
     full: bool = False,
     actor: str = SYSTEM_ACTOR,
     audit: AuditStore | None = None,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, Any]:
     """Import ONE REPOSITORY's issues as cards. Never raises.
 
@@ -473,10 +491,20 @@ def import_issues(  # noqa: PLR0913 — every parameter after `store` is keyword
     returns ``ok=False`` with the reason, rather than 500ing the board.
     """
     settings = settings or get_settings()
-    git = store.git_target_for(
-        settings, repository_id=repository_id, project=project, actor=actor, audit=audit
-    )
+    try:
+        git = store.git_target_for(
+            settings, repository_id=repository_id, project=project, actor=actor, audit=audit
+        )
+    except GitResourceNotFoundError:
+        if access.mode == "grants":
+            raise HTTPException(422, "Unknown repository") from None
+        raise
+    project_id = git.aifactory_project_id if git.repository_id is not None else None
+    access.require_project(project_id, "member")
     side = git.work_item_side
+    target = (project or side.import_project or "").strip()
+    if access.mode == "grants" and project and target not in (side.project, side.import_project):
+        raise HTTPException(422, "Import project does not match the authorized repository")
     if not sync_enabled(side):
         return _result(project or "", ok=True, reason="git provider sync not configured")
 
@@ -484,7 +512,6 @@ def import_issues(  # noqa: PLR0913 — every parameter after `store` is keyword
     # to its own path (RFC-0020 §3.3). An explicit argument still wins — the import
     # endpoint takes a project so a one-off pull from a repo the tenant has not
     # configured at all is possible, on the resolved connection.
-    target = (project or side.import_project or "").strip()
     if not project_is_addressable(target, side.provider):
         return _result(
             target,
@@ -524,13 +551,21 @@ def import_issues(  # noqa: PLR0913 — every parameter after `store` is keyword
     # The configuration may have been re-pointed while the provider call was in
     # flight (RFC-0022 Phase 4): issues read from the OLD side must not become cards
     # the NEW side then misreads.
-    now = store.git_target_for(
+    current = store.git_target_for(
         settings, repository_id=repository_id, project=project, actor=actor, audit=audit
-    ).work_item_side
+    )
+    now = current.work_item_side
     if (now.connection_id, now.provider, now.base_url) != (
         side.connection_id,
         side.provider,
         side.base_url,
+    ) or (
+        access.mode == "grants"
+        and (
+            current.repository_id != git.repository_id
+            or current.aifactory_project_id != git.aifactory_project_id
+            or target not in (now.project, now.import_project)
+        )
     ):
         return _result(
             target,
@@ -546,7 +581,11 @@ def import_issues(  # noqa: PLR0913 — every parameter after `store` is keyword
     for issue in issues:
         ref = IssueRef(target, issue.number)
         try:
-            tally[_import_one(store, ref, issue, git.repository_id)] += 1
+            outcome = _import_one(
+                store, ref, issue, git.repository_id, project_id=project_id, access=access
+            )
+            if outcome is not None:
+                tally[outcome] += 1
         except Exception as exc:  # noqa: BLE001 — one malformed issue must not
             # abandon the other 199. Counted as skipped and logged.
             logger.warning("could not import %s: %s", ref, exc)
@@ -557,28 +596,32 @@ def import_issues(  # noqa: PLR0913 — every parameter after `store` is keyword
     # reported inside the block it returns, and a comment outage must not make an
     # otherwise-good issue import look failed.
     comments = (
-        _sync_comments(store, provider, target, settings)
+        _sync_comments(store, provider, target, settings, access)
         if settings.import_comments
         else {"ok": True, "enabled": False}
     )
 
-    watermark = _next_watermark(issues, since)
-    if watermark is not None:
-        store.set_watermark(target, watermark)
     # Recorded on every SUCCESSFUL pass, including one that found nothing: a pass
     # with no changes still proves the board is current, and the watermark above
     # cannot say so — it does not move on a repository nobody has touched (#374).
     polled_at = datetime.now(UTC)
-    store.mark_polled(target, polled_at)
+    if access.mode == "tenant":
+        watermark = _next_watermark(issues, since)
+        if watermark is not None:
+            store.set_watermark(target, watermark)
+        store.mark_polled(target, polled_at)
+    else:
+        watermark = store.get_watermark(target)
 
     # A truncated import is REPORTED, never silent: a board that quietly holds
     # the first 1000 of 3000 issues looks complete and is not.
-    truncated = len(issues) >= filters.limit
+    seen = sum(tally.values()) if access.mode == "grants" else len(issues)
+    truncated = seen >= filters.limit
     return _result(
         target,
         ok=True,
         incremental=since is not None,
-        seen=len(issues),
+        seen=seen,
         truncated=truncated,
         import_max=filters.limit,
         # The incremental cursor, kept under its established name. What a human

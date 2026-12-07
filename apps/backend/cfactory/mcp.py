@@ -62,7 +62,7 @@ from starlette.concurrency import run_in_threadpool
 from . import card_ops, git_config_ops, investigations, projects
 from .api_deps import action_transport_dep, cards_store_dep
 from .audit import get_audit_store
-from .auth import READ, WRITE, extract_key, get_keystore, secret_matches
+from .auth import COCKPIT, READ, WRITE, extract_key, get_keystore, secret_matches
 from .capabilities import capability_matrix
 from .card_intake import InvestigationCardError
 from .card_ops import CardNotFoundError, StageRefusedError, UnknownStageError
@@ -1258,6 +1258,10 @@ def _authenticate(request: Request) -> tuple[frozenset[str], bool]:
     """
     settings = get_settings()
     token = extract_key(request.headers.get("authorization"), request.headers.get("x-api-key"))
+    keystore = get_keystore()
+    scopes = keystore.scopes_for(token)
+    if settings.oidc_issuer and scopes is not None and COCKPIT in scopes:
+        raise HTTPException(status_code=403, detail="Cockpit keys cannot access MCP")
 
     # 1. Legacy full-scope bearer — count every match before checking scoped keys.
     if settings.mcp_secret and secret_matches(token, settings.mcp_secret):
@@ -1280,11 +1284,8 @@ def _authenticate(request: Request) -> tuple[frozenset[str], bool]:
         )
 
     # 2. Scoped API keys — the same keystore that gates /api and /connect.
-    keystore = get_keystore()
-    if keystore.configured:
-        scopes = keystore.scopes_for(token)
-        if scopes is not None:
-            return frozenset(scopes), False
+    if scopes is not None:
+        return frozenset(scopes), False
 
     # 3. Nothing matched. If something IS configured this is a bad token;
     #    if nothing is configured it is an unconfigured server (deny, not open).
@@ -1412,7 +1413,14 @@ def _tool_card_comments(args: dict[str, Any], ctx: ToolContext) -> Any:
 
 
 def _tool_create_card(args: dict[str, Any], ctx: ToolContext) -> Any:
-    card = card_ops.create_card(ctx.cards, ctx.audit, CardCreate(**args), transport=ctx.transport)
+    data = CardCreate(**args)
+    card = card_ops.create_card(
+        ctx.cards,
+        ctx.audit,
+        data,
+        project_id=ctx.cards.project_id_for_card_create(data),
+        transport=ctx.transport,
+    )
     return card.model_dump(mode="json")
 
 

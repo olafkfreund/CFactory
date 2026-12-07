@@ -9,6 +9,7 @@ from math import trunc
 from typing import Any
 
 from . import git_config_ops
+from .access import TENANT_ACCESS, CardAccess
 from .cards import CardStore
 
 
@@ -118,14 +119,26 @@ def find_project(projects: list[dict[str, Any]], ref: str) -> dict[str, Any] | N
     return matches[0] if len(matches) == 1 else None
 
 
-def list_projects(store: CardStore) -> list[dict[str, Any]]:
-    projects = derive_projects(git_config_ops.list_git_repositories(store)["repositories"])
+def list_projects(store: CardStore, access: CardAccess = TENANT_ACCESS) -> list[dict[str, Any]]:
+    repos = git_config_ops.list_git_repositories(store)["repositories"]
+    projects = derive_projects(repos)
     slugs = project_slugs(projects)
-    return [{**project, "slug": slugs[project["id"]]} for project in projects]
+    authorized = {
+        repo.get("aifactory_project_id")
+        for repo in repos
+        if access.project_visible(repo.get("aifactory_project_id"))
+    }
+    return [
+        {**project, "slug": slugs[project["id"]]}
+        for project in projects
+        if access.project_visible(None) or project["id"] in authorized
+    ]
 
 
-def resolve_project(store: CardStore, ref: str) -> dict[str, Any]:
-    matches = matching_projects(list_projects(store), ref)
+def resolve_project(
+    store: CardStore, ref: str, access: CardAccess = TENANT_ACCESS
+) -> dict[str, Any]:
+    matches = matching_projects(list_projects(store, access), ref)
     return (
         {"project": matches[0]}
         if len(matches) == 1

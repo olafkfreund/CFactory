@@ -1375,6 +1375,14 @@ components:
             Which of the tenant's repositories this card targets (RFC-0020
             §3.3). Null means the tenant DEFAULT, which is what every card
             created before there was more than one means.
+        project_id:
+          type: string
+          nullable: true
+          description: >-
+            The AIFactory project this card belongs to (#575): backfilled from
+            the card's repository, set on create from the target repository,
+            changed only by an org admin. Null cards are visible to org admins
+            only when per-project authorization is on.
         issue_state:
           type: string
           nullable: true

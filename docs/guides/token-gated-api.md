@@ -88,6 +88,15 @@ kubectl -n factory create secret generic cfactory-api-keys \
 ```
 (For a read-only editor token, use `:read` instead of `:read,write`.)
 
+**With per-project authorization (CFactory#575).** When `CFACTORY_OIDC_ISSUER`
+and `CFACTORY_AIFACTORY_GRANTS` are both set, the key nginx injects for the
+browser must also carry the `cockpit` scope (`${KEY}:read,write,cockpit`),
+and startup refuses to run without one. A request with that key but no
+verified ID token gets `401`, so dropping the token never widens access. The
+cockpit key is refused at `/api/connect/token`, `/connect/vscode` and `/mcp`;
+give editor and MCP users their own keys without `cockpit`. Those key-only
+callers stay tenant-wide, limited by their scopes.
+
 ### 2. Stage 1 — inject, keystore still open
 Give the **frontend** the bare key so nginx injects it. Helm:
 `frontend.apiKey.enabled=true`. Raw manifest — add to the frontend container env:

@@ -1621,6 +1621,8 @@ export const CardSchema = z
     // Null/absent means the tenant DEFAULT repository, which is what every card
     // created before there was more than one means.
     repository_id: z.number().nullish(),
+    // The AIFactory project this card belongs to (#575); null = none yet.
+    project_id: z.string().nullish(),
     issue_state: z.string().nullish(),
     labels: z.array(z.string()).default([]),
     // Why the last sync with the git host failed, or null when it succeeded.

@@ -885,6 +885,22 @@ def dispatch_stage(
         }
     target = store.git_target_for_card(card, settings)
     project_id = target.aifactory_project_id
+    entry = _entry(_runs(card), stage.value)
+    if (
+        entry.get("status") == QUEUED
+        and "authorized_project_id" in entry
+        and (
+            entry["authorized_project_id"] != card.project_id
+            or card.project_id != project_id
+            or entry.get("repository_id") != target.repository_id
+        )
+    ):
+        return _refused(
+            StageRefusal(
+                "repository_project_changed", "The queued stage's authorized repository changed"
+            ),
+            stage,
+        )
     refusal = refuse_reason(card, stage, project_id=project_id)
     if refusal is not None:
         return _refused(refusal, stage)
@@ -919,6 +935,7 @@ def start_sequence(
     *,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
+    enforce_project: bool = False,
 ) -> dict[str, Any]:
     """Queue plan -> code -> test and dispatch the first stage still owed.
 
@@ -955,7 +972,11 @@ def start_sequence(
             "skipped": "sequence_already_complete",
             "sequence": [],
         }
-    repository_id = store.repository_id_for_card(card)
+    repository_id = (
+        store.git_target_for_card(card, settings).repository_id
+        if enforce_project
+        else store.repository_id_for_card(card)
+    )
     queued = {
         s.value: {
             "service": STAGE_SERVICE[s].value,
@@ -963,6 +984,7 @@ def start_sequence(
             "detail": None,
             "run_id": str(uuid4()),
             "repository_id": repository_id,
+            **({"authorized_project_id": card.project_id} if enforce_project else {}),
         }
         for s in todo
     }

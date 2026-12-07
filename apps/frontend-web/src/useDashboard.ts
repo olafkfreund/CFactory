@@ -9,6 +9,7 @@ import {
   fetchGitConnections,
   fetchHealth,
   fetchProgress,
+  fetchProjects,
   fetchSettings,
   fetchWorkItems,
   openFeed,
@@ -16,6 +17,7 @@ import {
   type Card,
   type GitConnections,
   type LiveProgress,
+  type TenantProject,
   type WorkItem,
 } from "./api";
 import { onReopen } from "./onReopen";
@@ -28,7 +30,7 @@ import { TICKER_PREF, type Backend, type View } from "./dashboard";
 import type { BreadcrumbProject } from "./ProjectBreadcrumb";
 import {
   buildCockpitPath,
-  deriveProjects,
+  catalogProjects,
   filterWorkItemsForProject,
   findProjectByRef,
   parseCockpitRoute,
@@ -101,6 +103,7 @@ export function useDashboard(): Dashboard {
   const [allItems, setAllItems] = useState<WorkItem[]>([]);
   const [cards, setCards] = useState<Card[]>([]);
   const [connections, setConnections] = useState<GitConnections | null>(null);
+  const [catalog, setCatalog] = useState<TenantProject[]>([]);
   const [connectionsLoaded, setConnectionsLoaded] = useState(false);
   const [connectionsError, setConnectionsError] = useState<string | null>(null);
   const [routeState, setRouteState] = useState(() =>
@@ -204,7 +207,7 @@ export function useDashboard(): Dashboard {
     });
   }, []);
 
-  const projects = useMemo(() => deriveProjects(connections), [connections]);
+  const projects = useMemo(() => catalogProjects(catalog, connections), [catalog, connections]);
   const slugsById = useMemo(() => projectSlugs(projects), [projects]);
   const breadcrumbProjects = useMemo<BreadcrumbProject[]>(
     () =>
@@ -317,10 +320,13 @@ export function useDashboard(): Dashboard {
     setConnectionsLoaded(false);
     try {
       const settings = await fetchSettings();
-      const data = await fetchGitConnections(settings.tenant);
-      setConnections(data);
+      void fetchGitConnections(settings.tenant).then(setConnections, () => {
+        setConnections(null);
+      });
+      setCatalog(await fetchProjects(settings.tenant));
       setConnectionsLoaded(true);
     } catch (err) {
+      setCatalog([]);
       setConnectionsError(err instanceof Error ? err.message : String(err));
       setConnectionsLoaded(true);
     }

@@ -2,7 +2,7 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CardSchema, GitConnectionsSchema, WorkItemSchema } from "./api";
+import { CardSchema, GitConnectionsSchema, TenantProjectSchema, WorkItemSchema } from "./api";
 import type { Card, GitConnections, WorkItem } from "./api";
 import { useDashboard } from "./useDashboard";
 import ProjectBreadcrumb from "./ProjectBreadcrumb";
@@ -11,6 +11,8 @@ import BacklogView from "./BacklogView";
 import PlanningBoard from "./PlanningBoard";
 import CommandPalette from "./CommandPalette";
 import App from "./App";
+import GitConnectionsPanel from "./GitConnectionsPanel";
+import { catalogProjects } from "./projectRoute";
 
 const api = vi.hoisted(() => ({
   fetchWorkItems: vi.fn(),
@@ -18,6 +20,9 @@ const api = vi.hoisted(() => ({
   patchCard: vi.fn(),
   fetchSettings: vi.fn(),
   fetchGitConnections: vi.fn(),
+  fetchGitCapabilities: vi.fn(),
+  fetchProjects: vi.fn(),
+  updateGitRepository: vi.fn(),
   fetchProgress: vi.fn(),
   fetchHealth: vi.fn(),
   fetchCardSyncState: vi.fn(),
@@ -61,6 +66,31 @@ const connections: GitConnections = GitConnectionsSchema.parse({
         },
       ],
     },
+  ],
+});
+const projects = ["alpha", "beta"].map((id, index) =>
+  TenantProjectSchema.parse({
+    id,
+    slug: id,
+    name: id,
+    created_at: "",
+    repository_ids: [index + 1],
+    repo_paths: [`acme/${id}`],
+  }),
+);
+const unconnected = TenantProjectSchema.parse({
+  id: "registry-id",
+  slug: "registry-only",
+  name: "Registry Only",
+  created_at: "",
+  repository_ids: [],
+  repo_paths: [],
+  registry: true,
+  connect_required: true,
+  repositories: [],
+  repository_issues: [
+    { path: "mount/acme/widgets", provider: "gitlab", reason: "unsupported_mount_prefix" },
+    { path: "acme/missing", provider: "github", reason: "connect_required" },
   ],
 });
 const card = (key: string, repo: number): Card =>
@@ -137,6 +167,9 @@ beforeEach(() => {
   api.patchCard.mockImplementation((key: string, patch: object) => Promise.resolve({ ...card(key, 1), ...patch }));
   api.fetchSettings.mockResolvedValue({ tenant: "default" });
   api.fetchGitConnections.mockResolvedValue(connections);
+  api.fetchGitCapabilities.mockResolvedValue({ capabilities: [] });
+  api.fetchProjects.mockResolvedValue(projects);
+  api.updateGitRepository.mockResolvedValue(undefined);
   api.fetchProgress.mockResolvedValue([]);
   api.fetchHealth.mockResolvedValue({ upstreams: {} });
   api.fetchCardSyncState.mockResolvedValue({
@@ -272,7 +305,7 @@ describe("mounted project routes", () => {
   });
 
   it("exposes project fetch failure and retries", async () => {
-    api.fetchGitConnections.mockRejectedValueOnce(new Error("connection unavailable"));
+    api.fetchProjects.mockRejectedValueOnce(new Error("catalog unavailable"));
     api.refresh.mockRejectedValueOnce(new Error("refresh unavailable"));
     dom.window.history.replaceState({}, "", "/p/alpha");
     await mount(<App />);
@@ -287,31 +320,8 @@ describe("mounted project routes", () => {
   });
 
   it("offers project choices for an ambiguous alias without linking it to siblings", async () => {
-    api.fetchGitConnections.mockResolvedValueOnce(
-      GitConnectionsSchema.parse({
-        ...connections,
-        connections: [
-          {
-            ...connections.connections[0],
-            repositories: [
-              {
-                id: 1,
-                connection_id: 1,
-                tenant_id: "default",
-                project: "acme/shared",
-                aifactory_project_id: "alpha",
-              },
-              {
-                id: 2,
-                connection_id: 1,
-                tenant_id: "default",
-                project: "acme/shared",
-                aifactory_project_id: "beta",
-              },
-            ],
-          },
-        ],
-      }),
+    api.fetchProjects.mockResolvedValueOnce(
+      projects.map((project) => ({ ...project, repo_paths: ["acme/shared"] })),
     );
     dom.window.history.replaceState({}, "", "/p/acme-shared");
     await mount(<App />);
@@ -527,19 +537,8 @@ describe("mounted project controls", () => {
   });
 
   it("creates a scoped backlog card in the project repository", async () => {
-    await mount(
-      <BacklogView
-        reloadSignal={0}
-        project={{
-          id: "beta",
-          name: "Beta",
-          createdAt: "",
-          repositoryIds: [2],
-          repoPaths: ["acme/beta"],
-        }}
-        defaultRepositoryId={1}
-      />,
-    );
+    dom.window.history.replaceState({}, "", "/p/beta/backlog");
+    await mount(<App />);
     await click(
       must(
         [...host.querySelectorAll("button")].find((button) =>
@@ -547,6 +546,8 @@ describe("mounted project controls", () => {
         ),
       ),
     );
+    expect(host.querySelector<HTMLSelectElement>(".card-form select")?.value).toBe("beta");
+    expect(host.querySelectorAll<HTMLSelectElement>(".card-form select")[1]?.value).toBe("2");
     const title = must(host.querySelector<HTMLInputElement>('input[placeholder="Title"]'));
     await act(async () => {
       title.focus();
@@ -566,6 +567,83 @@ describe("mounted project controls", () => {
     expect(api.createCard).toHaveBeenCalledWith(
       expect.objectContaining({ repository_id: 2, title: "New beta card" }),
     );
+  });
+
+  it("lists a remote-less registry project in navigation using the server slug", async () => {
+    api.fetchProjects.mockResolvedValue([unconnected]);
+    await mount(<App />);
+    await click(must(host.querySelector(".f-project-switcher__trigger")));
+    const projectButton = must([...host.querySelectorAll('[role="option"]')].find(
+      (option) => option.textContent === "Registry Only",
+    ));
+    await click(projectButton);
+    expect(dom.window.location.pathname).toBe("/p/registry-only");
+  });
+
+  it("keeps a scoped card draft on an unconnected project and shows both reasons", async () => {
+    api.fetchProjects.mockResolvedValue([...projects, unconnected]);
+    dom.window.history.replaceState({}, "", "/p/registry-only/backlog");
+    await mount(<App />);
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("New card"))));
+    expect(host.querySelector<HTMLSelectElement>(".card-form select")?.value).toBe("registry-id");
+    expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+    expect(host.textContent).toContain("mount/acme/widgets: This connection uses an unsupported mount prefix.");
+    expect(host.textContent).toContain("acme/missing: Connect a Git host for this repository.");
+  });
+
+  it("preselects the default repository and sends a changed repository on edit", async () => {
+    await mount(
+      <BacklogView
+        reloadSignal={0}
+        projects={catalogProjects(projects, connections)}
+        defaultRepositoryId={1}
+      />,
+    );
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("New card"))));
+    expect(host.querySelector<HTMLSelectElement>(".card-form select")?.value).toBe("alpha");
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Cancel")));
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    const select = must(host.querySelector<HTMLSelectElement>(".card-form select"));
+    await act(async () => {
+      select.value = "beta";
+      select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await Promise.resolve();
+    });
+    await click(must(host.querySelector('button[type="submit"]')));
+    expect(api.patchCard).toHaveBeenCalledWith("alpha-task", expect.objectContaining({ repository_id: 2 }));
+  });
+
+  it("shows a tracked target as text and omits the target from PATCH", async () => {
+    api.fetchCards.mockResolvedValue([{ ...card("alpha-task", 1), issue_ref: "acme/alpha#7" }]);
+    await mount(
+      <BacklogView
+        reloadSignal={0}
+        projects={catalogProjects(projects, connections)}
+        defaultRepositoryId={1}
+      />,
+    );
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    expect(host.querySelector(".card-form")?.textContent).toContain("Repository: acme/alpha");
+    expect(host.querySelector(".card-form")?.textContent).toContain("Issue: acme/alpha#7");
+    expect(host.querySelectorAll(".card-form select")).toHaveLength(2); // Status and Tier
+    await click(must(host.querySelector('button[type="submit"]')));
+    const patch: unknown = api.patchCard.mock.calls[0]?.[1];
+    expect(patch).toBeDefined();
+    expect(patch).not.toHaveProperty("repository_id");
+  });
+
+  it("shows connection reasons as text, selects registry projects, and patches the import flag", async () => {
+    api.fetchProjects.mockResolvedValue([unconnected]);
+    await mount(<GitConnectionsPanel tenant="default" reloadSignal={0} />);
+    expect(host.textContent).toContain("mount/acme/widgets: This connection uses an unsupported mount prefix.");
+    expect(host.textContent).toContain("acme/missing: Connect a Git host for this repository.");
+    const toggle = must(host.querySelector<HTMLInputElement>('[aria-label="Automatic issue import for acme/alpha"]'));
+    expect(toggle.checked).toBe(true);
+    await click(toggle);
+    expect(api.updateGitRepository).toHaveBeenCalledWith("default", 1, { import_enabled: false });
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Add repository")));
+    const registry = must(host.querySelector<HTMLSelectElement>("select#add-1-aifactory"));
+    expect([...registry.options].map((option) => option.textContent)).toContain("Registry Only");
   });
 
   it("shows only the selected project's sync health", async () => {

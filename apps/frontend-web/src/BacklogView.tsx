@@ -2,14 +2,18 @@
 // list of every card, filterable, with inline create and inline edit. The Kanban
 // arrangement of the same cards lives in PlanningBoard.tsx; everything the two
 // share is in cards.ts (data hook + optimistic mutation) and CardParts.tsx (chrome).
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   createCard,
   deleteCard,
+  fetchGitConnections,
+  fetchProjects,
+  fetchSettings,
   type Card,
   type CardFilters,
   type CardStatus,
   type CardTier,
+  type GitConnections,
 } from "./api";
 import {
   byPriority,
@@ -17,10 +21,16 @@ import {
   CARD_TIERS,
   matchesQuery,
   useCards,
-  useIssueUrl,
+  issueUrlResolver,
 } from "./cards";
 import { CardBanners, CardBody, CardFilterBar } from "./CardParts";
-import { filterCardsForProject, type CockpitProject } from "./projectRoute";
+import {
+  filterCardsForProject,
+  catalogProjects,
+  projectRepositories,
+  repositoryReason,
+  type CockpitProject,
+} from "./projectRoute";
 
 type Draft = {
   title: string;
@@ -61,13 +71,25 @@ const criteria = (s: string): string[] =>
 
 const nullable = (s: string): string | null => s.trim() || null;
 
+type CardTarget = { projectId: string; repositoryId: number | null };
+
+function targetForProject(project: CockpitProject | undefined): CardTarget {
+  const repositories = projectRepositories(project);
+  return {
+    projectId: project?.id ?? "",
+    repositoryId: (repositories.find((repo) => repo.primary) ?? repositories[0])?.id ?? null,
+  };
+}
+
 export default function BacklogView({
   reloadSignal,
   project,
+  projects: suppliedProjects,
   defaultRepositoryId,
 }: {
   reloadSignal: number;
   project?: CockpitProject | null | undefined;
+  projects?: CockpitProject[];
   defaultRepositoryId?: number | null | undefined;
 }) {
   const [filters, setFilters] = useState<CardFilters>({});
@@ -76,23 +98,63 @@ export default function BacklogView({
     filters,
     reloadSignal,
   );
-  const hrefOf = useIssueUrl();
+  const [connections, setConnections] = useState<GitConnections | null>(null);
+  const [loadedProjects, setLoadedProjects] = useState<CockpitProject[] | null>(null);
+  const [targetError, setTargetError] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    fetchSettings()
+      .then(async ({ tenant }) => {
+        const [git, catalog] = await Promise.all([
+          fetchGitConnections(tenant).catch(() => null),
+          suppliedProjects ? Promise.resolve(null) : fetchProjects(tenant),
+        ]);
+        if (!active) return;
+        setConnections(git);
+        if (catalog) setLoadedProjects(catalogProjects(catalog, git));
+        setTargetError(null);
+      })
+      .catch((e: unknown) => {
+        if (active && !suppliedProjects) {
+          setTargetError(e instanceof Error ? e.message : String(e));
+        }
+      });
+    return () => { active = false; };
+  }, [reloadSignal, suppliedProjects]);
+  const hrefOf = useMemo(() => issueUrlResolver(connections), [connections]);
+  const projects = suppliedProjects ?? loadedProjects ?? (project ? [project] : []);
+  const defaultRepo = defaultRepositoryId ?? connections?.default_repository_id;
 
   // `create` = the new-card form; a card_key = that card's inline editor.
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
+  const [target, setTarget] = useState<CardTarget>({ projectId: "", repositoryId: null });
   const [busy, setBusy] = useState(false);
 
-  const projectCards = filterCardsForProject(cards, project ?? null, defaultRepositoryId);
+  const projectCards = filterCardsForProject(cards, project ?? null, defaultRepo);
   const shown = projectCards.filter((c) => matchesQuery(c, query)).sort(byPriority);
+  const activeProjects = projects.filter((candidate) => !candidate.archived);
+  const editCard = cards.find((card) => card.card_key === editing);
+  const selectedProject = activeProjects.find((candidate) => candidate.id === target.projectId);
+  const needsRepository = !editCard?.issue_ref && !!target.projectId && target.repositoryId === null;
 
-  function open(target: "create" | Card) {
-    setEditing(target === "create" ? "create" : target.card_key);
-    setDraft(target === "create" ? EMPTY_DRAFT : draftOf(target));
+  function open(card: "create" | Card) {
+    setEditing(card === "create" ? "create" : card.card_key);
+    setDraft(card === "create" ? EMPTY_DRAFT : draftOf(card));
+    const repoId = (card === "create" ? null : card.repository_id) ?? defaultRepo ?? null;
+    const repoProject = activeProjects.find((candidate) =>
+      repoId !== null && candidate.repositoryIds.includes(repoId),
+    );
+    if (card === "create" && project) {
+      setTarget(targetForProject(project));
+    } else {
+      setTarget({ projectId: repoProject?.id ?? "", repositoryId: repoId });
+    }
     setError(null);
   }
 
   async function save() {
+    if (needsRepository) return;
     if (!draft.title.trim()) {
       setError("a card needs a title");
       return;
@@ -109,12 +171,21 @@ export default function BacklogView({
     setBusy(true);
     try {
       if (editing === "create") {
-        await createCard({ ...fields, ...(project ? { repository_id: project.repositoryIds[0] } : {}) });
+        await createCard({
+          ...fields,
+          ...(target.repositoryId !== null ? { repository_id: target.repositoryId } : {}),
+        });
         reload(); // a create changes the list, not one card — refetch
-      } else if (editing) {
+      } else if (editCard) {
         // Edits of an existing card go through the same optimistic path as a
         // board move, so a rejected PATCH rolls the row back.
-        await mutate(editing, fields);
+        const currentRepo = editCard.repository_id ?? defaultRepo ?? null;
+        await mutate(editCard.card_key, {
+          ...fields,
+          ...(!editCard.issue_ref && target.repositoryId !== currentRepo
+            ? { repository_id: target.repositoryId }
+            : {}),
+        });
       }
       setEditing(null);
     } catch (e) {
@@ -122,6 +193,67 @@ export default function BacklogView({
     } finally {
       setBusy(false);
     }
+  }
+
+  function targetFields(card?: Card) {
+    if (card?.issue_ref) {
+      const repo = projects
+        .flatMap(projectRepositories)
+        .find((candidate) => candidate.id === card.repository_id);
+      return (
+        <p>
+          Repository: {repo?.path ?? card.issue_ref.split("#")[0]} · Issue: {card.issue_ref}
+        </p>
+      );
+    }
+    const repositories = projectRepositories(selectedProject);
+    return (
+      <>
+        <div className="card-form__row">
+          <label>
+            Project
+            <select
+              className="card-select"
+              value={target.projectId}
+              disabled={busy}
+              onChange={(e) => {
+                const next = activeProjects.find((candidate) => candidate.id === e.target.value);
+                setTarget(next ? targetForProject(next) : {
+                  projectId: "",
+                  repositoryId: defaultRepo ?? null,
+                });
+              }}
+            >
+              <option value="">Tenant default</option>
+              {activeProjects.map((candidate) => (
+                <option key={candidate.id} value={candidate.id}>{candidate.name}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Repository
+            <select
+              className="card-select"
+              value={repositories.length > 0 ? (target.repositoryId ?? "") : ""}
+              disabled={busy || !repositories.length}
+              onChange={(e) => {
+                setTarget({ ...target, repositoryId: Number(e.target.value) });
+              }}
+            >
+              {!repositories.length && (
+                <option value="">{selectedProject ? "No connected repositories" : "Tenant default"}</option>
+              )}
+              {repositories.map((repo) => <option key={repo.id} value={repo.id}>{repo.path}</option>)}
+            </select>
+          </label>
+        </div>
+        {selectedProject?.repositoryIssues?.map(({ path, provider, reason }) => (
+          <p className="col-empty" key={`${provider}:${path}:${reason}`}>
+            {path}: {repositoryReason(reason)}
+          </p>
+        ))}
+      </>
+    );
   }
 
   async function remove(card: Card) {
@@ -153,19 +285,26 @@ export default function BacklogView({
           onClick={() => {
             open("create");
           }}
-          disabled={editing === "create"}
+          disabled={
+            editing === "create" ||
+            project?.archived === true ||
+            (suppliedProjects === undefined && loadedProjects === null)
+          }
         >
           + New card
         </button>
       </CardFilterBar>
 
       <CardBanners error={error} notice={notice} />
+      {targetError && <p className="banner banner--error">{targetError}</p>}
 
       {editing === "create" && (
         <CardForm
           draft={draft}
           onDraft={setDraft}
           busy={busy}
+          targetFields={targetFields()}
+          needsRepository={needsRepository}
           onSave={() => {
             void save();
           }}
@@ -192,6 +331,8 @@ export default function BacklogView({
                 draft={draft}
                 onDraft={setDraft}
                 busy={busy}
+                targetFields={targetFields(card)}
+                needsRepository={needsRepository}
                 onSave={() => {
                   void save();
                 }}
@@ -231,12 +372,16 @@ function CardForm({
   draft,
   onDraft,
   busy,
+  targetFields,
+  needsRepository,
   onSave,
   onCancel,
 }: {
   draft: Draft;
   onDraft: (d: Draft) => void;
   busy: boolean;
+  targetFields: React.ReactNode;
+  needsRepository: boolean;
   onSave: () => void;
   onCancel: () => void;
 }) {
@@ -271,6 +416,7 @@ function CardForm({
         }}
         aria-label="Acceptance criteria"
       />
+      {targetFields}
       <div className="card-form__row">
         <select
           className="card-select"
@@ -332,7 +478,7 @@ function CardForm({
         />
       </div>
       <div className="card-form__actions">
-        <button className="primary-btn" type="submit" disabled={busy}>
+        <button className="primary-btn" type="submit" disabled={busy || needsRepository}>
           {busy ? "Saving…" : "Save"}
         </button>
         <button className="card-btn" type="button" onClick={onCancel} disabled={busy}>

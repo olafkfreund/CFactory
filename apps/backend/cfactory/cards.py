@@ -225,6 +225,7 @@ class CardRow(Base):
     # card pointing at a repository that is gone falls back to the default (see
     # ``resolve_repository``).
     repository_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     # Mirrored FROM GitHub, never pushed to it: GitHub is the record of truth for
     # these (see cfactory.github_sync — GitHub wins on conflict).
@@ -263,6 +264,7 @@ class CardRow(Base):
 
     __table_args__ = (
         Index("ix_cards_tenant_id_card_key", "tenant_id", "card_key", unique=True),
+        Index("ix_cards_tenant_id_project_id", "tenant_id", "project_id"),
         # Import idempotency, enforced by the DATABASE rather than by an
         # application-level "does this exist?" check (RFC-0020 §3.6). The check
         # loses a race between two concurrent polls; the constraint does not.
@@ -361,6 +363,7 @@ class Card(BaseModel):
     # Which repository this card targets, or NULL for the tenant's default
     # (RFC-0020 §3.3, phase 8).
     repository_id: int | None = None
+    project_id: str | None = None
     issue_state: str | None
     labels: list[str]
     github_sync_error: str | None
@@ -645,6 +648,7 @@ _LATE_COLUMNS = {
     # Phase 8: which repository this card targets. NULL = the tenant default, so
     # every existing card keeps behaving exactly as it did.
     "repository_id": "",
+    "project_id": "",
     # Factory#375: when this card's comment thread was last read in full. NULL on
     # every existing card, which is exactly what it means — never read — so the
     # next poll backfills rather than claiming an empty thread is complete.
@@ -681,6 +685,7 @@ _DROPPED_INDEXES = ("ix_tenant_git_credential_tenant",)
 # create_all — without it two concurrent polls duplicate every card.
 _LATE_INDEXES = (
     "CREATE INDEX IF NOT EXISTS ix_cards_issue_ref ON cards (issue_ref)",
+    "CREATE INDEX IF NOT EXISTS ix_cards_tenant_id_project_id ON cards (tenant_id, project_id)",
     "CREATE UNIQUE INDEX IF NOT EXISTS ix_cards_tenant_id_issue_ref"
     " ON cards (tenant_id, issue_ref)",
     # Phase 8's replacement for the per-tenant credential index, on a table that
@@ -882,7 +887,7 @@ class CardStore:
             row = session.scalars(stmt).first()
             return self._card(row) if row is not None else None
 
-    def create(self, data: CardCreate) -> Card:
+    def create(self, data: CardCreate, *, project_id: str | None = None) -> Card:
         """Insert a card, assigning a key when the caller omitted one.
 
         Raises :class:`DuplicateCardKeyError` if the tenant already holds that key —
@@ -897,7 +902,7 @@ class CardStore:
             with self._session.begin() as session:
                 if not fields.get("card_key"):
                     fields["card_key"] = self._next_card_key(session)
-                row = CardRow(**fields, tenant_id=tenant)
+                row = CardRow(**fields, tenant_id=tenant, project_id=project_id)
                 session.add(row)
                 session.flush()
                 return self._card(row)
@@ -1012,6 +1017,7 @@ class CardStore:
                 description=description,
                 status="backlog",
                 repository_id=repository_id,
+                project_id=binding.get("aifactory_project_id"),
                 kind="investigation",
                 stage_runs={
                     "investigate": {
@@ -1835,6 +1841,16 @@ class CardStore:
         except GitResourceNotFoundError:
             return None
         return resolved.repository.id if resolved else None
+
+    def project_id_for_card_create(self, data: CardCreate) -> str | None:
+        """Read the card's repository binding without resolving git credentials."""
+        try:
+            resolved = self.resolve_repository(
+                repository_id=data.repository_id, project=_issue_project(data.issue_ref)
+            )
+        except GitResourceNotFoundError:
+            return None
+        return resolved.repository.aifactory_project_id if resolved else None
 
     def seed_git_config_from_env(self, settings: Settings | None = None) -> GitConfig | None:
         """Materialise this tenant's config from the legacy env vars. Once.

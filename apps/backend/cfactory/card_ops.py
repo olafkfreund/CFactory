@@ -334,6 +334,7 @@ def create_card(
     ctx: AuditContext,
     data: CardCreate,
     *,
+    project_id: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> Card:
     """Create a card, audit it, and run the intake hook.
@@ -345,7 +346,7 @@ def create_card(
     Propagates :class:`~cfactory.cards.DuplicateCardKeyError` when the key is
     taken.
     """
-    card = store.create(data)
+    card = store.create(data, project_id=project_id)
     _record(ctx, kind="create_card", card_key=card.card_key, status_code=int(HTTPStatus.CREATED))
     return _intake(store, ctx, _github(store, ctx, card, transport), transport)
 

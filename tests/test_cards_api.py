@@ -12,13 +12,16 @@ an autouse fixture restores OPEN mode.
 
 from __future__ import annotations
 
+import json
+
 import pytest
-from cfactory import api_deps
+from cfactory import api_deps, config, mcp
 from cfactory.app import audit_dep, cards_store_dep, create_app
 from cfactory.audit import AuditStore
 from cfactory.auth import reset_keystore, set_keys
 from cfactory.cards import CardStore
 from cfactory.config import Settings
+from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
 from fastapi.testclient import TestClient
 
 # Not a credential: the HMAC anchor for the temp audit chain in these tests.
@@ -85,6 +88,7 @@ def test_crud_round_trip(client):
     assert body["card_key"] == "FCT-42"
     assert body["acceptance_criteria"] == ["cards persist", "REST CRUD works"]
     assert body["correlation_key"] is None  # planned, not yet in the factory
+    assert body["project_id"] is None
 
     assert client.get("/api/cards/FCT-42").json()["title"] == "Ship the planning board"
 
@@ -108,6 +112,45 @@ def test_unknown_card_is_404(client):
     assert client.patch("/api/cards/nope", json={"status": "done"}).status_code == 404
     deleted = client.delete("/api/cards/nope")
     assert deleted.status_code == 404
+
+
+@pytest.mark.parametrize("surface", ["rest", "mcp"])
+def test_create_uses_resolved_repository_project(client, cards, audit, monkeypatch, surface):
+    connection = cards.create_connection(GitConnectionCreate(provider="github"))
+    cards.create_repository(
+        connection.id, GitRepositoryCreate(project="acme/default", aifactory_project_id="default")
+    )
+    repo = cards.create_repository(
+        connection.id, GitRepositoryCreate(project="acme/widgets", aifactory_project_id="widgets")
+    )
+    args = {"title": "t", "repository_id": repo.id}
+    headers = {"Authorization": "Bearer k_rw"}
+    set_keys(RW)
+    if surface == "rest":
+        response = client.post("/api/cards", json=args, headers=headers)
+        assert response.status_code == 201, response.text
+        card = response.json()
+    else:
+        monkeypatch.setattr(mcp, "cards_store_dep", lambda _tenant=None: cards)
+        monkeypatch.setattr(mcp, "get_audit_store", lambda: audit)
+        monkeypatch.delenv("CFACTORY_MCP_SECRET", raising=False)
+        config.reset_settings()
+        response = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "cfactory_create_card", "arguments": args},
+            },
+        )
+        assert response.status_code == 200, response.text
+        card = json.loads(response.json()["result"]["content"][0]["text"])
+    assert card["project_id"] == "widgets"
+    assert client.get(f"/api/cards/{card['card_key']}", headers=headers).json()["project_id"] == (
+        "widgets"
+    )
 
 
 def test_duplicate_card_key_is_409(client):
@@ -170,17 +213,17 @@ def test_real_criteria_still_round_trip_and_an_empty_list_is_still_legal(client)
     )
     assert empty.status_code == 201
     assert empty.json()["acceptance_criteria"] == []
+
+
 # ── unknown fields are rejected, not dropped (#322) ──────────────────────────
 
 
-def test_a_server_owned_field_in_a_create_body_is_refused(client):
-    """`tenant_id` is derived from the credential and appears in no request
-    schema. Sending it used to be accepted with the key silently discarded, so
-    the caller was told a write it did not get had landed."""
-    resp = client.post("/api/cards", json={"title": "t", "tenant_id": "someone-else"})
+@pytest.mark.parametrize("field", ["tenant_id", "project_id"])
+def test_a_server_owned_field_in_a_create_body_is_refused(client, field):
+    resp = client.post("/api/cards", json={"title": "t", field: "someone-else"})
 
     assert resp.status_code == 422
-    assert "tenant_id" in resp.text
+    assert field in resp.text
     # And the write did not half-happen: nothing was created from the rest.
     assert client.get("/api/cards").json()["count"] == 0
 

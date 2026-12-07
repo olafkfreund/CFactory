@@ -221,4 +221,4 @@ redeploy of code.
 
 ## Deviations
 
-None yet.
+Step 2: the A6 member create-then-read test moves to step 4, where roles exist; step 2 checks that investigation cards store and return the binding's project_id.

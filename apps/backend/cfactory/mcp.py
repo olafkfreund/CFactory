@@ -1412,7 +1412,14 @@ def _tool_card_comments(args: dict[str, Any], ctx: ToolContext) -> Any:
 
 
 def _tool_create_card(args: dict[str, Any], ctx: ToolContext) -> Any:
-    card = card_ops.create_card(ctx.cards, ctx.audit, CardCreate(**args), transport=ctx.transport)
+    data = CardCreate(**args)
+    card = card_ops.create_card(
+        ctx.cards,
+        ctx.audit,
+        data,
+        project_id=ctx.cards.project_id_for_card_create(data),
+        transport=ctx.transport,
+    )
     return card.model_dump(mode="json")
 
 

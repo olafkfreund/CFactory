@@ -147,7 +147,13 @@ def create_card(
 
     409 if the tenant already holds that key."""
     try:
-        return card_ops.create_card(store, AuditContext(audit, actor), req, transport=transport)
+        return card_ops.create_card(
+            store,
+            AuditContext(audit, actor),
+            req,
+            project_id=store.project_id_for_card_create(req),
+            transport=transport,
+        )
     except DuplicateCardKeyError as exc:
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT, detail=f"card already exists: {exc.args[0]!r}"

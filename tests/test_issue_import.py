@@ -17,9 +17,8 @@ The three properties that carry weight, each with a test named for it:
 
 from __future__ import annotations
 
-import re
-
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
@@ -32,6 +31,7 @@ from cfactory.card_intake import maybe_dispatch
 from cfactory.card_ops import AuditContext, StageRefusedError
 from cfactory.cards import CardCreate, CardStore, DuplicateIssueRefError
 from cfactory.config import Settings
+from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
 from cfactory.issue_import import import_issues
 from fastapi.testclient import TestClient
 from runners.github.providers.gitlab_provider import GitLabProvider
@@ -162,6 +162,22 @@ def test_backfill_turns_every_open_issue_into_a_card(cards, host):
     assert result["imported"] == 2
     titles = {c.title for c in cards.list()}
     assert titles == {"Issue 1", "Issue 2"}
+
+
+def test_imported_cards_carry_the_repository_project(cards, host, settings):
+    connection = cards.create_connection(
+        GitConnectionCreate(provider="github", base_url=settings.github_api_url)
+    )
+    repo = cards.create_repository(
+        connection.id, GitRepositoryCreate(project=_REPO, aifactory_project_id="widgets")
+    )
+
+    result = _import(cards, host, repository_id=repo.id)
+
+    assert result["ok"] is True and result["imported"] == 2
+    assert {(card.repository_id, card.project_id) for card in cards.list()} == {
+        (repo.id, "widgets")
+    }
 
 
 def test_backfill_asks_for_open_issues_and_never_for_prs(cards, host):

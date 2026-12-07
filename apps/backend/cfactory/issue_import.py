@@ -255,7 +255,12 @@ def _next_watermark(issues: list[IssueData], previous: datetime | None) -> datet
 
 
 def _import_one(
-    store: CardStore, ref: IssueRef, issue: IssueData, repository_id: int | None = None
+    store: CardStore,
+    ref: IssueRef,
+    issue: IssueData,
+    repository_id: int | None = None,
+    *,
+    project_id: str | None = None,
 ) -> str:
     """Upsert one issue into a card. Returns what happened, for the tally.
 
@@ -282,7 +287,8 @@ def _import_one(
                     # repository rather than against whatever the tenant's default
                     # happens to be later.
                     repository_id=repository_id,
-                )
+                ),
+                project_id=project_id,
             )
             # The two mirrored columns are absent from CardCreate on purpose — a
             # caller must not be able to assert something the host never said —
@@ -543,10 +549,11 @@ def import_issues(  # noqa: PLR0913 — every parameter after `store` is keyword
     issues = [issue for issue in issues if not _is_pull_request(issue)]
 
     tally = {"imported": 0, "updated": 0, "skipped": 0}
+    project_id = git.aifactory_project_id if git.repository_id is not None else None
     for issue in issues:
         ref = IssueRef(target, issue.number)
         try:
-            tally[_import_one(store, ref, issue, git.repository_id)] += 1
+            tally[_import_one(store, ref, issue, git.repository_id, project_id=project_id)] += 1
         except Exception as exc:  # noqa: BLE001 — one malformed issue must not
             # abandon the other 199. Counted as skipped and logged.
             logger.warning("could not import %s: %s", ref, exc)

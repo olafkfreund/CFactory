@@ -33,8 +33,8 @@ files:
   - apps/backend/cfactory/routes_connect.py # A2
   - apps/backend/cfactory/investigations.py # A6, A7
   - apps/backend/cfactory/routes_investigations.py
-  - tests/test_connect.py # A2, if it exists; else in test_card_access.py
-  - tests/test_investigations_api.py # A7, if it exists
+  - tests/test_connect_vscode.py # A2
+  - tests/test_investigation*.py # A6, A7: existing investigation tests that need the project
   - tests/test_card_intake.py # A3
   - apps/backend/cfactory/projects.py
   - apps/backend/migrations/versions/*_card_project_id.py

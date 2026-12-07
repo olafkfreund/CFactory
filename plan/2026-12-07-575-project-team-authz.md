@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 575
 spec: spec/2026-12-07-575-project-team-authz.md
 coders:
@@ -150,21 +150,44 @@ live path; tests fake the endpoint.
    project or enterprise or auth"` and then the whole backend suite.
    - A2: `routes_connect.py` token and vscode handoff return 403 for a
      `cockpit` key when an issuer is configured; `mcp.py` refuses `cockpit`
-     keys then. Tests for both endpoints and MCP with a cockpit key and a
+     keys then, checked before both authentication success paths
+     (including the legacy MCP secret branch at `mcp.py:1262-1274`), with a
+     test where the cockpit key also equals a legacy MCP secret. Tests for both endpoints and MCP with a cockpit key and a
      separate service key.
    - A3: PATCH of `repository_id`/`issue_ref` checks member on the
      destination project (admin for project-less) and updates
      `project_id`; dispatch (`card_intake.py:887-908`) checks the resolved
      target's project equals the card's and the caller holds member;
      refusal is 403 with no upstream request (assert the fake transport saw
-     none).
+     none). The same check runs on the implicit path: create or promote of
+     a ready card reaches `dispatch_card` through `card_ops.py:143` and
+     `card_intake.py:814-838`, and Git sync runs before intake at
+     `card_ops.py:379`; check before any of them contacts upstream, and test
+     promotion as well as explicit dispatch.
+   - A3b: the repository actually contacted must be the authorized one:
+     Git sync fetches from `issue_ref.project` (`github_sync.py:202-204`)
+     and import honours an explicit `project` (`issue_import.py:483-487`),
+     while resolution prefers `repository_id` (`cards.py:1813-1825`). Refuse
+     (422) a card or import whose `issue_ref` project differs from the
+     authorized repository before fetching; test mismatched inputs on sync
+     and import.
    - A4: `issue_import.py:306` and `351-355` skip cards the caller may not
-     change and do not count them; test an admin-reassigned card.
+     change and do not count them; test an admin-reassigned card. A
+     restricted (grants-mode) import never advances the shared repository
+     watermark (`issue_import.py:565-581`): only unrestricted passes do,
+     and its counts are computed from visible cards; test a restricted
+     import followed by an incremental poll that still sees the skipped
+     update.
    - A7: the sweep enables investigations, covers all card operations,
      investigation create/dispatch/recover/run/logs/lease/stop and both
      project routes, and compares status and body of an invisible card
-     with the same route's missing-card answer; 403 only for visible but
-     insufficient role.
+     with the same route's missing-card answer for the same key, in two
+     isolated fixtures (missing vs present-but-invisible), because
+     `routes_cards.py:53-54` puts the key in the body; 403 only for visible
+     but insufficient role. Investigation dispatch answers a missing card
+     with 409 (`investigations.py:324-331`); in grants mode an invisible
+     card gets the same 409 there, so the sweep compares against the
+     route's own missing-card answer, not a fixed 404.
    Traps: count after filtering; keep the 404 body identical to today's.
 
 5. Docs (manager). `docs/dev/environment-reference.md`:
@@ -178,6 +201,12 @@ live path; tests fake the endpoint.
 Codex `gpt-6-luna` round 1 (2026-12-07): NOT READY, seven P1, all
 confirmed and folded in as spec amendments A1-A7 and the step additions
 above.
+
+Codex `gpt-6-luna` round 2: NOT READY, three P1 (implicit dispatch path,
+issue repository actually contacted, legacy MCP secret branch) and two P2
+(shared import watermark, sweep baseline), all confirmed and folded into
+steps 4 (A2, A3, A3b, A4, A7). Review cap reached; the diff review is the
+backstop.
 
 ## Tests
 

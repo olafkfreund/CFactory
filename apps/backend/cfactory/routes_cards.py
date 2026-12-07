@@ -326,8 +326,8 @@ def update_card(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; the
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT, detail={"reason": "investigation_card"}
         ) from None
-    except card_ops.TargetLockedError as exc:
-        raise HTTPException(status_code=HTTPStatus.CONFLICT, detail=str(exc)) from None
+    except card_ops.TargetLockedError:
+        raise HTTPException(status_code=HTTPStatus.CONFLICT, detail="target_locked") from None
     except DuplicateIssueRefError as exc:
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT,

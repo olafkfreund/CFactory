@@ -13,6 +13,7 @@ an autouse fixture restores OPEN mode.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from alembic import command
@@ -526,6 +527,81 @@ def test_app_boot_adds_registry_columns_to_old_unstamped_schema(old_repository_s
     with TestClient(create_app()), engine.connect() as conn:
         defaults = conn.execute(text("SELECT DISTINCT import_enabled, source FROM git_repository"))
         assert defaults.all() == [(True, "manual")]
+
+
+_ISSUE_WRITEBACK_COLUMNS = {
+    "issue_state_wanted": ("VARCHAR(8)", True),
+    "issue_state_rev": ("INTEGER", False),
+    "issue_create_attempt": ("VARCHAR(36)", True),
+    "issue_create_target": ("VARCHAR(512)", True),
+    "issue_create_started_at": ("DATETIME", True),
+}
+
+
+@pytest.mark.parametrize("stamped", [True, False], ids=["migration", "old-schema-boot"])
+def test_issue_writeback_columns_on_existing_cards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stamped: bool
+) -> None:
+    url = f"sqlite:///{tmp_path / 'old.db'}"
+    config_ = db.alembic_config(url)
+    previous = "d471b8e3f620"
+    command.upgrade(config_, previous)
+    engine = create_engine(url)
+    insert_card = text(
+        "INSERT INTO cards (card_key, title, acceptance_criteria, created_at, updated_at)"
+        " VALUES (:key, 'Test card', '[]', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+    )
+    try:
+        with engine.begin() as conn:
+            conn.execute(insert_card, {"key": "existing"})
+            if not stamped:
+                conn.execute(text("DROP TABLE alembic_version"))
+
+        if stamped:
+            command.upgrade(config_, "head")
+        else:
+            settings = Settings(
+                database_url=url, subscribe_upstreams=False, live_progress=False, import_poll=False
+            )
+            monkeypatch.setattr(app_module, "get_settings", lambda: settings)
+            monkeypatch.setattr(db, "get_settings", lambda: settings)
+            monkeypatch.setattr(cards_module, "_cards_store", None)
+            with TestClient(create_app()):
+                card = cards_module.get_cards_store(settings).get("existing")
+                assert card is not None
+                assert _ISSUE_WRITEBACK_COLUMNS.keys().isdisjoint(card.model_dump())
+
+        columns = {
+            c["name"]: (str(c["type"]), c["nullable"]) for c in inspect(engine).get_columns("cards")
+        }
+        assert {
+            name: columns.get(name) for name in _ISSUE_WRITEBACK_COLUMNS
+        } == _ISSUE_WRITEBACK_COLUMNS
+        with engine.begin() as conn:
+            conn.execute(insert_card, {"key": "new"})
+            rows = conn.execute(
+                text(
+                    "SELECT card_key, issue_state_wanted, issue_state_rev, issue_create_attempt,"
+                    " issue_create_target, issue_create_started_at FROM cards ORDER BY card_key"
+                )
+            ).all()
+            assert [tuple(row) for row in rows] == [
+                ("existing", None, 0, None, None, None),
+                ("new", None, 0, None, None, None),
+            ]
+
+        if stamped:
+            command.downgrade(config_, previous)
+            assert _ISSUE_WRITEBACK_COLUMNS.keys().isdisjoint(
+                c["name"] for c in inspect(engine).get_columns("cards")
+            )
+            with engine.connect() as conn:
+                assert conn.scalars(text("SELECT card_key FROM cards ORDER BY card_key")).all() == [
+                    "existing",
+                    "new",
+                ]
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize(

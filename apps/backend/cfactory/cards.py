@@ -239,6 +239,12 @@ class CardRow(Base):
     # about the fact that it may now be stale.
     github_sync_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
+    issue_state_wanted: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    issue_state_rev: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    issue_create_attempt: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    issue_create_target: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    issue_create_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
     # ── Issue comments (Factory#375) ─────────────────────────────────────────
     # When this card's comment thread was last read IN FULL and successfully.
     # NULL is load-bearing and is the whole reason this column exists: without
@@ -643,6 +649,11 @@ class DuplicateIssueRefError(Exception):
 _LATE_COLUMNS = {
     "issue_ref": "",
     "issue_state": "",
+    "issue_state_wanted": "",
+    "issue_state_rev": "NOT NULL DEFAULT '0'",
+    "issue_create_attempt": "",
+    "issue_create_target": "",
+    "issue_create_started_at": "",
     "labels": "NOT NULL DEFAULT '[]'",
     "github_sync_error": "",
     "stage_runs": "NOT NULL DEFAULT '{}'",

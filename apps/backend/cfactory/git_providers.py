@@ -112,8 +112,8 @@ class IssueProvider(Protocol):
     """The slice of the canonical ``GitProvider`` the board actually uses.
 
     Deliberately narrow. The full protocol covers pull requests, reviews, merges
-    and labels; a planning board opens an issue, reads it back, lists the
-    project's issues to import them (RFC-0020 §3.6), and reads the repository
+    and labels; a planning board creates, reads and changes the state of issues,
+    lists the project's issues to import them (RFC-0020 §3.6), and reads the repository
     once to verify a tenant's configuration (§3.3) — and nothing else.
     Naming that subset means :class:`HttpGitHubProvider` does
     not have to carry fifteen ``NotImplementedError`` stubs to satisfy a type,
@@ -140,6 +140,12 @@ class IssueProvider(Protocol):
         raise NotImplementedError  # Protocol member
 
     async def fetch_issue(self, number: IssueRef) -> IssueData:
+        raise NotImplementedError  # Protocol member
+
+    async def close_issue(self, number: IssueRef) -> bool:
+        raise NotImplementedError  # Protocol member
+
+    async def reopen_issue(self, number: IssueRef) -> bool:
         raise NotImplementedError  # Protocol member
 
     async def fetch_issues(self, filters: IssueFilters | None = None) -> list[IssueData]:
@@ -380,6 +386,24 @@ class HttpGitHubProvider:
             resp = await client.get(f"/repos/{self._repo}/issues/{as_issue_int(number, 'GitHub')}")
             resp.raise_for_status()
             return self._parse_issue(resp.json())
+
+    async def close_issue(self, number: IssueRef) -> bool:
+        return await self._set_issue_state(number, "closed")
+
+    async def reopen_issue(self, number: IssueRef) -> bool:
+        return await self._set_issue_state(number, "open")
+
+    async def _set_issue_state(self, number: IssueRef, state: str) -> bool:
+        issue = as_issue_int(number, "GitHub")
+        try:
+            async with self._client() as client:
+                resp = await client.patch(
+                    f"/repos/{self._repo}/issues/{issue}", json={"state": state}
+                )
+                resp.raise_for_status()
+        except httpx.HTTPError:
+            return False
+        return True
 
     async def fetch_issues(self, filters: IssueFilters | None = None) -> list[IssueData]:
         """List the repo's issues, **paging to completion** up to ``limit``.

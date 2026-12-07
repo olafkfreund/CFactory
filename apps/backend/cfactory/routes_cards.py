@@ -45,8 +45,10 @@ from .cards import (
     CardUpdate,
     DuplicateCardKeyError,
     DuplicateIssueRefError,
+    IssueState,
 )
 from .enterprise import identity_dep
+from .routes_git_config import tenant_dep
 
 router = APIRouter(tags=["cards"])
 
@@ -135,6 +137,16 @@ def list_cards(  # noqa: PLR0913 — independent authorization and operation inp
     return card_ops.list_cards(
         store, status=status, milestone=milestone, assignee=assignee, tier=tier, access=access
     )
+
+
+@router.get("/api/tenants/{tenant}/cards/issue-state-pending")
+def pending_issue_states(
+    tenant: Annotated[str, Depends(tenant_dep)],
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
+    _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
+) -> card_ops.PendingIssueStates:
+    return card_ops.list_pending_issue_states(store.scoped(tenant), access)
 
 
 @router.post("/api/cards", status_code=HTTPStatus.CREATED)
@@ -333,6 +345,48 @@ def update_card(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; the
             status_code=HTTPStatus.CONFLICT,
             detail=f"another card already tracks issue {exc.args[0]!r}",
         ) from None
+
+
+class IssueStateConfirmation(BaseModel):
+    wanted: IssueState
+
+
+class IssueStateResult(BaseModel):
+    ok: bool
+    error: str | None
+
+
+@router.post(
+    "/api/cards/{card_key}/actions/issue-state",
+    responses={409: {"description": "No pending intent or the requested state changed"}},
+)
+def confirm_issue_state(  # noqa: PLR0913 — FastAPI dependencies
+    card_key: str,
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
+    audit: Annotated[AuditStore, Depends(audit_dep)],
+    transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
+    _scope: Annotated[str | None, Depends(require_scope("write"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
+    actor: Annotated[str, Depends(identity_dep)],
+    confirmation: IssueStateConfirmation | None = None,
+) -> IssueStateResult:
+    """Confirm the pending issue state change and record its delivery in the audit trail."""
+    try:
+        error = card_ops.confirm_issue_state(
+            store,
+            AuditContext(audit, actor),
+            card_key,
+            expected=confirmation.wanted if confirmation else None,
+            transport=transport,
+            access=access,
+        )
+    except CardNotFoundError:
+        raise _not_found(card_key) from None
+    except card_ops.NoPendingIssueStateError:
+        raise HTTPException(HTTPStatus.CONFLICT, "no_pending_issue_state") from None
+    except card_ops.IssueStateChangedError:
+        raise HTTPException(HTTPStatus.CONFLICT, "issue_state_changed") from None
+    return IssueStateResult(ok=error is None, error=error)
 
 
 @router.post("/api/cards/{card_key}/sync-github")

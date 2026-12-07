@@ -107,6 +107,7 @@ logger = logging.getLogger(__name__)
 
 # The board columns. A card moves between these; there is no other status space.
 CardStatus = Literal["backlog", "ready", "in_progress", "blocked", "done"]
+IssueState = Literal["closed", "open"]
 # RFC-0011 difficulty tiers, reused verbatim so a card can be dispatched to the
 # intake path that already understands them.
 CardTier = Literal["low", "medium", "hard"]
@@ -239,7 +240,7 @@ class CardRow(Base):
     # about the fact that it may now be stale.
     github_sync_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
-    issue_state_wanted: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    issue_state_wanted: Mapped[IssueState | None] = mapped_column(String(8), nullable=True)
     issue_state_rev: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     issue_create_attempt: Mapped[str | None] = mapped_column(String(36), nullable=True)
     issue_create_target: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -403,10 +404,15 @@ class Card(BaseModel):
 
     # Not a field, so the wire schema is unchanged. ``CardStore._card`` sets it.
     _kind: str = PrivateAttr(default="work")
+    _issue_intent: tuple[IssueState | None, int] = PrivateAttr(default=(None, 0))
 
     @property
     def is_investigation(self) -> bool:
         return self._kind == "investigation"
+
+    @property
+    def issue_intent(self) -> tuple[IssueState | None, int]:
+        return self._issue_intent
 
 
 class CardCreate(BaseModel):
@@ -852,6 +858,7 @@ class CardStore:
         """The one place a row becomes a :class:`Card`, so ``_kind`` is always set."""
         card = Card.model_validate(row)
         card._kind = row.kind
+        card._issue_intent = (row.issue_state_wanted, row.issue_state_rev)
         return card
 
     def list(
@@ -967,6 +974,48 @@ class CardStore:
         return row.tenant_id == card.tenant_id and _as_utc(row.updated_at) == _as_utc(
             card.updated_at
         )
+
+    def pending_issue_states(self) -> Sequence[Card]:
+        stmt = self._select().where(CardRow.issue_state_wanted.is_not(None))
+        with self._session() as session:
+            return [self._card(row) for row in session.scalars(stmt)]
+
+    def issue_state_snapshot(self, card_key: str) -> Card | None:
+        with self._session.begin() as session:
+            self._lock_card(session, card_key)
+            row = self._get_row(session, card_key)
+            if row is None:
+                return None
+            card = self._card(row)
+            if self._card_write_check is not None:
+                self._card_write_check(card)
+            return card
+
+    def finish_issue_state(self, card: Card, error: str | None) -> None:
+        wanted, revision = card.issue_intent
+        store = self.scoped(card.tenant_id)
+        with store._session.begin() as session:
+            store._lock_card(session, card.card_key)
+            row = store._get_row(session, card.card_key)
+            if row is None or (row.issue_state_wanted, row.issue_state_rev) != (wanted, revision):
+                return
+            row.github_sync_error = error
+            if error is None:
+                row.issue_state = wanted
+                row.issue_state_wanted = None
+            row.updated_at = _now()
+
+    def update_issue_mirror(
+        self, card: Card, changes: dict[str, object], *, expected: Card | None = None
+    ) -> Card | None:
+        def prepare(current: Card) -> None:
+            if current.issue_intent[0] is not None or current.issue_intent != card.issue_intent:
+                changes.pop("status", None)
+                changes.pop("github_sync_error", None)
+            if current.issue_intent != card.issue_intent:
+                changes.pop("issue_state", None)
+
+        return self.update(card.card_key, changes, expected=expected, prepare=prepare)
 
     def update(
         self,

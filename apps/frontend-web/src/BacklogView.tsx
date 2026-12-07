@@ -94,10 +94,10 @@ export default function BacklogView({
 }) {
   const [filters, setFilters] = useState<CardFilters>({});
   const [query, setQuery] = useState("");
-  const { cards, loading, error, notice, mutate, runStage, reload, setError } = useCards(
-    filters,
-    reloadSignal,
-  );
+  const {
+    cards, loading, error, notice, mutate, runStage, reload, setError,
+    pendingIssues, confirmPendingIssue,
+  } = useCards(filters, reloadSignal);
   const [connections, setConnections] = useState<GitConnections | null>(null);
   const [loadedProjects, setLoadedProjects] = useState<CockpitProject[] | null>(null);
   const [targetError, setTargetError] = useState<string | null>(null);
@@ -352,6 +352,8 @@ export default function BacklogView({
                 card={card}
                 busy={busy}
                 issueHref={hrefOf(card)}
+                pendingIssue={pendingIssues.get(card.card_key)}
+                onConfirmIssueState={confirmPendingIssue}
                 onMutate={(patch) => {
                   void mutate(card.card_key, patch);
                 }}

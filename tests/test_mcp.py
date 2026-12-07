@@ -102,6 +102,7 @@ def test_initialize_and_tools_list(mcp_client):
         "cfactory_get_anomalies",
         # RFC-0019 Phase 2b board tools.
         "cfactory_list_cards",
+        "cfactory_list_pending_issue_states",
         "cfactory_get_card",
         # The imported issue discussion (Factory#375).
         "cfactory_card_comments",

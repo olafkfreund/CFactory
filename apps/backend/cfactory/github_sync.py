@@ -72,7 +72,7 @@ import httpx
 from runners.github.providers.protocol import IssueData
 
 from .audit import AuditStore
-from .cards import SYSTEM_ACTOR, Card, CardStore, DuplicateIssueRefError
+from .cards import SYSTEM_ACTOR, Card, CardStore, DuplicateIssueRefError, IssueState
 from .config import Settings, get_settings
 from .error_ref import error_reference
 from .git_config import PROJECT_PATTERN, UNRESOLVED_PROVIDER, GitTarget
@@ -204,6 +204,23 @@ def _fetch_issue(
     return run_sync(_provider(ref.project, target, transport).fetch_issue(ref.number))
 
 
+def apply_issue_state(
+    ref: IssueRef, wanted: IssueState, target: GitTarget, transport: httpx.BaseTransport | None
+) -> None:
+    if target.work_item_side.provider not in ("github", "gitlab"):
+        raise NotImplementedError("Issue state write-back is unsupported for this provider")
+    if not sync_enabled(target):
+        raise ValueError("Issue sync is not configured")
+    provider = _provider(ref.project, target, transport)
+    issue = run_sync(provider.fetch_issue(ref.number))
+    if "pull_request" in issue.raw_data or issue.state not in ("open", "closed"):
+        raise ValueError("The provider did not return an open or closed issue")
+    if issue.state != wanted:
+        change_state = provider.close_issue if wanted == "closed" else provider.reopen_issue
+        if not run_sync(change_state(ref.number)):
+            raise httpx.HTTPError("The provider rejected the issue state change")
+
+
 def _is_missing(exc: Exception) -> bool:
     """True when the host said the issue is not there (RFC-0020 §3.6).
 
@@ -240,10 +257,8 @@ def _status_for(issue_state: str, card_status: str) -> str | None:
 def _mirror(card: Card, ref: IssueRef, issue: IssueData) -> dict[str, Any]:
     """The card fields the issue overwrites — the provider-wins rule, in code.
 
-    Every mirrored value is taken from the issue unconditionally — that IS the
-    conflict rule; a local edit is not consulted, so it cannot win. The final
-    comparison against the card only drops no-op writes, it never protects a
-    local value.
+    A pending state confirmation keeps the board status and last sync error
+    while the issue's other fields continue to mirror.
 
     Reads only normalised ``IssueData``, so nothing host-shaped reaches a card:
     GitHub's ``[{"name": "bug"}]`` and GitLab's ``["bug"]`` have both already
@@ -253,7 +268,9 @@ def _mirror(card: Card, ref: IssueRef, issue: IssueData) -> dict[str, Any]:
     assignee, correlation_key. Those are planning-only and survive a sync
     untouched no matter what the issue says.
     """
-    changes: dict[str, Any] = {"github_sync_error": None, "issue_ref": str(ref)}
+    changes: dict[str, Any] = {"issue_ref": str(ref)}
+    if card.issue_intent[0] is None:
+        changes["github_sync_error"] = None
 
     if issue.title:
         changes["title"] = issue.title  # Provider wins: the issue's title is the title.
@@ -268,7 +285,7 @@ def _mirror(card: Card, ref: IssueRef, issue: IssueData) -> dict[str, Any]:
     if issue.state:
         changes["issue_state"] = issue.state
         status = _status_for(issue.state, card.status)
-        if status is not None:
+        if status is not None and card.issue_intent[0] is None:
             changes["status"] = status  # Provider wins on open/closed.
 
     return {field: v for field, v in changes.items() if getattr(card, field) != v}
@@ -334,19 +351,19 @@ def sync_card(  # noqa: PLR0913 — keyword-only seams: which settings, which tr
             # Deleted or transferred on the host (RFC-0020 §3.6). The card is
             # marked, NOT deleted: human planning data is not destroyed by a 404.
             changes["issue_state"] = "missing"
-        store.update(card.card_key, changes)
+        store.update_issue_mirror(card, changes)
         return {"synced": False, "ok": False, "created": False, "error": reason}
 
     changes = _mirror(card, ref, issue)
     try:
         if changes:
-            store.update(card.card_key, changes)
+            store.update_issue_mirror(card, changes)
     except DuplicateIssueRefError:
         # Another card in this tenant already holds this issue (RFC-0020 §3.6's
         # unique index). One issue, one card — so this sync stops rather than
         # producing a second projection of the same work.
         reason = f"another card already tracks {ref}"
-        store.update(card.card_key, {"github_sync_error": reason})
+        store.update_issue_mirror(card, {"github_sync_error": reason})
         return {"synced": False, "ok": False, "created": created, "error": reason}
     return {
         "synced": True,

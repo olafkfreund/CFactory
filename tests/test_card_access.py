@@ -324,8 +324,10 @@ def _person(email="member") -> dict[str, str]:
     return _headers(token=_id_token(email=f"{email}@example.com"))
 
 
-def _tool_call(env, name, *, email="member", arguments=None):
-    return env.client.post(
+def _tool_call(
+    env: _Board, name: str, *, email: str = "member", arguments: dict[str, Any] | None = None
+) -> httpx.Response:
+    response: httpx.Response = env.client.post(
         "/mcp",
         json={
             "jsonrpc": "2.0",
@@ -335,9 +337,10 @@ def _tool_call(env, name, *, email="member", arguments=None):
         },
         headers=_headers(_SERVICE, token=_id_token(email=f"{email}@example.com")),
     )
+    return response
 
 
-def _tool_result(response):
+def _tool_result(response: httpx.Response) -> Any:
     assert response.status_code == 200, response.text
     return json.loads(response.json()["result"]["content"][0]["text"])
 
@@ -461,6 +464,7 @@ _CARD_ROUTES = [
     ("POST", "/api/cards/{card_key}/actions/code", None),
     ("POST", "/api/cards/{card_key}/actions/test", None),
     ("POST", "/api/cards/{card_key}/actions/run", None),
+    ("POST", "/api/cards/{card_key}/actions/issue-state", None),
     (
         "POST",
         "/api/cards/{card_key}/actions/stop",
@@ -489,6 +493,7 @@ _CARD_ROUTES = [
     ("POST", "/api/cards/{key}/investigate/{run_id}/stop", None),
     ("GET", "/api/tenants/{tenant}/projects", None),
     ("GET", "/api/tenants/{tenant}/projects/resolve", None),
+    ("GET", "/api/tenants/{tenant}/cards/issue-state-pending", None),
 ]
 
 
@@ -513,7 +518,12 @@ def test_route_sweep_matches_invisible_and_missing(board):
         key
         for key in _mounted(hidden.client.app)
         if key[1].startswith(
-            ("/api/cards", "/api/investigations/cards", "/api/tenants/{tenant}/projects")
+            (
+                "/api/cards",
+                "/api/investigations/cards",
+                "/api/tenants/{tenant}/projects",
+                "/api/tenants/{tenant}/cards/",
+            )
         )
     }
     assert mounted == {(method, path) for method, path, _ in _CARD_ROUTES}
@@ -546,6 +556,8 @@ def test_route_sweep_matches_invisible_and_missing(board):
             assert a.json() == {"count": 0, "cards": []}
         elif path.endswith("sync-state"):
             assert a.json()["repositories"] == []
+        elif path.endswith("issue-state-pending"):
+            assert a.json() == {"pending": []}
         elif path.endswith("resolve"):
             assert a.json() == {"error": "unknown"}
         else:
@@ -780,6 +792,29 @@ def test_git_and_service_mutations_require_org_admin_in_grants_mode(board):
             == 200
         )
         assert env.client.put(service, json=payload, headers=headers).status_code == 200
+
+
+def test_pending_issue_states_obey_the_same_grants_over_rest_and_mcp(board):
+    env = board("pending-issue-states")
+    for project in ("visible", "private"):
+        card = env.store.create(
+            CardCreate(
+                card_key=f"PENDING-{project.upper()}", title=project, issue_ref=f"acme/{project}#1"
+            ),
+            project_id=project,
+        )
+        env.store.update(card.card_key, {"issue_state_wanted": "closed", "issue_state_rev": 1})
+    route = "/api/tenants/default/cards/issue-state-pending"
+    for email, expected in (
+        ("outsider", set()),
+        ("member", {"PENDING-VISIBLE"}),
+        ("owner", {"PENDING-VISIBLE", "PENDING-PRIVATE"}),
+    ):
+        rest = env.client.get(route, headers=_person(email)).json()
+        tool = _tool_result(_tool_call(env, "list_pending_issue_states", email=email))
+        assert tool == rest
+        assert {item["card_key"] for item in rest["pending"]} == expected
+    assert env.other_requests == []
 
 
 def test_registry_catalog_and_repository_reads_obey_grants_over_rest_and_mcp(board, monkeypatch):

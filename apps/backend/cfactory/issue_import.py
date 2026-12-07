@@ -223,7 +223,9 @@ def _changes_for(card: Card, issue: IssueData) -> dict[str, Any]:
     hidden; only ``status`` is left alone.
     """
     changes = _mapping(issue)
-    if not _entered_the_factory(card):
+    if card.issue_intent[0] is not None:
+        changes.pop("github_sync_error", None)
+    elif not _entered_the_factory(card):
         changes["status"] = _status_for(issue.state)
     return {field: value for field, value in changes.items() if getattr(card, field) != value}
 
@@ -317,7 +319,7 @@ def _import_one(  # noqa: PLR0913 — independent authorization and operation in
     changes = _changes_for(existing, issue)
     if changes:
         expected = existing if access.mode == "grants" else None
-        if store.update(existing.card_key, changes, expected=expected) is None and expected:
+        if store.update_issue_mirror(existing, changes, expected=expected) is None and expected:
             return None
     return "updated"
 

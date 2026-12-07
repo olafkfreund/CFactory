@@ -1,8 +1,8 @@
 """Board operations — ONE implementation per card mutation (RFC-0019 §3.3).
 
-The RFC's design law is "every board action a human can take has an identical
-REST + MCP equivalent". Two call sites, two transports, but the *operation* must
-be single-sourced: if the audit stamp or the not-found rule lived in
+REST and MCP share the core board operations. Confirming an issue state change
+is a cockpit action. The shared operations are single-sourced: if the audit
+stamp or the not-found rule lived in
 ``routes_cards`` and again in ``mcp``, parity would be a coincidence rather than
 a property.
 
@@ -23,14 +23,18 @@ is precisely the failure §3.3 exists to prevent.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from threading import Lock
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from fastapi import HTTPException
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from .access import TENANT_ACCESS, CardAccess
@@ -45,12 +49,19 @@ from .card_intake import (
     start_sequence,
     stop_stage,
 )
-from .cards import Card, CardCreate, CardList, CardStore, CardUpdate
+from .cards import Card, CardCreate, CardList, CardStore, CardUpdate, IssueCreateTarget, IssueState
 from .config import Settings, get_settings
+from .error_ref import error_reference
 from .git_config import GitTarget
-from .github_sync import IssueRef, maybe_sync, sync_card
+from .git_connections import GitResourceNotFoundError
+from .github_sync import IssueRef, apply_issue_state, maybe_sync, sync_card
 from .grants import Role
 from .issue_import import import_issues
+
+logger = logging.getLogger(__name__)
+
+# shortcut: the cockpit runs one process; use shared delivery locks before scaling it.
+_ISSUE_DELIVERY_LOCKS = tuple(Lock() for _ in range(64))
 
 # Audit rows carry a ``target_service``; a card mutation never leaves CFactory,
 # so it is attributed to CFactory itself rather than to an upstream factory.
@@ -76,6 +87,14 @@ class CardNotFoundError(Exception):
 
 class TargetLockedError(Exception):
     """A card with a tracked issue cannot be retargeted by an ordinary patch."""
+
+
+class NoPendingIssueStateError(Exception):
+    """The card has no issue state intent to deliver."""
+
+
+class IssueStateChangedError(Exception):
+    """The requested confirmation no longer matches the current intent."""
 
 
 class StageRefusedError(Exception):
@@ -244,6 +263,28 @@ def list_cards(  # noqa: PLR0913 — independent authorization and operation inp
     # per-card dump this replaced, so the wire format is unchanged.
     envelope: dict[str, object] = CardList(count=len(cards), cards=cards).model_dump(mode="json")
     return envelope
+
+
+class PendingIssueState(BaseModel):
+    card_key: str
+    wanted: IssueState
+    issue_ref: str
+
+
+class PendingIssueStates(BaseModel):
+    pending: list[PendingIssueState]
+
+
+def list_pending_issue_states(store: CardStore, access: CardAccess) -> PendingIssueStates:
+    return PendingIssueStates(
+        pending=[
+            PendingIssueState(card_key=card.card_key, wanted=wanted, issue_ref=card.issue_ref)
+            for card in store.scoped(store.tenant).pending_issue_states()
+            if (wanted := card.issue_intent[0]) is not None
+            and card.issue_ref is not None
+            and access.project_visible(card.project_id)
+        ]
+    )
 
 
 def sync_state(
@@ -428,6 +469,7 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
     *,
     transport: httpx.BaseTransport | None = None,
     access: CardAccess = TENANT_ACCESS,
+    allow_issue_adoption: bool = False,
 ) -> Card:
     """Apply a partial update, audit it, and run the intake hook.
 
@@ -446,13 +488,17 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
 
     def prepare(card: Card) -> None:
         nonlocal sync
-        sync = _prepare_card_patch(store, card, fields, access)
+        sync = _prepare_card_patch(store, card, fields, access, allow_issue_adoption)
 
     updated = store.update(card_key, fields, prepare=prepare)
     if updated is None:
         raise CardNotFoundError(card_key)
     _record(ctx, kind="update_card", card_key=card_key, status_code=int(HTTPStatus.OK))
-    if access.mode == "grants" and not sync:
+    if (
+        "issue_create_attempt" in fields
+        or "issue_state_wanted" in fields
+        or (access.mode == "grants" and not sync)
+    ):
         return updated
     result = _intake(store, ctx, _github(store, ctx, updated, transport), transport)
     _require_card_role(result, access, "viewer")
@@ -460,7 +506,11 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
 
 
 def _prepare_card_patch(
-    store: CardStore, card: Card, fields: dict[str, Any], access: CardAccess
+    store: CardStore,
+    card: Card,
+    fields: dict[str, Any],
+    access: CardAccess,
+    allow_issue_adoption: bool,
 ) -> bool:
     _require_card_role(card, access, "member")
     if card.is_investigation:
@@ -475,17 +525,112 @@ def _prepare_card_patch(
     if assigning:
         access.require_org_admin()
     preview = card.model_copy(update=fields)
-    if retargeting:
+    if card.issue_create_attempt and retargeting:
+        if not allow_issue_adoption or preview.repository_id != card.repository_id:
+            raise TargetLockedError("target_locked")
+        _adopt_pending_issue(store, preview, fields)
+        retargeting = False
+    elif retargeting:
         destination = store.project_id_for_card_create(preview)
         access.require_project(destination, "member")
         fields.setdefault("project_id", destination)
         preview = preview.model_copy(update={"project_id": fields["project_id"]})
+    if preview.issue_ref and (card.status == "done") != (preview.status == "done"):
+        if access.mode == "grants" and retargeting:
+            store.git_target_for_card(preview)
+        fields["issue_state_wanted"] = "closed" if preview.status == "done" else "open"
+        fields["issue_state_rev"] = card.issue_intent[1] + 1
+        return False
     # An org-admin assignment changes access without retargeting the issue.
     assignment_only = assigning and not retargeting and not fields.keys() & {"status", "tier"}
     sync = not assignment_only and bool(preview.issue_ref or preview.status == "ready")
-    if access.mode == "grants" and (retargeting or sync):
+    if access.mode == "grants" and (retargeting or sync) and not card.issue_create_attempt:
         store.git_target_for_card(preview)
     return sync
+
+
+def _adopt_pending_issue(store: CardStore, card: Card, fields: dict[str, Any]) -> None:
+    ref = IssueRef.parse(card.issue_ref)
+    try:
+        pinned = IssueCreateTarget.model_validate_json(card.issue_create_target or "")
+        if ref is None or ref.project != pinned.project:
+            raise TargetLockedError("target_locked")
+        store.scoped(card.tenant_id).git_target_for_issue_create(card, pinned)
+    except (ValueError, GitResourceNotFoundError):
+        raise TargetLockedError("target_locked") from None
+    if pinned.repository_id is not None:
+        fields["repository_id"] = pinned.repository_id
+    fields.update(
+        issue_ref=str(ref),
+        issue_create_attempt=None,
+        issue_create_target=None,
+        issue_create_started_at=None,
+        github_sync_error=None,
+    )
+
+
+def confirm_issue_state(  # noqa: PLR0913 — independent authorization and operation inputs
+    store: CardStore,
+    ctx: AuditContext,
+    card_key: str,
+    *,
+    expected: IssueState | None = None,
+    transport: httpx.BaseTransport | None = None,
+    access: CardAccess = TENANT_ACCESS,
+) -> str | None:
+    store = _checked_git(store, access)
+    lock = _ISSUE_DELIVERY_LOCKS[hash((store.tenant, card_key)) % len(_ISSUE_DELIVERY_LOCKS)]
+    with lock:
+        card = store.issue_state_snapshot(card_key)
+        if card is None:
+            raise CardNotFoundError(card_key)
+        wanted = card.issue_intent[0]
+        if wanted is None:
+            raise NoPendingIssueStateError
+        if expected is not None and expected != wanted:
+            raise IssueStateChangedError
+        error, provider = _deliver_issue_state(store, ctx, card, wanted, transport)
+        endpoint = f"{ctx.endpoint}/{card_key}/actions/issue-state"
+        ctx.audit.record(
+            actor=ctx.actor,
+            kind="close_issue" if wanted == "closed" else "reopen_issue",
+            correlation_key=card_key,
+            target_service=provider,
+            endpoint=f"{endpoint}?issue_ref={quote(card.issue_ref or '')}"[:512],
+            status_code=int(HTTPStatus.OK if error is None else HTTPStatus.BAD_GATEWAY),
+            ok=error is None,
+        )
+        store.finish_issue_state(card, error)
+        return error
+
+
+def _deliver_issue_state(
+    store: CardStore,
+    ctx: AuditContext,
+    card: Card,
+    wanted: IssueState,
+    transport: httpx.BaseTransport | None,
+) -> tuple[str | None, str]:
+    provider = _SELF
+    try:
+        ref = IssueRef.parse(card.issue_ref)
+        if ref is None:
+            raise ValueError("Invalid issue reference")
+        target = store.scoped(card.tenant_id).git_target_for_card(
+            card, actor=ctx.actor, audit=ctx.audit
+        )
+        provider = target.work_item_side.provider
+        apply_issue_state(ref, wanted, target, transport)
+    except HTTPException:
+        raise
+    except NotImplementedError:
+        return "Issue state write-back is unsupported for this provider", provider
+    except Exception as exc:  # noqa: BLE001 — provider/configuration failures stay on the card
+        reference = error_reference(
+            logger, f"issue state write-back failed for {card.card_key}", exc
+        )
+        return f"the provider call failed (reference {reference})", provider
+    return None, provider
 
 
 def sync_card_github(

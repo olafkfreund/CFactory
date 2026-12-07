@@ -17,6 +17,8 @@ import { catalogProjects } from "./projectRoute";
 const api = vi.hoisted(() => ({
   fetchWorkItems: vi.fn(),
   fetchCards: vi.fn(),
+  fetchPendingIssueStates: vi.fn(),
+  confirmIssueState: vi.fn(),
   patchCard: vi.fn(),
   fetchSettings: vi.fn(),
   fetchGitConnections: vi.fn(),
@@ -164,6 +166,7 @@ beforeEach(() => {
     work("beta-task", "acme/beta"),
   ]);
   api.fetchCards.mockResolvedValue([card("alpha-task", 1), card("beta-task", 2)]);
+  api.fetchPendingIssueStates.mockResolvedValue([]);
   api.patchCard.mockImplementation((key: string, patch: object) => Promise.resolve({ ...card(key, 1), ...patch }));
   api.fetchSettings.mockResolvedValue({ tenant: "default" });
   api.fetchGitConnections.mockResolvedValue(connections);
@@ -647,6 +650,43 @@ describe("mounted project controls", () => {
     const patch: unknown = api.patchCard.mock.calls[0]?.[1];
     expect(patch).toBeDefined();
     expect(patch).not.toHaveProperty("repository_id");
+  });
+
+  it.each([
+    ["Backlog", BacklogView],
+    ["Kanban", PlanningBoard],
+  ] as const)("%s refreshes pending issue states after a move and confirms only on click", async (_name, View) => {
+    const tracked = { ...card("alpha-task", 1), issue_ref: "acme/alpha#7" };
+    const done = { ...tracked, status: "done" };
+    api.fetchCards.mockResolvedValue([tracked]);
+    api.patchCard.mockImplementation(() => {
+      api.fetchCards.mockResolvedValue([done]);
+      api.fetchPendingIssueStates.mockResolvedValue([
+        { card_key: tracked.card_key, wanted: "closed", issue_ref: tracked.issue_ref },
+      ]);
+      return Promise.resolve(done);
+    });
+    api.confirmIssueState.mockImplementation(() => {
+      api.fetchPendingIssueStates.mockResolvedValue([]);
+      return Promise.resolve({ ok: true, error: null });
+    });
+
+    await mount(<View reloadSignal={0} />);
+    expect(api.fetchPendingIssueStates).toHaveBeenCalledExactlyOnceWith("default");
+    const status = must(host.querySelector<HTMLSelectElement>('[aria-label="Status of alpha-task"]'));
+    await act(async () => {
+      status.value = "done";
+      status.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(api.patchCard).toHaveBeenCalledWith("alpha-task", { status: "done" });
+    expect(api.confirmIssueState).not.toHaveBeenCalled();
+    await click(must([...host.querySelectorAll("button")].find(
+      (button) => button.textContent === "Close issue on GitHub?",
+    )));
+    expect(api.confirmIssueState).toHaveBeenCalledExactlyOnceWith("alpha-task", "closed");
+    expect(api.fetchPendingIssueStates).toHaveBeenCalledTimes(3);
+    expect(host.textContent).not.toContain("Close issue on GitHub?");
   });
 
   it("shows connection reasons as text, selects registry projects, and patches the import flag", async () => {

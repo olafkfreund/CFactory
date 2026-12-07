@@ -239,6 +239,11 @@ _PRIORITY_PROP = {
 
 BOARD_TOOLS: list[dict[str, Any]] = [
     {
+        "name": "cfactory_list_pending_issue_states",
+        "description": "List issue state changes awaiting human confirmation on visible cards.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "cfactory_card_sync_state",
         "description": (
             "How CURRENT the board is, per connected repository — read this before "
@@ -1186,6 +1191,7 @@ TOOL_SCOPES: dict[str, str] = {
     "cfactory_get_anomalies": READ,
     "cfactory_list_cards": READ,
     "cfactory_card_sync_state": READ,
+    "cfactory_list_pending_issue_states": READ,
     "cfactory_get_card": READ,
     "cfactory_card_comments": READ,
     "cfactory_create_card": WRITE,
@@ -1379,6 +1385,7 @@ def _tool_get_anomalies() -> dict[str, Any]:
 # so the trail records which surface an agent used.
 _MCP_ENDPOINT = "/mcp"
 _PROJECT_CATALOG_TOOLS = {
+    "cfactory_list_pending_issue_states",
     "cfactory_get_git_config",
     "cfactory_list_git_connections",
     "cfactory_list_git_repositories",
@@ -1405,6 +1412,10 @@ class ToolContext:
 
 def _tool_card_sync_state(_args: dict[str, Any], ctx: ToolContext) -> Any:
     return card_ops.sync_state(ctx.cards)
+
+
+def _tool_list_pending_issue_states(_args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    return card_ops.list_pending_issue_states(ctx.cards, ctx.access).model_dump(mode="json")
 
 
 def _tool_list_cards(args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1765,6 +1776,7 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "cfactory_get_anomalies": lambda _a, _c: _tool_get_anomalies(),
     "cfactory_list_cards": _tool_list_cards,
     "cfactory_card_sync_state": _tool_card_sync_state,
+    "cfactory_list_pending_issue_states": _tool_list_pending_issue_states,
     "cfactory_get_card": _tool_get_card,
     "cfactory_card_comments": _tool_card_comments,
     "cfactory_create_card": _tool_create_card,

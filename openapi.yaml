@@ -671,6 +671,32 @@ paths:
                   config: { $ref: "#/components/schemas/GitConfig" }
         "403": { description: The tenant in the path is not the caller's tenant. }
 
+  /api/tenants/{tenant}/cards/issue-state-pending:
+    parameters:
+      - { name: tenant, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Cards]
+      summary: List pending issue state changes on visible cards (requires `read`)
+      responses:
+        "200":
+          description: Issue state changes awaiting confirmation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pending]
+                properties:
+                  pending:
+                    type: array
+                    items:
+                      type: object
+                      required: [card_key, wanted, issue_ref]
+                      properties:
+                        card_key: { type: string }
+                        wanted: { type: string, enum: [closed, open] }
+                        issue_ref: { type: string }
+        "403": { description: Tenant mismatch or missing read scope. }
+
   /api/tenants/{tenant}/projects:
     parameters:
       - { name: tenant, in: path, required: true, schema: { type: string } }
@@ -843,6 +869,41 @@ paths:
         "422": { description: "Refused: `request_contains_secret` or validation error." }
         "502": { description: "Refused: `provider_unavailable`." }
         "503": { description: "Refused: `investigations_draining`." }
+
+  /api/cards/{card_key}/actions/issue-state:
+    parameters:
+      - { name: card_key, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [Cards]
+      summary: Confirm an issue state change (requires `write` and project member access)
+      description: >-
+        Applies the pending close or reopen and records the attempt in the audit trail.
+        Provider failures are recorded on the card and leave the intent pending.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [wanted]
+              properties:
+                wanted:
+                  type: string
+                  enum: [closed, open]
+                  description: The state shown to the caller when they confirmed.
+      responses:
+        "200":
+          description: The result of applying the issue state.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, error]
+                properties:
+                  ok: { type: boolean }
+                  error: { type: string, nullable: true }
+        "403": { description: Insufficient scope or project role. }
+        "404": { description: Card absent or outside the caller's visibility. }
+        "409": { description: "Conflict with detail `no_pending_issue_state` or `issue_state_changed`." }
 
   /api/cards/{key}/actions/investigate:
     parameters:
@@ -1086,6 +1147,7 @@ paths:
       description: >-
         Partial update: only fields present in the body are applied. Requires
         the `write` scope. Audited. A tracked issue locks the repository and issue reference.
+        Moving a tracked card into or out of done records a pending issue state change.
       requestBody:
         required: true
         content:

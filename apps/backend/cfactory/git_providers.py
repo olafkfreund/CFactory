@@ -41,7 +41,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
-from collections.abc import Coroutine
+from collections.abc import AsyncIterator, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -98,6 +98,8 @@ class EmptyRepository(Exception):  # noqa: N818 — a state, not a failure of th
 
 # GitHub's maximum page size for a list endpoint.
 _GITHUB_PAGE_SIZE = 100
+# shortcut: decline recovery beyond 50 pages until the provider offers an exact marker lookup.
+_ISSUE_RECOVERY_MAX_PAGES = 50
 # Pages a comment read will walk before giving up (Factory#375). The cap bounds a
 # repository-wide fetch (50 x 100 = 5000 comments) rather than paging forever
 # against an unknown history size; hitting it is an ERROR, never a truncation —
@@ -112,8 +114,8 @@ class IssueProvider(Protocol):
     """The slice of the canonical ``GitProvider`` the board actually uses.
 
     Deliberately narrow. The full protocol covers pull requests, reviews, merges
-    and labels; a planning board opens an issue, reads it back, lists the
-    project's issues to import them (RFC-0020 §3.6), and reads the repository
+    and labels; a planning board creates, reads and changes the state of issues,
+    lists the project's issues to import them (RFC-0020 §3.6), and reads the repository
     once to verify a tenant's configuration (§3.3) — and nothing else.
     Naming that subset means :class:`HttpGitHubProvider` does
     not have to carry fifteen ``NotImplementedError`` stubs to satisfy a type,
@@ -140,6 +142,12 @@ class IssueProvider(Protocol):
         raise NotImplementedError  # Protocol member
 
     async def fetch_issue(self, number: IssueRef) -> IssueData:
+        raise NotImplementedError  # Protocol member
+
+    async def close_issue(self, number: IssueRef) -> bool:
+        raise NotImplementedError  # Protocol member
+
+    async def reopen_issue(self, number: IssueRef) -> bool:
         raise NotImplementedError  # Protocol member
 
     async def fetch_issues(self, filters: IssueFilters | None = None) -> list[IssueData]:
@@ -381,6 +389,24 @@ class HttpGitHubProvider:
             resp.raise_for_status()
             return self._parse_issue(resp.json())
 
+    async def close_issue(self, number: IssueRef) -> bool:
+        return await self._set_issue_state(number, "closed")
+
+    async def reopen_issue(self, number: IssueRef) -> bool:
+        return await self._set_issue_state(number, "open")
+
+    async def _set_issue_state(self, number: IssueRef, state: str) -> bool:
+        issue = as_issue_int(number, "GitHub")
+        try:
+            async with self._client() as client:
+                resp = await client.patch(
+                    f"/repos/{self._repo}/issues/{issue}", json={"state": state}
+                )
+                resp.raise_for_status()
+        except httpx.HTTPError:
+            return False
+        return True
+
     async def fetch_issues(self, filters: IssueFilters | None = None) -> list[IssueData]:
         """List the repo's issues, **paging to completion** up to ``limit``.
 
@@ -431,6 +457,31 @@ class HttpGitHubProvider:
                     break
                 page += 1
         return issues[: filters.limit]
+
+    async def iter_issues_for_recovery(self) -> AsyncIterator[IssueData]:
+        """Yield all states without an import watermark or a silent result cap."""
+        async with self._client() as client:
+            for page in range(1, _ISSUE_RECOVERY_MAX_PAGES + 1):
+                resp = await client.get(
+                    f"/repos/{self._repo}/issues",
+                    params={
+                        "state": "all",
+                        "per_page": _GITHUB_PAGE_SIZE,
+                        "page": page,
+                        "sort": "created",
+                        "direction": "asc",
+                    },
+                )
+                resp.raise_for_status()
+                batch = resp.json()
+                if not isinstance(batch, list):
+                    raise httpx.HTTPError("Invalid issue listing")
+                for item in batch:
+                    if not isinstance(item, dict) or "pull_request" not in item:
+                        yield self._parse_issue(item)
+                if len(batch) < _GITHUB_PAGE_SIZE and "next" not in resp.links:
+                    return
+        raise httpx.HTTPError("Issue listing exceeded the recovery page limit")
 
     async def fetch_comments(
         self, issue_number: IssueRef, since: datetime | None = None

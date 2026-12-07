@@ -4,7 +4,7 @@
 // only (react-refresh) and the two views hold nothing but their own layout.
 import { useState, type ReactNode } from "react";
 import { fetchCardComments } from "./api";
-import type { Card, CardComment, CardFilters, CardPatch, CardStatus } from "./api";
+import type { Card, CardComment, CardFilters, CardPatch, CardStatus, PendingIssueState } from "./api";
 import {
   CARD_STAGE_ACTIONS,
   CARD_STAGES,
@@ -315,6 +315,8 @@ export function CardBody({
   busy,
   compact = false,
   issueHref,
+  pendingIssue,
+  onConfirmIssueState,
   onMutate,
   onStage,
   onEdit,
@@ -327,11 +329,35 @@ export function CardBody({
   // hand over an explicit undefined, which exactOptionalPropertyTypes treats as
   // distinct from omitting the prop.
   issueHref?: string | null | undefined;
+  pendingIssue?: PendingIssueState | undefined;
+  onConfirmIssueState?: ((pending: PendingIssueState) => Promise<void>) | undefined;
   onMutate: (patch: CardPatch) => void;
   onStage?: ((action: StageAction) => void) | undefined;
   onEdit?: (() => void) | undefined;
   onDelete?: (() => void) | undefined;
 }) {
+  const [confirming, setConfirming] = useState(false);
+  const provider = issueHref?.includes("/-/issues/")
+    ? "GitLab"
+    : issueHref
+      ? "GitHub"
+      : "the issue tracker";
+  const confirm =
+    pendingIssue && pendingIssue.issue_ref === card.issue_ref && onConfirmIssueState ? (
+      <button
+        className="card-btn"
+        type="button"
+        disabled={busy || confirming}
+        onClick={() => {
+          setConfirming(true);
+          void onConfirmIssueState(pendingIssue).finally(() => {
+            setConfirming(false);
+          });
+        }}
+      >
+        {pendingIssue.wanted === "closed" ? `Close issue on ${provider}?` : "Reopen issue?"}
+      </button>
+    ) : null;
   if (compact) {
     return (
       <article className={`card-pl f-card card-pl--compact ${busy ? "card-pl--busy" : ""}`}>
@@ -360,6 +386,7 @@ export function CardBody({
               </option>
             ))}
           </select>
+          {confirm}
         </div>
       </article>
     );
@@ -475,6 +502,7 @@ export function CardBody({
         >
           ▼
         </button>
+        {confirm}
         {onEdit && (
           <button className="card-btn" disabled={busy} onClick={onEdit}>
             Edit

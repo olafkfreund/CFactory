@@ -1753,6 +1753,31 @@ export async function patchCard(cardKey: string, patch: CardPatch): Promise<Card
   return sendJson("PATCH", `/api/cards/${encodeURIComponent(cardKey)}`, patch, CardSchema);
 }
 
+const PendingIssueStateSchema = z.object({
+  card_key: z.string(),
+  wanted: z.enum(["closed", "open"]),
+  issue_ref: z.string(),
+});
+export type PendingIssueState = z.infer<typeof PendingIssueStateSchema>;
+
+export async function fetchPendingIssueStates(tenant: string): Promise<PendingIssueState[]> {
+  const result = await getJson(
+    tenantPath(tenant, "cards/issue-state-pending"),
+    z.object({ pending: z.array(PendingIssueStateSchema) }),
+    "pending issue states",
+  );
+  return result.pending;
+}
+
+export async function confirmIssueState(cardKey: string, wanted: PendingIssueState["wanted"]) {
+  return sendJson(
+    "POST",
+    `/api/cards/${encodeURIComponent(cardKey)}/actions/issue-state`,
+    { wanted },
+    z.object({ ok: z.boolean(), error: z.string().nullable() }),
+  );
+}
+
 // One imported issue comment (Factory#375). `body` is third-party markdown and
 // is rendered through the shared `Markdown` component, which emits React nodes
 // and never HTML — an issue comment is exactly the hostile input that must not

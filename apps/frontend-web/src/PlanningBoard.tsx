@@ -30,8 +30,10 @@ export default function PlanningBoard({
   // Status is the column here, so it is never a server-side filter on this view.
   const [filters, setFilters] = useState<CardFilters>({});
   const [query, setQuery] = useState("");
-  const { cards, loading, error, notice, mutate, runStage, importing, importIssues, syncState } =
-    useCards(filters, reloadSignal);
+  const {
+    cards, loading, error, notice, mutate, runStage, importing, importIssues, syncState,
+    pendingIssues, confirmPendingIssue,
+  } = useCards(filters, reloadSignal);
   const hrefOf = useIssueUrl();
 
   const projectCards = filterCardsForProject(cards, project ?? null, defaultRepositoryId);
@@ -116,6 +118,8 @@ export default function PlanningBoard({
                       busy={false}
                       compact={col.key === "done"}
                       issueHref={hrefOf(card)}
+                      pendingIssue={pendingIssues.get(card.card_key)}
+                      onConfirmIssueState={confirmPendingIssue}
                       onMutate={(patch) => {
                         void mutate(card.card_key, patch);
                       }}

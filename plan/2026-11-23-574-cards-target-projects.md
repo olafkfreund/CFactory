@@ -297,3 +297,9 @@ Step A5 (manager decision): with an empty projects response the
 add-repository form keeps its free-text field (no registry project to pick,
 so no binding flag is added). Repository reasons are shown in Backlog and
 Git Connections only; Project Settings (App.tsx) is unchanged.
+
+Step B4: pending intents are served by GET /api/tenants/{tenant}/cards/issue-state-pending, not as a Card field, because the hub planning-card schema rejects undeclared fields (manager decision).
+
+Step B4: the pending list has an MCP twin (cfactory_list_pending_issue_states); the confirm action is exempt from board REST/MCP parity in tests/test_board_parity.py (spec B16); the Kanban board (cards.ts, PlanningBoard.tsx) shows the confirm button too (manager decision).
+
+Step B5: a complete listing with no match, or a definite 4xx create error, re-creates instead of failing closed; a person can resolve an unresolved attempt by setting issue_ref (manager decision); recovery waits 120 s after an attempt starts, so another replica's in-flight create is not duplicated.

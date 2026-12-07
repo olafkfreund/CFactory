@@ -228,3 +228,9 @@ Step 2: the A6 member create-then-read test moves to step 4, where roles exist; 
 Step 3: grants use a deployment-only CFACTORY_AIFACTORY_GRANTS_URL, not aifactory_api_url, because a write key can change the latter through PUT /api/services/aifactory (routes_services.py:114) and would receive the grants key.
 
 Step 4: Git configuration and service endpoint mutations require org admin in grants mode, because A3/A3b depend on repository bindings a write key could otherwise change (routes_git_config.py:644, routes_services.py:114).
+- After the diff review (manager): a repository in a project the person
+  cannot see answers investigation create like an unknown repository
+  (404 `no_repository`, review P3-2); `project_id` on PATCH needs org admin
+  only in grants mode, so tenant-wide callers keep assigning projects as
+  before (review P3-3). Git-config reads still list every repository
+  (review P3-1): moved to the follow-up issue with the D5 surfaces.

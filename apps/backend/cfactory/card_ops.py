@@ -439,8 +439,8 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
         raise InvestigationCardError(InvestigationCardError.reason)
     fields = changes.model_dump(exclude_unset=True)
     assigning = "project_id" in fields
-    if assigning and not access.org_admin:
-        raise HTTPException(403, "Org admin required")
+    if assigning:
+        access.require_org_admin()  # tenant-wide callers may assign, as before grants
     preview = card.model_copy(update=fields)
     retargeting = fields.keys() & {"repository_id", "issue_ref"}
     if retargeting:

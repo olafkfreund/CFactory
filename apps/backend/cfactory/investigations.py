@@ -152,6 +152,8 @@ def create_card(  # noqa: PLR0913 — the plan's signature
     if _SECRET.search(request):
         raise InvestigationError(422, "request_contains_secret")
     row = _repository(store, repository_id, fallback=False)
+    if not access.project_visible(row.aifactory_project_id):
+        raise InvestigationError(404, "no_repository")  # hidden = unknown repository
     access.require_project(row.aifactory_project_id, "member")
     _head(store, settings, row, ctx, transport)  # same refusals as context
     cut = len(request) > TITLE_REQUEST_MAX

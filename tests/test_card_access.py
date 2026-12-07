@@ -504,6 +504,8 @@ def test_route_sweep_matches_invisible_and_missing(board):
             )
         elif "{key}" in path or "{card_key}" in path:
             assert a.status_code == 404
+        elif path == "/api/investigations/cards":
+            assert a.status_code == 404  # hidden repository = unknown repository
         elif method == "POST":
             assert a.status_code == 403
         elif path == "/api/cards":
@@ -576,6 +578,22 @@ def test_member_can_create_and_read_investigation(board):
         env.client.post("/api/investigations/cards", json=body, headers=_person()).status_code
         == 403
     )
+    # Review P3-2: a repository in a hidden project answers like an unknown one.
+    hidden_repo = env.client.post(
+        "/api/investigations/cards",
+        json={**body, "repository_id": env.repos["private"]},
+        headers=_person(),
+    )
+    unknown_repo = env.client.post(
+        "/api/investigations/cards",
+        json={**body, "repository_id": 999_999},
+        headers=_person(),
+    )
+    assert (hidden_repo.status_code, hidden_repo.json()) == (
+        unknown_repo.status_code,
+        unknown_repo.json(),
+    )
+    assert hidden_repo.status_code == 404
     assert len(env.other_requests) == 2
 
 

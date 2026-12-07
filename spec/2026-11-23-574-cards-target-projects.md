@@ -115,6 +115,62 @@ A migration sets `repository_id` (and #575's `project_id`) for cards with no
 `repository_id` whose `issue_ref` path matches exactly one tenant repository
 row; others keep the default-repository fallback.
 
+### Amendments after the plan review (2026-12-07)
+
+The Codex plan review found eight P1 and two P2 gaps, all confirmed. These
+rules replace the text above where they differ.
+
+- **B1. Real registry shape.** Repository `status` is `ok`, `conflict` or
+  `unresolved` (AIFactory `project_store.py:542`), not `active`; only `ok`
+  rows are reconciled. `slug`, `team_id` and `default_branch` may be null.
+  The returned `org_id` must equal the bound org, or the snapshot is
+  rejected. Remote-less projects (no repositories) are listed, never
+  reconciled.
+- **B2. Host matching.** `instance` is host plus non-default port; a GitLab
+  mount prefix is part of `namespace` (AIFactory `repo_ref.py:57-60,109-113`).
+  Match the connection's authority to `instance`, then strip the
+  connection's segment-aligned mount prefix from `namespace` to get the
+  repository path. More than one matching connection → no row, reported as
+  ambiguous; credentials are never chosen by host alone.
+- **B3. Backfill keeps assignments.** D7 sets `project_id` only where it is
+  NULL; a card with an admin-assigned project keeps it (its `repository_id`
+  is still set only if the matched repository belongs to that project).
+  Matches are taken from the code-repository path only; ambiguous matches
+  are skipped.
+- **B4. CFactory's own provider layer.** `git_providers.py` has its own
+  `IssueProvider` protocol (111) and HTTP GitHub adapter (272) built by
+  `build_provider` (979); close/reopen are added there (GitHub HTTP and the
+  GitLab path it builds), using the re-vendored providers where it already
+  delegates to them.
+- **B5. Write-back is a persisted, human-gated intent.** Only a REST card
+  write (a cockpit click) records a write-back intent
+  (`cards.issue_state_wanted`: `closed`/`open`) in the same transaction as
+  the status change; MCP and import writes never do (AGENTS.md
+  human-in-the-loop rule). The write-back runs after commit, is audited
+  (actor, card, issue, action), and clears the intent on success. While an
+  intent is pending, the mirror does not overwrite the card's status or
+  clear its sync error; `:sync` retries the intent.
+- **B6. Lost response fails closed.** Adoption searches all issue states to
+  exhaustion (every page) for the card marker; if the provider cannot list
+  exhaustively (a capped or since-filtered listing), the retry does not
+  create and leaves `github_sync_error` "possible duplicate: check the
+  issue tracker". Create attempts per card are serialised (row lock) and
+  keep their original target until resolved.
+- **B7. Lock covers the issue reference.** Once a card has `issue_ref`,
+  ordinary PATCH may neither change `repository_id` nor clear or replace
+  `issue_ref` (409 `target_locked`), checked under the card's row lock.
+- **B8. Board uses the authorized catalog.** The dashboard's project list
+  and slugs (`useDashboard.ts:207-224`) come from the projects endpoint
+  (D3), not from connections; hand rows with an `aifactory_project_id`
+  absent from the registry stay listed.
+- **B9. Pins and tests.** The re-vendor bumps `factory-github-drift.yml`'s
+  canonical pin and the planning-card pin moves with #575; both single-head
+  migration tests move.
+- **B10. Import opt-out.** An all-disabled repository set polls nothing (no
+  fallback to the default); the Git Connections repository row gets the
+  import toggle; rollback disables reconciler-created rows' polling before
+  downgrading (old code ignores the flag).
+
 ## Alternatives rejected
 
 - **A local registry table synced from AIFactory**: an in-memory snapshot is

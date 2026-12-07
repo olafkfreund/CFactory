@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 574
 spec: spec/2026-11-23-574-cards-target-projects.md
 coders:

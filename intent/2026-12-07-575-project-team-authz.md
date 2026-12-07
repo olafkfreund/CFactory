@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 575
 author: olafkfreund
 ---
@@ -58,20 +58,13 @@ Today CFactory has no authorization below the tenant:
   scoped service key as in AIFactory#2194.
 - Must land before CFactory#574 exposes registry projects in the picker.
 
-## Open questions
+## Owner decisions (2026-12-07)
 
-1. **Where grants come from.** (A, recommended) AIFactory stays the only
-   source: a new tenant-scoped service read returns one user's project roles;
-   CFactory asks per request with a short cache (about 60 s). (B) CFactory
-   keeps its own team/project mapping, administered in CFactory, which
-   duplicates AIFactory's model and can drift.
-2. **Callers without a person** (API key only: MCP, editor host, automation).
-   (A, recommended) Keep tenant-wide access as today, limited by key scopes,
-   and say so in the docs; per-project keys are a later issue. (B) Refuse
-   project-scoped routes to key-only callers until keys can carry project
-   grants.
-3. **Cards with no project** (legacy cards, cards from repos without an
-   AIFactory project). (A, recommended) Visible only to tenant admins until
-   assigned a project; an admin can assign one. (B) Visible to everyone in
-   the tenant, as today. (C) Backfill them into one default project per
-   tenant.
+1. **Grants come from AIFactory.** A new tenant-scoped, service-key-only
+   AIFactory read returns one user's project roles; CFactory asks per request
+   with a short cache (about 60 s). Tracked as its own AIFactory issue, which
+   lands first.
+2. **Key-only callers keep tenant-wide access**, limited by key scopes as
+   today, documented; per-project keys are a later issue.
+3. **Cards with no project are visible only to tenant (org) admins** until an
+   admin assigns a project.

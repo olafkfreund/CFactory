@@ -14,6 +14,7 @@ import {
   type CardStatus,
   type CardTier,
   type GitConnections,
+  type TenantProject,
 } from "./api";
 import {
   byPriority,
@@ -99,29 +100,38 @@ export default function BacklogView({
     pendingIssues, confirmPendingIssue,
   } = useCards(filters, reloadSignal);
   const [connections, setConnections] = useState<GitConnections | null>(null);
-  const [loadedProjects, setLoadedProjects] = useState<CockpitProject[] | null>(null);
+  const [catalog, setCatalog] = useState<TenantProject[] | null>(null);
   const [targetError, setTargetError] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
     fetchSettings()
       .then(async ({ tenant }) => {
-        const [git, catalog] = await Promise.all([
-          fetchGitConnections(tenant).catch(() => null),
-          suppliedProjects ? Promise.resolve(null) : fetchProjects(tenant),
-        ]);
+        void fetchGitConnections(tenant).then(
+          (git) => {
+            if (active) setConnections(git);
+          },
+          () => {
+            if (active) setConnections(null);
+          },
+        );
+        const nextCatalog = suppliedProjects ? null : await fetchProjects(tenant);
         if (!active) return;
-        setConnections(git);
-        if (catalog) setLoadedProjects(catalogProjects(catalog, git));
+        if (nextCatalog) setCatalog(nextCatalog);
         setTargetError(null);
       })
       .catch((e: unknown) => {
         if (active && !suppliedProjects) {
+          setCatalog(null);
           setTargetError(e instanceof Error ? e.message : String(e));
         }
       });
     return () => { active = false; };
   }, [reloadSignal, suppliedProjects]);
   const hrefOf = useMemo(() => issueUrlResolver(connections), [connections]);
+  const loadedProjects = useMemo(
+    () => (catalog === null ? null : catalogProjects(catalog, connections)),
+    [catalog, connections],
+  );
   const projects = suppliedProjects ?? loadedProjects ?? (project ? [project] : []);
   const defaultRepo = defaultRepositoryId ?? connections?.default_repository_id;
 

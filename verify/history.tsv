@@ -1,0 +1,3 @@
+id	rule_hash	covers_hash	commit	checked_at	status	note
+model-cfactory-card-lifecycle	0a48ffe4fe149b50b8e79ae5689b2897aaaf63f529a355a7fd4a3b839bdff18d	26781024c68d5145b537470197a235b69c8cc01a441e2d81d41e6ed9e48e12e7	ae193ca0943db4571a96bea7ba466a7c5c958729	2026-12-05T17:51:47.276463+00:00	holds	Rechecked the card model after rebasing on dev (card_intake and cards changed)
+model-cfactory-card-lifecycle	0a48ffe4fe149b50b8e79ae5689b2897aaaf63f529a355a7fd4a3b839bdff18d	eb93cd82871c92373857f69e613330a5043235c37d5579d9914d0f557f58aaae	ecc96c15586ba079c48db3e5208c887af12755da	2026-12-08T12:24:50.374846+00:00	holds	Rechecked the card model after merging dev (CF#628/#629) and scoping it to sequences without stops

@@ -1001,6 +1001,85 @@ it now).
 
 ---
 
+## The card model: checking admission and board status exhaustively
+
+Two sets of rules in this guide (which stage action is refused and why, and
+which column a work item's state maps to) are also checked by a small finite
+model, `scripts/model_check_cfactory_card.py`. It runs on the Factory hub's
+model checker and calls the real `refuse_reason`, `pending_stages` and
+`card_status_for` in every state it can reach. The recorded result lives in
+`verify/ledger.tsv`.
+
+### What it covers
+
+The model covers sequences without stops. Stop handling is outside its scope.
+
+- 15 named starting cards: a plan, code, test sequence with and without a tier,
+  an intake project and a correlation key; a build-only card; a finished plan
+  with no build; and cards where two refusals apply at once.
+- In every reachable state, each stage is asked for admission. The answer must
+  be the first rule that applies, in this order: `no_tier`,
+  `stage_already_running`, `no_build_to_verify`, `no_intake_project`.
+- A sequence dispatches only its first queued stage, and only while no stage is
+  in flight or failed. An accepted dispatch leaves the card correlated.
+- The pending stages and the board column are compared with the expected value
+  in every state. Test wins over code, code over plan; a failed or stuck stage
+  is `blocked`; a finished plan is never `done`.
+- Every dispatched stage settles as done or failed.
+
+### What it assumes, and what it does not check
+
+The last point holds under one assumption, which every report repeats in its
+`fairness` field: each dispatched stage eventually receives a success, failure
+or stuck event. Nothing is assumed about when a queued stage is dispatched. The
+model cannot show that a remote factory delivers that event.
+
+Dispatch and upstream events are modelled inputs. The model does not run
+`_settle`, the card store, remote dispatch, retries or manual board moves; the
+integration tests cover those. A green result is for the declared model and the
+dependency versions named in the report.
+
+### Running it
+
+Use a trusted local checkout with the test requirements installed in a Python
+3.13 virtualenv, and put that virtualenv's `bin` first on `PATH`: the checker
+starts `python3 -I` from a snapshot of the commit, and that interpreter must see
+the pinned `factory-cli`. Commit your changes first; uncommitted covered files
+are refused.
+
+```bash
+pip install -r apps/backend/requirements.txt -r tests/requirements-test.txt
+python3 -I scripts/model_check_cfactory_card.py --check-engine   # pin only, explores nothing
+factory verify model-check scripts/models/cfactory-card-lifecycle.json
+```
+
+`model-check` prints the report and writes nothing. `exhaustive: true` with
+`progress: passed` means every state was visited. A run that stops at a limit
+(for example `--states 5`) reports `assurance: bounded` and
+`progress: undecided`, which is not a pass. The `model_check` MCP tool of
+`factory mcp` returns the same report.
+
+The runner refuses to explore (exit 2) when the installed `factory-cli` is not
+the commit in `scripts/models/cfactory-card-lifecycle.json`, when
+`model_checker.py` or `model_report.py` differ from the pinned SHA-256 values, or
+when a CFactory helper was imported from outside the checkout.
+
+### Updating the evidence
+
+A change to `card_intake.py`, `cards.py`, `models.py`, `status_taxonomy.py`,
+the vendored `factory_contracts` package, the runner, its descriptor or its pin
+makes the recorded result stale, and `Backend pytest` fails until it is
+refreshed. CI never runs the model; it only reads the ledger from Git.
+
+1. Commit the change.
+2. Run `factory verify run model-cfactory-card-lifecycle --note '<what you checked>'`.
+3. Commit `verify/ledger.tsv` and `verify/history.tsv`. History is append-only.
+
+`verify/red/model-cfactory-card-lifecycle.txt` is the control: the report from a
+disposable copy in which the missing-build guard was removed, where the model
+fails on its first test probe. If you change the row's rule, capture a new
+failing control before recording a green run.
+
 ## Discovery: how an agent finds all this before it has a token
 
 > **As an agent / MCP client**, I want to find out what a service can do

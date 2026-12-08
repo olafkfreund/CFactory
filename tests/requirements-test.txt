@@ -18,3 +18,7 @@ ruff==0.15.17
 # not optional: absent, those cases raise FileNotFoundError rather than
 # skipping.
 mypy==1.20.1
+# The pinned Factory model checker behind tests/test_card_lifecycle_model.py and
+# the verify/ ledger check in test.yml (CFactory#617). Test-only: the backend
+# image never installs it.
+-r ../scripts/models/requirements-model-check.txt

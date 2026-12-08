@@ -2,8 +2,8 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CardSchema, GitConnectionsSchema, WorkItemSchema } from "./api";
-import type { Card, GitConnections, ServerProject, WorkItem } from "./api";
+import { CardSchema, GitConnectionsSchema, TenantProjectSchema, WorkItemSchema } from "./api";
+import type { Card, GitConnections, TenantProject, WorkItem } from "./api";
 import { useDashboard } from "./useDashboard";
 import ProjectBreadcrumb from "./ProjectBreadcrumb";
 import PortalSwitcher from "./PortalSwitcher";
@@ -11,15 +11,21 @@ import BacklogView from "./BacklogView";
 import PlanningBoard from "./PlanningBoard";
 import CommandPalette from "./CommandPalette";
 import App from "./App";
+import GitConnectionsPanel from "./GitConnectionsPanel";
+import { catalogProjects } from "./projectRoute";
 
 const api = vi.hoisted(() => ({
   fetchWorkItems: vi.fn(),
   fetchCards: vi.fn(),
+  fetchPendingIssueStates: vi.fn(),
+  confirmIssueState: vi.fn(),
   patchCard: vi.fn(),
   fetchSettings: vi.fn(),
   fetchGitConnections: vi.fn(),
+  fetchGitCapabilities: vi.fn(),
   fetchProjects: vi.fn(),
   resolveProject: vi.fn(),
+  updateGitRepository: vi.fn(),
   fetchProgress: vi.fn(),
   fetchHealth: vi.fn(),
   fetchCardSyncState: vi.fn(),
@@ -81,24 +87,34 @@ const connections: GitConnections = GitConnectionsSchema.parse({
     },
   ],
 });
-const serverProjects: ServerProject[] = [
-  {
-    id: "alpha-id",
-    name: "Server Alpha",
-    slug: "alpha",
-    repository_ids: [1],
-    repo_paths: ["acme/alpha"],
+const projects = ([
+  ["alpha", "Server Alpha"],
+  ["beta", "Server Beta"],
+] as const).map(([id, name], index) =>
+  TenantProjectSchema.parse({
+    id,
+    slug: id,
+    name,
     created_at: "",
-  },
-  {
-    id: "beta-id",
-    name: "Server Beta",
-    slug: "beta",
-    repository_ids: [2],
-    repo_paths: ["acme/beta"],
-    created_at: "",
-  },
-];
+    repository_ids: [index + 1],
+    repo_paths: [`acme/${id}`],
+  }),
+);
+const unconnected = TenantProjectSchema.parse({
+  id: "registry-id",
+  slug: "registry-only",
+  name: "Registry Only",
+  created_at: "",
+  repository_ids: [],
+  repo_paths: [],
+  registry: true,
+  connect_required: true,
+  repositories: [],
+  repository_issues: [
+    { path: "mount/acme/widgets", provider: "gitlab", reason: "unsupported_mount_prefix" },
+    { path: "acme/missing", provider: "github", reason: "connect_required" },
+  ],
+});
 const card = (key: string, repo: number): Card =>
   CardSchema.parse({
     card_key: key,
@@ -175,15 +191,17 @@ beforeEach(() => {
     work("beta-task", "acme/beta"),
   ]);
   api.fetchCards.mockResolvedValue([card("alpha-task", 1), card("beta-task", 2)]);
+  api.fetchPendingIssueStates.mockResolvedValue([]);
   api.patchCard.mockImplementation((key: string, patch: object) =>
     Promise.resolve({ ...card(key, 1), ...patch }),
   );
   api.fetchSettings.mockResolvedValue({ tenant: "default" });
   api.fetchGitConnections.mockResolvedValue(connections);
-  api.fetchProjects.mockResolvedValue(serverProjects);
+  api.fetchGitCapabilities.mockResolvedValue({ capabilities: [] });
+  api.fetchProjects.mockResolvedValue(projects);
   api.resolveProject.mockImplementation((_tenant: string, ref: string) => {
     const lower = ref.toLowerCase();
-    const match = serverProjects.find(
+    const match = projects.find(
       (p) =>
         p.slug.toLowerCase() === lower ||
         p.id.toLowerCase() === lower ||
@@ -191,6 +209,7 @@ beforeEach(() => {
     );
     return Promise.resolve(match ? { project: match } : { error: "unknown" as const });
   });
+  api.updateGitRepository.mockResolvedValue(undefined);
   api.fetchProgress.mockResolvedValue([]);
   api.fetchHealth.mockResolvedValue({ upstreams: {} });
   api.fetchCardSyncState.mockResolvedValue({
@@ -257,6 +276,26 @@ function RouteProbe() {
 }
 
 describe("mounted project routes", () => {
+  it.each(["unavailable", "pending"] as const)(
+    "installs the catalog and resolves a scoped route with Git connections %s",
+    async (status) => {
+      if (status === "unavailable") {
+        api.fetchGitConnections.mockRejectedValue(new Error("connections unavailable"));
+      } else {
+        api.fetchGitConnections.mockReturnValue(new Promise<GitConnections>(() => {}));
+      }
+      dom.window.history.replaceState({}, "", "/p/alpha/backlog");
+      await mount(<App />);
+      expect(api.resolveProject).toHaveBeenCalledWith("default", "alpha");
+      await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("New card"))));
+      expect(host.querySelector<HTMLSelectElement>(".card-form select")?.value).toBe("alpha");
+      await click(must(host.querySelector(".f-project-switcher__trigger")));
+      expect(
+        [...host.querySelectorAll('[role="option"]')].map((option) => option.textContent),
+      ).toContain("Server Beta");
+    },
+  );
+
   it("loads each project's cards and follows popstate back and forward", async () => {
     dom.window.history.replaceState({}, "", "/p/alpha/planning");
     await mount(<RouteProbe />);
@@ -327,8 +366,7 @@ describe("mounted project routes", () => {
   });
 
   it("exposes project fetch failure and retries", async () => {
-    api.fetchProjects.mockRejectedValueOnce(new Error("projects unavailable"));
-    api.refresh.mockRejectedValueOnce(new Error("refresh unavailable"));
+    api.fetchProjects.mockRejectedValueOnce(new Error("catalog unavailable"));
     dom.window.history.replaceState({}, "", "/p/alpha");
     await mount(<App />);
     expect(host.textContent).toContain("Could not load projects");
@@ -341,25 +379,26 @@ describe("mounted project routes", () => {
     expect(host.querySelector('a[href*="/p/"]')).not.toBeNull();
   });
 
+  it("removes project choices when a catalog reload fails after success", async () => {
+    dom.window.history.replaceState({}, "", "/p/alpha");
+    await mount(<App />);
+    const trigger = must(host.querySelector(".f-project-switcher__trigger"));
+    await click(trigger);
+    expect(host.querySelectorAll('[role="option"]')).toHaveLength(2);
+    await click(trigger);
+
+    api.fetchProjects.mockRejectedValueOnce(new Error("catalog unavailable"));
+    await click(must(host.querySelector('button[aria-label="Refresh"]')));
+    expect(host.textContent).toContain("Could not load projects");
+    await click(trigger);
+    expect(host.querySelectorAll('[role="option"]')).toHaveLength(0);
+    expect(host.textContent).not.toContain("Server Beta");
+  });
+
   it("offers project choices for an ambiguous alias without linking it to siblings", async () => {
-    api.fetchProjects.mockResolvedValueOnce([
-      {
-        id: "alpha",
-        name: "shared",
-        slug: "shared-alpha",
-        repository_ids: [1],
-        repo_paths: ["acme/shared"],
-        created_at: "",
-      },
-      {
-        id: "beta",
-        name: "shared",
-        slug: "shared-beta",
-        repository_ids: [2],
-        repo_paths: ["acme/shared"],
-        created_at: "",
-      },
-    ]);
+    api.fetchProjects.mockResolvedValueOnce(
+      projects.map((project) => ({ ...project, repo_paths: ["acme/shared"] })),
+    );
     api.resolveProject.mockResolvedValueOnce({ error: "ambiguous" });
     dom.window.history.replaceState({}, "", "/p/acme-shared");
     await mount(<App />);
@@ -378,7 +417,7 @@ describe("mounted project routes", () => {
   });
 
   it("resolves /p/<ref> through the server for slug, id and alias routes and uses the returned project", async () => {
-    const customProject: ServerProject = {
+    const customProject: TenantProject = {
       id: "alpha-id",
       name: "Resolver Only Name",
       slug: "server-only-slug",
@@ -437,14 +476,14 @@ describe("mounted project routes", () => {
   });
 
   it("ignores a deferred resolve response that arrives after a route change", async () => {
-    let resolveAlpha!: (value: { project: ServerProject }) => void;
+    let resolveAlpha!: (value: { project: TenantProject }) => void;
     api.resolveProject.mockImplementation((_tenant: string, ref: string) => {
       if (ref === "alpha") {
-        return new Promise<{ project: ServerProject }>((resolve) => {
+        return new Promise<{ project: TenantProject }>((resolve) => {
           resolveAlpha = resolve;
         });
       }
-      return Promise.resolve({ project: must(serverProjects[1]) });
+      return Promise.resolve({ project: must(projects[1]) });
     });
 
     dom.window.history.replaceState({}, "", "/p/alpha/planning");
@@ -460,7 +499,7 @@ describe("mounted project routes", () => {
     expect(host.querySelector('[data-testid="items"]')?.textContent).toBe("beta-task");
 
     await act(async () => {
-      resolveAlpha({ project: must(serverProjects[0]) });
+      resolveAlpha({ project: must(projects[0]) });
       await Promise.resolve();
     });
     expect(dom.window.location.pathname).toBe("/p/beta/planning");
@@ -473,7 +512,7 @@ describe("mounted project routes", () => {
       if (ref === "broken-ref") {
         return Promise.reject(new Error("resolve explosion"));
       }
-      return Promise.resolve({ project: must(serverProjects[1]) });
+      return Promise.resolve({ project: must(projects[1]) });
     });
 
     dom.window.history.replaceState({}, "", "/p/broken-ref");
@@ -492,12 +531,12 @@ describe("mounted project routes", () => {
   });
 
   it("keeps only the newest response when catalog loads overlap", async () => {
-    let resolveFirst!: (value: ServerProject[]) => void;
+    let resolveFirst!: (value: TenantProject[]) => void;
     let callCount = 0;
     api.fetchProjects.mockImplementation(() => {
       callCount += 1;
       if (callCount === 1) {
-        return new Promise<ServerProject[]>((resolve) => {
+        return new Promise<TenantProject[]>((resolve) => {
           resolveFirst = resolve;
         });
       }
@@ -554,7 +593,7 @@ describe("mounted project routes", () => {
   });
 
   it("links Meet to <meet url>/p/<slug> for a grouped project and plain Meet URL for a repo: project", async () => {
-    const repoProject: ServerProject = {
+    const repoProject: TenantProject = {
       id: "repo:3",
       name: "acme/free",
       slug: "acme-free",
@@ -562,7 +601,7 @@ describe("mounted project routes", () => {
       repo_paths: ["acme/free"],
       created_at: "",
     };
-    const allProjects = [...serverProjects, repoProject];
+    const allProjects = [...projects, repoProject];
     api.fetchProjects.mockResolvedValue(allProjects);
     api.resolveProject.mockImplementation((_tenant: string, ref: string) => {
       const match = allProjects.find((p) => p.slug === ref || p.id === ref);
@@ -937,20 +976,13 @@ describe("mounted project controls", () => {
     expect(host.querySelector('a[href*="/p/"]')).toBeNull();
   });
 
-  it("creates a scoped backlog card in the project repository", async () => {
-    await mount(
-      <BacklogView
-        reloadSignal={0}
-        project={{
-          id: "beta",
-          name: "Beta",
-          createdAt: "",
-          repositoryIds: [2],
-          repoPaths: ["acme/beta"],
-        }}
-        defaultRepositoryId={1}
-      />,
-    );
+  it.each([
+    { path: "/p/beta/backlog", selectedProject: "beta", choose: false, expected: 2 },
+    { path: "/backlog", selectedProject: "alpha", choose: false, expected: undefined },
+    { path: "/backlog", selectedProject: "alpha", choose: true, expected: 2 },
+  ])("creates a card from $path with repository $expected", async ({ path, selectedProject, choose, expected }) => {
+    dom.window.history.replaceState({}, "", path);
+    await mount(<App />);
     await click(
       must(
         [...host.querySelectorAll("button")].find((button) =>
@@ -958,6 +990,17 @@ describe("mounted project controls", () => {
         ),
       ),
     );
+    const project = must(host.querySelector<HTMLSelectElement>(".card-form select"));
+    expect(project.value).toBe(selectedProject);
+    expect(host.querySelectorAll<HTMLSelectElement>(".card-form select")[1]?.value)
+      .toBe(selectedProject === "beta" ? "2" : "1");
+    if (choose) {
+      await act(async () => {
+        project.value = "beta";
+        project.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+        await Promise.resolve();
+      });
+    }
     const title = must(host.querySelector<HTMLInputElement>('input[placeholder="Title"]'));
     await act(async () => {
       title.focus();
@@ -966,7 +1009,7 @@ describe("mounted project controls", () => {
           title,
         ),
       );
-      setter("New beta card");
+      setter("New card title");
       title.dispatchEvent(new dom.window.KeyboardEvent("keyup", { key: "d", bubbles: true }));
       title.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
       await Promise.resolve();
@@ -976,9 +1019,151 @@ describe("mounted project controls", () => {
         [...host.querySelectorAll("button")].find((button) => button.textContent.includes("Save")),
       ),
     );
-    expect(api.createCard).toHaveBeenCalledWith(
-      expect.objectContaining({ repository_id: 2, title: "New beta card" }),
+    expect(api.createCard).toHaveBeenCalledWith(expect.objectContaining({ title: "New card title" }));
+    const payload: unknown = api.createCard.mock.calls[0]?.[0];
+    if (expected === undefined) {
+      expect(payload).not.toHaveProperty("repository_id");
+    } else {
+      expect(payload).toHaveProperty("repository_id", expected);
+    }
+  });
+
+  it("lists a remote-less registry project in navigation using the server slug", async () => {
+    api.fetchProjects.mockResolvedValue([unconnected]);
+    api.resolveProject.mockResolvedValue({ project: unconnected });
+    await mount(<App />);
+    await click(must(host.querySelector(".f-project-switcher__trigger")));
+    const projectButton = must([...host.querySelectorAll('[role="option"]')].find(
+      (option) => option.textContent === "Registry Only",
+    ));
+    await click(projectButton);
+    expect(dom.window.location.pathname).toBe("/p/registry-only");
+  });
+
+  it("keeps a scoped card draft on an unconnected project and shows both reasons", async () => {
+    api.fetchProjects.mockResolvedValue([...projects, unconnected]);
+    api.resolveProject.mockResolvedValue({ project: unconnected });
+    dom.window.history.replaceState({}, "", "/p/registry-only/backlog");
+    await mount(<App />);
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("New card"))));
+    expect(host.querySelector<HTMLSelectElement>(".card-form select")?.value).toBe("registry-id");
+    expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+    expect(host.textContent).toContain("mount/acme/widgets: This connection uses an unsupported mount prefix.");
+    expect(host.textContent).toContain("acme/missing: Connect a Git host for this repository.");
+  });
+
+  it("defaults a scoped card draft to the primary repository and hides archived project choices", async () => {
+    const alpha = {
+      ...must(projects[0]),
+      repository_ids: [1, 3],
+      repo_paths: ["acme/alpha", "acme/primary"],
+      repositories: [
+        { repository_id: 1, path: "acme/alpha", provider: "github", primary: false },
+        { repository_id: 3, path: "acme/primary", provider: "github", primary: true },
+      ],
+    };
+    const beta = { ...must(projects[1]), archived: true };
+    api.fetchProjects.mockResolvedValue([alpha, beta]);
+    api.resolveProject.mockResolvedValue({ project: alpha });
+    dom.window.history.replaceState({}, "", "/p/alpha/backlog");
+    await mount(<App />);
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("New card"))));
+    const [projectPicker, repoPicker] = host.querySelectorAll<HTMLSelectElement>(".card-form select");
+    expect(projectPicker?.value).toBe("alpha");
+    expect([...must(projectPicker).options].map((option) => option.value)).toEqual(["", "alpha"]);
+    expect(repoPicker?.value).toBe("3");
+  });
+
+  it("preselects the default repository and sends a changed repository on edit", async () => {
+    await mount(
+      <BacklogView
+        reloadSignal={0}
+        projects={catalogProjects(projects, connections)}
+        defaultRepositoryId={1}
+      />,
     );
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("New card"))));
+    expect(host.querySelector<HTMLSelectElement>(".card-form select")?.value).toBe("alpha");
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Cancel")));
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    const select = must(host.querySelector<HTMLSelectElement>(".card-form select"));
+    await act(async () => {
+      select.value = "beta";
+      select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await Promise.resolve();
+    });
+    await click(must(host.querySelector('button[type="submit"]')));
+    expect(api.patchCard).toHaveBeenCalledWith("alpha-task", expect.objectContaining({ repository_id: 2 }));
+  });
+
+  it("shows a tracked target as text and omits the target from PATCH", async () => {
+    api.fetchCards.mockResolvedValue([{ ...card("alpha-task", 1), issue_ref: "acme/alpha#7" }]);
+    await mount(
+      <BacklogView
+        reloadSignal={0}
+        projects={catalogProjects(projects, connections)}
+        defaultRepositoryId={1}
+      />,
+    );
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    expect(host.querySelector(".card-form")?.textContent).toContain("Repository: acme/alpha");
+    expect(host.querySelector(".card-form")?.textContent).toContain("Issue: acme/alpha#7");
+    expect(host.querySelectorAll(".card-form select")).toHaveLength(2); // Status and Tier
+    await click(must(host.querySelector('button[type="submit"]')));
+    const patch: unknown = api.patchCard.mock.calls[0]?.[1];
+    expect(patch).toBeDefined();
+    expect(patch).not.toHaveProperty("repository_id");
+  });
+
+  it.each([
+    ["Backlog", BacklogView],
+    ["Kanban", PlanningBoard],
+  ] as const)("%s refreshes pending issue states after a move and confirms only on click", async (_name, View) => {
+    const tracked = { ...card("alpha-task", 1), issue_ref: "acme/alpha#7" };
+    const done = { ...tracked, status: "done" };
+    api.fetchCards.mockResolvedValue([tracked]);
+    api.patchCard.mockImplementation(() => {
+      api.fetchCards.mockResolvedValue([done]);
+      api.fetchPendingIssueStates.mockResolvedValue([
+        { card_key: tracked.card_key, wanted: "closed", issue_ref: tracked.issue_ref },
+      ]);
+      return Promise.resolve(done);
+    });
+    api.confirmIssueState.mockImplementation(() => {
+      api.fetchPendingIssueStates.mockResolvedValue([]);
+      return Promise.resolve({ ok: true, error: null });
+    });
+
+    await mount(<View reloadSignal={0} />);
+    expect(api.fetchPendingIssueStates).toHaveBeenCalledExactlyOnceWith("default");
+    const status = must(host.querySelector<HTMLSelectElement>('[aria-label="Status of alpha-task"]'));
+    await act(async () => {
+      status.value = "done";
+      status.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(api.patchCard).toHaveBeenCalledWith("alpha-task", { status: "done" });
+    expect(api.confirmIssueState).not.toHaveBeenCalled();
+    await click(must([...host.querySelectorAll("button")].find(
+      (button) => button.textContent === "Close issue on GitHub?",
+    )));
+    expect(api.confirmIssueState).toHaveBeenCalledExactlyOnceWith("alpha-task", "closed");
+    expect(api.fetchPendingIssueStates).toHaveBeenCalledTimes(3);
+    expect(host.textContent).not.toContain("Close issue on GitHub?");
+  });
+
+  it("shows connection reasons as text, selects registry projects, and patches the import flag", async () => {
+    api.fetchProjects.mockResolvedValue([unconnected]);
+    await mount(<GitConnectionsPanel tenant="default" reloadSignal={0} />);
+    expect(host.textContent).toContain("mount/acme/widgets: This connection uses an unsupported mount prefix.");
+    expect(host.textContent).toContain("acme/missing: Connect a Git host for this repository.");
+    const toggle = must(host.querySelector<HTMLInputElement>('[aria-label="Automatic issue import for acme/alpha"]'));
+    expect(toggle.checked).toBe(true);
+    await click(toggle);
+    expect(api.updateGitRepository).toHaveBeenCalledWith("default", 1, { import_enabled: false });
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Add repository")));
+    const registry = must(host.querySelector<HTMLSelectElement>("select#add-1-aifactory"));
+    expect([...registry.options].map((option) => option.textContent)).toContain("Registry Only");
   });
 
   it("shows only the selected project's sync health", async () => {

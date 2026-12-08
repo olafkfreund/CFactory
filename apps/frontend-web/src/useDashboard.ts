@@ -18,7 +18,7 @@ import {
   type Card,
   type GitConnections,
   type LiveProgress,
-  type ServerProject,
+  type TenantProject,
   type WorkItem,
 } from "./api";
 import { onReopen } from "./onReopen";
@@ -31,21 +31,11 @@ import { TICKER_PREF, type Backend, type View } from "./dashboard";
 import type { BreadcrumbProject } from "./ProjectBreadcrumb";
 import {
   buildCockpitPath,
+  catalogProjects,
   filterWorkItemsForProject,
   parseCockpitRoute,
   type CockpitProject,
 } from "./projectRoute";
-
-function toCockpitProject(project: ServerProject): CockpitProject {
-  return {
-    id: project.id,
-    name: project.name,
-    slug: project.slug,
-    createdAt: project.created_at,
-    repositoryIds: project.repository_ids,
-    repoPaths: project.repo_paths,
-  };
-}
 
 export interface ToastEntry {
   id: number;
@@ -112,12 +102,12 @@ export function useDashboard(): Dashboard {
   const [allItems, setAllItems] = useState<WorkItem[]>([]);
   const [cards, setCards] = useState<Card[]>([]);
   const [connections, setConnections] = useState<GitConnections | null>(null);
-  const [projects, setProjects] = useState<CockpitProject[]>([]);
+  const [catalog, setCatalog] = useState<TenantProject[]>([]);
   const [tenant, setTenant] = useState<string>("default");
   const [resolved, setResolved] = useState<{
     tenant: string;
     ref: string;
-    project: CockpitProject | null;
+    project: TenantProject | null;
     error: string | null;
   } | null>(null);
   const [connectionsLoaded, setConnectionsLoaded] = useState(false);
@@ -235,6 +225,7 @@ export function useDashboard(): Dashboard {
     });
   }, []);
 
+  const projects = useMemo(() => catalogProjects(catalog, connections), [catalog, connections]);
   const breadcrumbProjects = useMemo<BreadcrumbProject[]>(
     () =>
       projects.map((p) => ({
@@ -247,13 +238,15 @@ export function useDashboard(): Dashboard {
     routeState.projectRef !== null &&
     resolved?.tenant === tenant &&
     (resolved.ref === routeState.projectRef ||
-      (resolved.project !== null &&
-        (resolved.project.slug ?? resolved.project.id) === routeState.projectRef))
+      resolved.project?.slug === routeState.projectRef)
       ? resolved
       : null;
   const activeProject = useMemo(
-    () => (resolvedForRoute ? resolvedForRoute.project : null),
-    [resolvedForRoute],
+    () => {
+      const project = resolvedForRoute?.project;
+      return project ? (catalogProjects([project], connections)[0] ?? null) : null;
+    },
+    [resolvedForRoute, connections],
   );
   const activeProjectSlug = useMemo(
     () => (activeProject ? (activeProject.slug ?? activeProject.id) : undefined),
@@ -312,11 +305,10 @@ export function useDashboard(): Dashboard {
     resolveProject(tenant, ref)
       .then((res) => {
         if (cancelled || seq !== projectsSeqRef.current) return;
-        const nextProject = "project" in res ? toCockpitProject(res.project) : null;
         setResolved({
           tenant,
           ref,
-          project: nextProject,
+          project: "project" in res ? res.project : null,
           error: null,
         });
       })
@@ -426,16 +418,21 @@ export function useDashboard(): Dashboard {
       const settings = await fetchSettings();
       if (seq !== projectsSeqRef.current) return;
       setTenant(settings.tenant);
-      const [data, serverProjects] = await Promise.all([
-        fetchGitConnections(settings.tenant),
-        fetchProjects(settings.tenant),
-      ]);
+      void fetchGitConnections(settings.tenant).then(
+        (data) => {
+          if (seq === projectsSeqRef.current) setConnections(data);
+        },
+        () => {
+          if (seq === projectsSeqRef.current) setConnections(null);
+        },
+      );
+      const nextCatalog = await fetchProjects(settings.tenant);
       if (seq !== projectsSeqRef.current) return;
-      setConnections(data);
-      setProjects(serverProjects.map(toCockpitProject));
+      setCatalog(nextCatalog);
       setConnectionsLoaded(true);
     } catch (err) {
       if (seq !== projectsSeqRef.current) return;
+      setCatalog([]);
       setConnectionsError(err instanceof Error ? err.message : String(err));
       setConnectionsLoaded(true);
     }

@@ -11,7 +11,6 @@ import {
   proposeAction,
   ProcessDetailSchema,
   ProjectResolveResponseSchema,
-  ProjectsResponseSchema,
   resolveProject,
   fetchProjects,
   VerificationBlockSchema,
@@ -484,10 +483,12 @@ describe("projects API (#52)", () => {
     repository_ids: [1, 2],
     repo_paths: ["acme/other", "acme/widgets"],
     created_at: "2026-01-01",
+    archived: true,
+    repositories: [{ repository_id: 2, path: "acme/widgets", provider: "github", primary: true }],
+    repository_issues: [{ path: "acme/missing", provider: "github", reason: "connect_required" }],
   };
 
-  it("parses project list and resolve responses", () => {
-    expect(ProjectsResponseSchema.parse([sampleProject])).toEqual([sampleProject]);
+  it("parses resolve responses", () => {
     expect(ProjectResolveResponseSchema.parse({ project: sampleProject })).toEqual({
       project: sampleProject,
     });

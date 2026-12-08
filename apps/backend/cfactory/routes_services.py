@@ -10,6 +10,7 @@ from factory_common.logsafe import sanitize_log
 from fastapi import APIRouter, Depends, HTTPException
 from starlette.concurrency import run_in_threadpool
 
+from .access import org_admin_dep
 from .adapters import BaseHTTPAdapter, ServiceProbe, build_adapters
 from .api_deps import (
     ServiceEndpointUpdate,
@@ -110,7 +111,7 @@ async def provider_health(
     return {"services": out, "alert_count": alert_count}
 
 
-@router.put("/api/services/{name}")
+@router.put("/api/services/{name}", dependencies=[Depends(org_admin_dep)])
 async def update_service(
     name: str,
     update: ServiceEndpointUpdate,

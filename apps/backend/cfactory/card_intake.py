@@ -43,18 +43,21 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
+from uuid import uuid4
 
 import httpx
 from factory_common.logsafe import sanitize_log
+from sqlalchemy.orm import Session
 
-from .actions import PreparedAction, execute_action
+from .actions import STOP_TASK_ENDPOINT, PreparedAction, execute_action
 from .cards import Card, CardStore
 from .config import Settings, get_settings
 from .git_config import clone_url, qualify_repo
 from .models import Service, Stage, WorkItem
-from .status_taxonomy import is_done, is_failure_or_stuck
+from .status_taxonomy import is_done, is_failure_or_stuck, is_terminal
 
 logger = logging.getLogger(__name__)
 _MAX_KEY_LEN = 128  # work_items.correlation_key column width
@@ -110,6 +113,23 @@ QUEUED, DISPATCHED, DONE, FAILED = "queued", "dispatched", "done", "failed"
 # Stages that still owe this card work. While any of these remain the card is
 # NOT done, whatever an individual finished stage says (see card_status_for).
 _PENDING = (QUEUED, DISPATCHED)
+# A stop a caller asked for (#584): ``stopping`` is reserved and relayed but not
+# confirmed, ``stopped`` is final for that attempt. Neither owes work, and neither
+# may be overwritten by a late dispatch or completion (see :func:`_merge_run`).
+STOPPING, STOPPED = "stopping", "stopped"
+_STOP_STATES = (STOPPING, STOPPED)
+_HISTORY_MAX = 5  # earlier attempts kept per stage
+# A stop relay is not repeated within this window. It must exceed
+# ``execute_action``'s 10 s timeout, so a retry cannot overlap a relay in flight.
+_STOP_RELAY_GRACE_S = 15
+# A reserved relay is only SENT this soon after its reservation, so that even a
+# slow request has ended (10 s timeout) before the grace period lets a new
+# attempt start. A worker that was paused longer sends nothing; the caller retries.
+_STOP_RELAY_SEND_WINDOW_S = 5
+# AIFactory answers 404 "Task is not running" only once the task has ended, so
+# that is a confirmed stop. TFactory also answers 404 while its ingest planner is
+# still running, so there it proves nothing and the entry stays ``stopping``.
+_NOT_RUNNING_MEANS_STOPPED = {Service.AIFACTORY.value}
 
 
 @dataclass(frozen=True)
@@ -382,6 +402,8 @@ def prepare_dispatch(
 #                             send. Same rule the implicit path applies.
 # 2. ``stage_already_running`` — that stage has a live dispatch. Refusing is what
 #                             makes a double-press one dispatch, not two.
+# 2b. ``stage_stopping``    — that stage has a stop in progress (#584); a new
+#                             attempt would race the stop still being relayed.
 # 3. ``no_build_to_verify`` — ``test`` on a card that has no ``correlation_key``
 #                             or no COMPLETED code stage. There is no build to
 #                             verify, so TFactory would generate lanes against
@@ -405,10 +427,22 @@ def _no_tier(card: Card) -> StageRefusal:
     )
 
 
+def _stopping(card: Card, stage: Stage) -> StageRefusal:
+    """Rule 2b, shared by the single-stage and the sequence entry points."""
+    return StageRefusal(
+        "stage_stopping",
+        f"the {stage.value} stage of {card.card_key} is being stopped; wait for the "
+        f"stop to be confirmed (and {_STOP_RELAY_GRACE_S} s after it) before starting "
+        "it again.",
+    )
+
+
 def refuse_reason(card: Card, stage: Stage, *, project_id: str | None) -> StageRefusal | None:
     """The reason ``stage`` must not be dispatched for ``card``, or None."""
     if not card.tier:
         return _no_tier(card)
+    if _stop_in_flight(_runs(card).get(stage.value, {})):
+        return _stopping(card, stage)
     running = [s.value for s in SEQUENCE if stage_status(card, s) == DISPATCHED]
     if stage.value in running:
         return StageRefusal(
@@ -460,7 +494,12 @@ def stage_warnings(card: Card, stage: Stage) -> list[str]:
 # ── The per-stage dispatch record ─────────────────────────────────────────────
 #
 # ``cards.stage_runs`` maps a stage name to
-# ``{service, status, dispatched_at, ref, detail}``. It is the ONLY idempotency
+# ``{service, status, dispatched_at, ref, detail}`` plus, since #584, the attempt's
+# identity: ``run_id`` (one per attempt), ``revision`` (1 for a new attempt, +1 on
+# every change to it), ``upstream_id`` (the intake answer's ``task_id``),
+# ``repository_id`` (the repository the card resolved to at dispatch),
+# ``stop_relay_at`` and ``history`` (at most five earlier attempts, newest first).
+# Entries written before #584 have none of these and still settle. It is the ONLY idempotency
 # guard for a stage: read it through :func:`stage_status` and nothing else, so
 # there is one place that decides whether a stage may be sent.
 
@@ -471,7 +510,8 @@ def _runs(card: Card) -> dict[str, dict[str, Any]]:
 
 
 def stage_status(card: Card, stage: Stage) -> str | None:
-    """This stage's recorded state (queued/dispatched/done/failed), or None."""
+    """This stage's recorded state (queued/dispatched/done/failed/stopping/stopped),
+    or None."""
     return _runs(card).get(stage.value, {}).get("status")
 
 
@@ -484,14 +524,107 @@ def pending_stages(card: Card) -> list[str]:
     return [s.value for s in SEQUENCE if stage_status(card, s) in _PENDING]
 
 
+def _relay_due(entry: dict[str, Any], now: datetime) -> bool:
+    """Whether a ``stopping`` entry's last relay is old enough to send another."""
+    try:
+        last = datetime.fromisoformat(str(entry.get("stop_relay_at")))
+    except ValueError:
+        return True
+    return (now - last).total_seconds() >= _STOP_RELAY_GRACE_S
+
+
+def _stop_in_flight(entry: dict[str, Any]) -> bool:
+    """Whether a stop relay for this entry may still be on its way upstream.
+
+    True while ``stopping``, and for the grace period after the last relay was
+    reserved even once ``stopped``: a completion event can settle the entry
+    before the relay is sent, and a new attempt that reused the upstream task id
+    would then be the one the relay stops. No new attempt starts meanwhile.
+    """
+    status = entry.get("status")
+    return status == STOPPING or (status == STOPPED and not _relay_due(entry, datetime.now(UTC)))
+
+
+def _merge_run(stored: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any] | None:
+    """One entry after ``fields`` is applied, or None when the stop guard drops it.
+
+    A different ``run_id`` is a new attempt: the stored attempt moves to
+    ``history`` and the revision restarts at 1. The same attempt gets
+    ``revision + 1``. A ``stopping``/``stopped`` entry only yields to a write that
+    itself sets a stop state, or to a new attempt once no stop relay can still be
+    in flight (:func:`_stop_in_flight`).
+    """
+    new_attempt = "run_id" in fields and fields["run_id"] != stored.get("run_id")
+    if new_attempt and _stop_in_flight(stored):
+        return None
+    if (
+        stored.get("status") in _STOP_STATES
+        and not new_attempt
+        and fields.get("status") not in _STOP_STATES
+    ):
+        return None
+    if not new_attempt:
+        merged = {**stored, **fields}
+        if stored.get("run_id"):
+            merged["revision"] = int(stored.get("revision") or 0) + 1
+        return merged
+    history = [h for h in stored.get("history") or [] if isinstance(h, dict)]
+    if stored.get("run_id"):
+        history.insert(0, {k: v for k, v in stored.items() if k != "history"})
+    return {**fields, "revision": 1, "history": history[:_HISTORY_MAX]}
+
+
+def _entry(runs: dict[str, Any], name: str) -> dict[str, Any]:
+    """The stored record of one stage, or ``{}`` when it is missing or malformed."""
+    value = runs.get(name)
+    return value if isinstance(value, dict) else {}
+
+
 def _write_runs(
-    store: CardStore, card: Card, updates: dict[str, dict[str, Any]], **card_fields: Any
+    store: CardStore,
+    card: Card,
+    updates: dict[str, dict[str, Any]],
+    *,
+    all_or_nothing: bool = False,
+    **card_fields: Any,
 ) -> Card:
-    """Merge ``updates`` into the card's dispatch records (plus any card fields)."""
-    runs = _runs(card)
-    for name, fields in updates.items():
-        runs[name] = {**runs.get(name, {}), **fields}
-    return store.update(card.card_key, {"stage_runs": runs, **card_fields}) or card
+    """Merge ``updates`` into the card's dispatch records (plus any card fields).
+
+    One locked read-merge-write on the row's CURRENT records. An update is dropped
+    when the stored attempt is not the one ``card`` saw, at the revision it saw (a
+    stale writer), or by the stop guard; when any is dropped the card fields are
+    dropped with it, so a stale dispatch cannot set ``in_progress`` on a stopped
+    card. While any stage is ``stopping``/``stopped`` the card status can only
+    become ``blocked``: one stage's dispatch must not hide another stage's stop.
+    With ``all_or_nothing`` a single dropped update writes nothing at all.
+    """
+    seen = _runs(card)
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        applied = dropped = False
+        for name, fields in updates.items():
+            stored = _entry(runs, name)
+            saw = seen.get(name, {})
+            stale = (stored.get("run_id"), stored.get("revision")) != (
+                saw.get("run_id"),
+                saw.get("revision"),
+            )
+            merged = None if stale else _merge_run(stored, fields)
+            if merged is None:
+                dropped = True
+            else:
+                runs[name] = merged
+                applied = True
+        if dropped:
+            return (runs, {}) if applied and not all_or_nothing else None
+        fields = dict(card_fields)
+        if fields.get("status") != "blocked" and any(
+            isinstance(run, dict) and run.get("status") in _STOP_STATES for run in runs.values()
+        ):
+            fields.pop("status", None)
+        return runs, fields
+
+    return store.update_stage_runs(card.card_key, mutate) or card
 
 
 def _refused(refusal: StageRefusal, stage: Stage) -> dict[str, Any]:
@@ -540,11 +673,12 @@ def _upstream_key(body: Any, service: str | None = None) -> str | None:
     return None
 
 
-def _send(
+def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
     store: CardStore,
     card: Card,
     action: PreparedAction,
     *,
+    repository_id: int | None,
     settings: Settings,
     transport: httpx.BaseTransport | None,
 ) -> dict[str, Any]:
@@ -557,6 +691,25 @@ def _send(
     says which stage it is.
     """
     stage = STAGE_FOR_SERVICE[action.target_service]
+    entry = _runs(card).get(stage.value, {})
+    # A queued attempt keeps its identity through dispatch; anything else is new.
+    queued = entry.get("status") == QUEUED and entry.get("run_id")
+    identity = {
+        "run_id": entry["run_id"] if queued else str(uuid4()),
+        "repository_id": repository_id,
+    }
+    if _stop_in_flight(entry):
+        # The one place every dispatch path goes through (promotion to ready, a
+        # stage action, a sequence advancing): nothing is sent upstream while a
+        # stop relay for this stage may still be on its way (#584).
+        return {
+            "dispatched": False,
+            "ok": False,
+            "stage": stage.value,
+            "target_service": action.target_service,
+            "status_code": 0,
+            "reason": "superseded: the stage is being stopped",
+        }
     result = execute_action(action, settings=settings, transport=transport)
     if not result.get("ok"):
         # Fail-safe and truthful: a card that could NOT enter the factory must
@@ -567,7 +720,14 @@ def _send(
         _write_runs(
             store,
             card,
-            {stage.value: {"service": action.target_service, "status": FAILED, "detail": reason}},
+            {
+                stage.value: {
+                    "service": action.target_service,
+                    "status": FAILED,
+                    "detail": reason,
+                    **identity,
+                }
+            },
             status="blocked",
         )
         return {
@@ -584,7 +744,9 @@ def _send(
     # key in the response at all would leave the card unjoinable, so fall back to
     # the card's own stable id.
     correlation_key = card.correlation_key or ref or card.card_key
-    _write_runs(
+    body = result.get("body")
+    task_id = body.get("task_id") if isinstance(body, dict) else None
+    written = _write_runs(
         store,
         card,
         {
@@ -593,12 +755,25 @@ def _send(
                 "status": DISPATCHED,
                 "dispatched_at": datetime.now(UTC).isoformat(),
                 "ref": ref,
+                "upstream_id": str(task_id) if task_id else None,
                 "detail": None,
+                **identity,
             }
         },
         correlation_key=correlation_key,
         status="in_progress",
     )
+    stored = _runs(written).get(stage.value, {})
+    if stored.get("run_id") != identity["run_id"] or stored.get("status") != DISPATCHED:
+        # The record was dropped: the stage was stopped or replaced meanwhile (#584).
+        return {
+            "dispatched": False,
+            "ok": False,
+            "stage": stage.value,
+            "target_service": action.target_service,
+            "status_code": result.get("status_code", 0),
+            "reason": "superseded: the stage changed while it was being dispatched",
+        }
     return {
         "dispatched": True,
         "stage": stage.value,
@@ -626,7 +801,7 @@ def dispatch_card(
         return {"dispatched": False, "ok": False, "reason": InvestigationCardError.reason}
     settings = settings or get_settings()
     stage = default_stage(card)
-    if stage_status(card, stage) in (DISPATCHED, DONE):
+    if stage_status(card, stage) in (DISPATCHED, DONE, STOPPING):
         return {
             "dispatched": False,
             "ok": True,
@@ -635,10 +810,11 @@ def dispatch_card(
             "correlation_key": card.correlation_key,
         }
 
+    target = store.git_target_for_card(card, settings)
     action = prepare_dispatch(
         card,
-        project_id=aifactory_project_id(store, settings, card),
-        repo=repo_ref(store, settings, card),
+        project_id=target.aifactory_project_id,
+        repo=qualify_repo(target.provider, target.project),
     )
     if action is None:
         store.update(card.card_key, {"status": "blocked"})
@@ -651,7 +827,14 @@ def dispatch_card(
                 "to dispatch a low/medium card to AIFactory"
             ),
         }
-    return _send(store, card, action, settings=settings, transport=transport)
+    return _send(
+        store,
+        card,
+        action,
+        repository_id=target.repository_id,
+        settings=settings,
+        transport=transport,
+    )
 
 
 def maybe_dispatch(
@@ -700,7 +883,24 @@ def dispatch_stage(
             "stage": stage.value,
             "correlation_key": card.correlation_key,
         }
-    project_id = aifactory_project_id(store, settings, card)
+    target = store.git_target_for_card(card, settings)
+    project_id = target.aifactory_project_id
+    entry = _entry(_runs(card), stage.value)
+    if (
+        entry.get("status") == QUEUED
+        and "authorized_project_id" in entry
+        and (
+            entry["authorized_project_id"] != card.project_id
+            or card.project_id != project_id
+            or entry.get("repository_id") != target.repository_id
+        )
+    ):
+        return _refused(
+            StageRefusal(
+                "repository_project_changed", "The queued stage's authorized repository changed"
+            ),
+            stage,
+        )
     refusal = refuse_reason(card, stage, project_id=project_id)
     if refusal is not None:
         return _refused(refusal, stage)
@@ -708,8 +908,8 @@ def dispatch_stage(
         card,
         stage,
         project_id=project_id,
-        repo=repo_ref(store, settings, card),
-        git_url=card_clone_url(store, settings, card),
+        repo=qualify_repo(target.provider, target.project),
+        git_url=clone_url(target.provider, target.base_url, target.project),
     )
     if action is None:  # refuse_reason already covers every buildable case
         return _refused(
@@ -717,7 +917,14 @@ def dispatch_stage(
         )
     warnings = stage_warnings(card, stage)
     return {
-        **_send(store, card, action, settings=settings, transport=transport),
+        **_send(
+            store,
+            card,
+            action,
+            repository_id=target.repository_id,
+            settings=settings,
+            transport=transport,
+        ),
         "warnings": warnings,
     }
 
@@ -728,6 +935,7 @@ def start_sequence(
     *,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
+    enforce_project: bool = False,
 ) -> dict[str, Any]:
     """Queue plan -> code -> test and dispatch the first stage still owed.
 
@@ -751,6 +959,10 @@ def start_sequence(
             ),
             live,
         )
+    runs = _runs(card)
+    stopping = next((s for s in SEQUENCE if _stop_in_flight(runs.get(s.value, {}))), None)
+    if stopping is not None:
+        return _refused(_stopping(card, stopping), stopping)
     todo = [s for s in SEQUENCE if stage_status(card, s) != DONE]
     if not todo:
         return {
@@ -760,16 +972,215 @@ def start_sequence(
             "skipped": "sequence_already_complete",
             "sequence": [],
         }
-    card = _write_runs(
-        store,
-        card,
-        {
-            s.value: {"service": STAGE_SERVICE[s].value, "status": QUEUED, "detail": None}
-            for s in todo
-        },
+    repository_id = (
+        store.git_target_for_card(card, settings).repository_id
+        if enforce_project
+        else store.repository_id_for_card(card)
     )
+    queued = {
+        s.value: {
+            "service": STAGE_SERVICE[s].value,
+            "status": QUEUED,
+            "detail": None,
+            "run_id": str(uuid4()),
+            "repository_id": repository_id,
+            **({"authorized_project_id": card.project_id} if enforce_project else {}),
+        }
+        for s in todo
+    }
+    card = _write_runs(store, card, queued, all_or_nothing=True)
+    stored = _runs(card)
+    changed = next(
+        (s for s in todo if stored.get(s.value, {}).get("run_id") != queued[s.value]["run_id"]),
+        None,
+    )
+    if changed is not None:
+        # A stage was stopped or replaced after this request read the card (#584):
+        # its queue write was dropped, so nothing may be dispatched from here.
+        return _refused(
+            StageRefusal(
+                "superseded",
+                f"the {changed.value} stage of {card.card_key} changed while the sequence "
+                "was being started; read the card again.",
+            ),
+            changed,
+        )
     result = dispatch_stage(store, card, todo[0], settings=settings, transport=transport)
     return {"sequence": [s.value for s in todo], **result}
+
+
+# ── Stop one exact attempt (#584) ─────────────────────────────────────────────
+
+
+def _same_identity(entry: dict[str, Any], repository_id: object, run_id: object) -> bool:
+    """Whether ``entry`` is the attempt the caller named. Type-strict on purpose:
+    ``True`` and ``1.0`` compare equal to 1 in Python, and must not match here."""
+    if not isinstance(run_id, str) or entry.get("run_id") != run_id:
+        return False
+    if repository_id is not None and type(repository_id) is not int:
+        return False
+    return entry.get("repository_id") == repository_id
+
+
+def _find(
+    entry: dict[str, Any], repository_id: object, run_id: object
+) -> tuple[dict[str, Any], bool] | None:
+    """The attempt in a stage entry: ``(item, is_current)``, or None."""
+    if _same_identity(entry, repository_id, run_id):
+        return entry, True
+    for item in entry.get("history") or []:
+        if isinstance(item, dict) and _same_identity(item, repository_id, run_id):
+            return item, False
+    return None
+
+
+def find_run(
+    card: Card, stage: Stage, run_id: object, *, repository_id: object
+) -> tuple[dict[str, Any], bool] | None:
+    """One attempt of ``stage`` by its identity: the current entry or a
+    ``history`` item, with whether it is the current one. None when nothing matches."""
+    return _find(_runs(card).get(stage.value, {}), repository_id, run_id)
+
+
+def _reserve_stop(  # noqa: PLR0911 — one return per row of the reserve table
+    entry: dict[str, Any], run_id: object, expected_revision: object, repository_id: object
+) -> tuple[str, dict[str, Any] | None]:
+    """The reserve table: ``(verdict, fields to merge)``. ``fields`` is None for a
+    refusal, where the verdict is the reason code; otherwise the verdict is
+    ``stopped`` (no relay needed) or ``relay``."""
+    found = _find(entry, repository_id, run_id)
+    if found is None:
+        return "run_not_found", None
+    if not found[1]:
+        return "already_terminal", None  # an earlier attempt, kept only in history
+    if type(expected_revision) is not int or entry.get("revision") != expected_revision:
+        return "revision_mismatch", None
+    status = entry.get("status")
+    if status in (DONE, FAILED, STOPPED):
+        return "already_terminal", None
+    now = datetime.now(UTC)
+    if status == QUEUED:
+        return "stopped", {"status": STOPPED, "detail": "stopped before dispatch"}
+    if status == STOPPING and not _relay_due(entry, now):
+        return "stop_in_progress", None
+    if status not in (DISPATCHED, STOPPING):
+        return "not_stoppable", None
+    return "relay", {"status": STOPPING, "stop_relay_at": now.isoformat()}
+
+
+def _relay_stop(
+    card: Card,
+    entry: dict[str, Any],
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """Ask the upstream to stop the reserved attempt: ``(stopped, reason, relay)``.
+    ``relay`` is the ``execute_action`` result, or None when nothing was sent."""
+    service, upstream_id = str(entry.get("service")), entry.get("upstream_id")
+    if service == Service.PFACTORY.value:
+        return False, "upstream_stop_unsupported", None  # plan sessions have no stop route
+    if not upstream_id:
+        return False, "no_upstream_id", None
+    action = PreparedAction(
+        kind="stop_stage",
+        correlation_key=card.correlation_key or card.card_key,
+        target_service=service,
+        method="POST",
+        endpoint=STOP_TASK_ENDPOINT.format(task_id=quote(str(upstream_id), safe=":")),
+        rationale=f"Stop run {entry.get('run_id')} of {card.card_key}",
+    )
+    relay = execute_action(action, settings=settings, transport=transport)
+    if relay.get("ok"):
+        return True, None, relay
+    if relay.get("status_code") == 404:  # noqa: PLR2004 — the HTTP status itself
+        return service in _NOT_RUNNING_MEANS_STOPPED, "upstream_not_running", relay
+    return False, "upstream_unconfirmed", relay
+
+
+def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport settings
+    store: CardStore,
+    card: Card,
+    stage: Stage,
+    run_id: object,
+    expected_revision: object,
+    *,
+    repository_id: object,
+    settings: Settings | None = None,
+    transport: httpx.BaseTransport | None = None,
+    on_reserve: Callable[[Session, Card], None] | None = None,
+) -> dict[str, Any]:
+    """Stop exactly one attempt of ``stage``.
+
+    The stop is reserved in one locked write BEFORE any upstream request, so two
+    callers cannot both relay it and a caller holding an old revision stops
+    nothing. Returns ``{outcome, reason, revision, service, relay}``; a refusal
+    (``outcome == "refused"``) wrote nothing and called nothing.
+    """
+    verdict: tuple[str, dict[str, Any] | None] = ("run_not_found", None)
+
+    def reserve(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        nonlocal verdict
+        entry = _entry(runs, stage.value)
+        verdict = _reserve_stop(entry, run_id, expected_revision, repository_id)
+        if verdict[1] is None:
+            return None
+        runs[stage.value] = _merge_run(entry, verdict[1])
+        return runs, ({"status": "blocked"} if verdict[0] == "stopped" else {})
+
+    reserved = store.update_stage_runs(card.card_key, reserve, on_update=on_reserve)
+    if reserved is None or verdict[1] is None:
+        return {
+            "outcome": "refused",
+            "reason": verdict[0],
+            "revision": expected_revision,
+            "service": None,
+            "relay": None,
+        }
+    entry = _runs(reserved)[stage.value]
+    reason: str | None = None
+    relay: dict[str, Any] | None = None
+    if verdict[0] == "relay" and _relay_due(
+        {"stop_relay_at": entry.get("stop_relay_at")},
+        datetime.now(UTC) + timedelta(seconds=_STOP_RELAY_GRACE_S - _STOP_RELAY_SEND_WINDOW_S),
+    ):
+        reason = "upstream_unconfirmed"  # reserved too long ago to send safely
+    elif verdict[0] == "relay":
+        stopped, reason, relay = _relay_stop(
+            card, entry, settings=settings or get_settings(), transport=transport
+        )
+        if stopped:
+            _confirm_stop(store, card, stage, entry, reason)
+    # A completion event may have settled this attempt while the relay was out,
+    # and a subsequent dispatch may have moved it into history.
+    after = store.get(card.card_key)
+    found = find_run(after, stage, run_id, repository_id=repository_id) if after else None
+    if found is not None:
+        entry, _ = found
+    return {
+        "outcome": "stopped" if entry.get("status") == STOPPED else "stop_accepted",
+        "reason": reason,
+        "revision": entry.get("revision"),
+        "service": entry.get("service"),
+        "relay": relay,
+    }
+
+
+def _confirm_stop(
+    store: CardStore, card: Card, stage: Stage, reserved: dict[str, Any], detail: str | None
+) -> None:
+    """Write ``stopped`` for the reserved attempt in ONE locked call, re-checking
+    that it is still that attempt and still ``stopping`` (a completion event may
+    have settled it first, and then there is nothing to write)."""
+
+    def confirm(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        entry = _entry(runs, stage.value)
+        if entry.get("run_id") != reserved.get("run_id") or entry.get("status") != STOPPING:
+            return None
+        runs[stage.value] = _merge_run(entry, {"status": STOPPED, "detail": detail})
+        return runs, {"status": "blocked"}
+
+    store.update_stage_runs(card.card_key, confirm)
 
 
 def _settle(store: CardStore, card: Card, item: WorkItem) -> Card:
@@ -778,18 +1189,41 @@ def _settle(store: CardStore, card: Card, item: WorkItem) -> Card:
     The work-item slice IS the truth about whether a stage finished; this only
     projects it onto the card's dispatch record so the sequence knows what is left.
     """
-    updates: dict[str, dict[str, Any]] = {}
-    for stage in SEQUENCE:
-        if stage_status(card, stage) != DISPATCHED:
-            continue
-        status = getattr(item, STAGE_SERVICE[stage].value).status
-        if not status:
-            continue
-        if is_failure_or_stuck(status):
-            updates[stage.value] = {"status": FAILED, "detail": status}
-        elif is_done(status):
-            updates[stage.value] = {"status": DONE, "detail": status}
-    return _write_runs(store, card, updates) if updates else card
+    seen = _runs(card)
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        # Decided on the row's CURRENT records, under the lock: a stop reserved
+        # after this event read the card must still be settled by it, or the run
+        # would stay ``stopping`` for good (the event is not delivered twice).
+        # Only the attempt this event's handler saw: a replacement that appeared
+        # since is not what the event is about (the revision may differ).
+        changed, card_fields = False, {}
+        for stage in SEQUENCE:
+            entry = runs.get(stage.value)
+            status = getattr(item, STAGE_SERVICE[stage].value).status
+            if not isinstance(entry, dict) or not status:
+                continue
+            if entry.get("run_id") != seen.get(stage.value, {}).get("run_id"):
+                continue
+            update = None
+            if entry.get("status") == STOPPING:
+                # A stop in progress ends only when the upstream really ended (done
+                # or failed); ``stuck`` is not an end, so it stays ``stopping``.
+                if is_terminal(status):
+                    update = {"status": STOPPED, "detail": f"upstream ended: {status}"}
+                    card_fields = {"status": "blocked"}
+            elif entry.get("status") != DISPATCHED:
+                continue
+            elif is_failure_or_stuck(status):
+                update = {"status": FAILED, "detail": status}
+            elif is_done(status):
+                update = {"status": DONE, "detail": status}
+            if update:
+                runs[stage.value] = _merge_run(entry, update)
+                changed = True
+        return (runs, card_fields) if changed else None
+
+    return store.update_stage_runs(card.card_key, mutate) or card
 
 
 def _advance(
@@ -808,6 +1242,8 @@ def _advance(
     """
     if any(stage_status(card, s) == DISPATCHED for s in SEQUENCE):
         return card  # a stage is still in flight — nothing to advance yet
+    if any(stage_status(card, s) in _STOP_STATES for s in SEQUENCE):
+        return card  # a stopped card waits for a person; nothing dispatches itself
     if any(stage_status(card, s) == FAILED for s in SEQUENCE):
         # A failed stage stops the sequence and blocks the card. Remaining stages
         # stay QUEUED so re-running `run` resumes rather than restarting.
@@ -876,4 +1312,21 @@ def apply_status(
     status = card_status_for(item, remaining=bool(pending_stages(advanced)))
     if status is None or status == advanced.status:
         return advanced if advanced != card else None
-    return cards.update(card.card_key, {"status": status})
+    wrote = False
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        # Checked in the same locked call that writes the status, so a stop that
+        # lands while this event is handled is not overwritten with ``done`` (#584).
+        nonlocal wrote
+        if any(
+            isinstance(runs.get(s.value), dict) and runs[s.value].get("status") in _STOP_STATES
+            for s in SEQUENCE
+        ):
+            return None
+        wrote = True
+        return runs, {"status": status}
+
+    updated = cards.update_stage_runs(card.card_key, mutate)
+    if not wrote:
+        return advanced if advanced != card else None
+    return updated

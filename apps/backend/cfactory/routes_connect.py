@@ -6,17 +6,24 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from .auth import KeyStore, keystore_dep
+from .auth import COCKPIT, KeyStore, extract_key, keystore_dep
 from .config import get_settings
 from .connect import build_redirect, validate_redirect
 
 router = APIRouter(tags=["connect"])
 
 
-@router.get("/api/settings/token")
+def _editor_key(request: Request, keystore: Annotated[KeyStore, Depends(keystore_dep)]) -> None:
+    if get_settings().oidc_issuer:
+        token = extract_key(request.headers.get("authorization"), request.headers.get("x-api-key"))
+        if COCKPIT in (keystore.scopes_for(token) or ()):
+            raise HTTPException(status_code=403, detail="Cockpit keys cannot hand off credentials")
+
+
+@router.get("/api/settings/token", dependencies=[Depends(_editor_key)])
 def get_connect_token(
     keystore: Annotated[KeyStore, Depends(keystore_dep)],
 ) -> dict[str, object]:
@@ -36,7 +43,7 @@ def get_connect_token(
     }
 
 
-@router.get("/connect/vscode")
+@router.get("/connect/vscode", dependencies=[Depends(_editor_key)])
 def connect_vscode(
     redirect: str,
     state: str,

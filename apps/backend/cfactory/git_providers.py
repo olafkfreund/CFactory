@@ -39,10 +39,14 @@ raised there rather than patched locally.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+import base64
+import re
+from collections.abc import AsyncIterator, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from hashlib import sha256
+from http import HTTPStatus
 from typing import Any, Protocol, TypeVar, runtime_checkable
 from urllib.parse import quote
 
@@ -94,6 +98,8 @@ class EmptyRepository(Exception):  # noqa: N818 — a state, not a failure of th
 
 # GitHub's maximum page size for a list endpoint.
 _GITHUB_PAGE_SIZE = 100
+# shortcut: decline recovery beyond 50 pages until the provider offers an exact marker lookup.
+_ISSUE_RECOVERY_MAX_PAGES = 50
 # Pages a comment read will walk before giving up (Factory#375). The cap bounds a
 # repository-wide fetch (50 x 100 = 5000 comments) rather than paging forever
 # against an unknown history size; hitting it is an ERROR, never a truncation —
@@ -108,8 +114,8 @@ class IssueProvider(Protocol):
     """The slice of the canonical ``GitProvider`` the board actually uses.
 
     Deliberately narrow. The full protocol covers pull requests, reviews, merges
-    and labels; a planning board opens an issue, reads it back, lists the
-    project's issues to import them (RFC-0020 §3.6), and reads the repository
+    and labels; a planning board creates, reads and changes the state of issues,
+    lists the project's issues to import them (RFC-0020 §3.6), and reads the repository
     once to verify a tenant's configuration (§3.3) — and nothing else.
     Naming that subset means :class:`HttpGitHubProvider` does
     not have to carry fifteen ``NotImplementedError`` stubs to satisfy a type,
@@ -136,6 +142,12 @@ class IssueProvider(Protocol):
         raise NotImplementedError  # Protocol member
 
     async def fetch_issue(self, number: IssueRef) -> IssueData:
+        raise NotImplementedError  # Protocol member
+
+    async def close_issue(self, number: IssueRef) -> bool:
+        raise NotImplementedError  # Protocol member
+
+    async def reopen_issue(self, number: IssueRef) -> bool:
         raise NotImplementedError  # Protocol member
 
     async def fetch_issues(self, filters: IssueFilters | None = None) -> list[IssueData]:
@@ -190,6 +202,80 @@ def _async_transport(
     return transport if isinstance(transport, httpx.AsyncBaseTransport) else None
 
 
+GITHUB_NOTES_API = "https://api.github.com"
+GITHUB_NOTES_HOST = "github.com"
+NOTES_MAX_BYTES = 64 * 1024
+_NOTES_MAX_PAGES = 3
+_NOTES_PAGE_SIZE = 100
+_PR_FILES_LIMIT = 3000
+_NOTES_HTTP_BUDGET = 30
+_NOTES_BRANCH_LIMIT = 255
+_GITHUB_FILE_STATUSES = (
+    "added",
+    "removed",
+    "modified",
+    "renamed",
+    "copied",
+    "changed",
+    "unchanged",
+)
+
+
+class GitHubNotesError(ValueError):
+    """The repository could not establish a publication invariant."""
+
+
+class GitHubNotesConflictError(GitHubNotesError):
+    """The destination already has work at the publication path."""
+
+
+def github_notes_slug(value: str) -> bool:
+    return bool(
+        re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", value)
+        and value.split("/")[1] not in (".", "..")
+    )
+
+
+def _notes_sha(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise GitHubNotesError("invalid GitHub object ID")
+    return value
+
+
+def _notes_number(value: Any, *, zero: bool = False) -> int:
+    minimum = 0 if zero else 1
+    if not isinstance(value, int) or isinstance(value, bool) or not minimum <= value < 2**63:
+        raise GitHubNotesError("invalid GitHub identifier or count")
+    return value
+
+
+def _notes_object(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise GitHubNotesError("invalid GitHub object")
+    return value
+
+
+def _notes_objects(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise GitHubNotesError("invalid GitHub list")
+    return [_notes_object(item) for item in value]
+
+
+@dataclass(frozen=True)
+class GitHubNotesRepository:
+    id: int
+    url: str
+    visibility: str
+    default_branch: str
+
+
+@dataclass(frozen=True)
+class GitHubNotesPullRequest:
+    number: int
+    url: str
+    content_sha256: str
+
+
 @dataclass
 class HttpGitHubProvider:
     """GitHub over its REST API, authenticated by an explicitly configured token.
@@ -217,11 +303,12 @@ class HttpGitHubProvider:
     def repo(self) -> str:
         return self._repo
 
-    def _client(self) -> httpx.AsyncClient:
+    def _client(self, *, trust_env: bool = True) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             base_url=self._base_url,
             timeout=_TIMEOUT_SECONDS,
             transport=self._transport,
+            trust_env=trust_env,
             headers={
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
@@ -243,20 +330,24 @@ class HttpGitHubProvider:
             branch = data.get("default_branch")
             if not isinstance(branch, str) or not branch:
                 raise EmptyRepository(repo)
-            resp = await client.get(f"/repos/{repo}/commits/{quote(branch, safe='')}")
-            if resp.status_code == _HTTP_CONFLICT:  # GitHub: "Git Repository is empty."
-                raise EmptyRepository(repo)
-            resp.raise_for_status()
-            try:
-                data = resp.json()
-            except ValueError as exc:
-                raise httpx.HTTPError("invalid commit response") from exc
-            if not isinstance(data, dict):
-                raise httpx.HTTPError("invalid commit response")
-            sha = data.get("sha")
-            if not isinstance(sha, str) or not sha:
-                raise EmptyRepository(repo)
-            return branch, sha
+            return branch, await self._branch_head(client, repo, branch)
+
+    @staticmethod
+    async def _branch_head(client: httpx.AsyncClient, repo: str, branch: str) -> str:
+        resp = await client.get(f"/repos/{repo}/commits/{quote(branch, safe='')}")
+        if resp.status_code == _HTTP_CONFLICT:
+            raise EmptyRepository(repo)
+        resp.raise_for_status()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise httpx.HTTPError("invalid commit response") from exc
+        if not isinstance(data, dict):
+            raise httpx.HTTPError("invalid commit response")
+        sha = data.get("sha")
+        if not isinstance(sha, str) or not sha:
+            raise EmptyRepository(repo)
+        return sha
 
     async def is_reachable_from_default(self, repo: str, branch: str, sha: str) -> bool:
         """Whether ``sha`` is the default branch head or one of its ancestors."""
@@ -297,6 +388,24 @@ class HttpGitHubProvider:
             resp = await client.get(f"/repos/{self._repo}/issues/{as_issue_int(number, 'GitHub')}")
             resp.raise_for_status()
             return self._parse_issue(resp.json())
+
+    async def close_issue(self, number: IssueRef) -> bool:
+        return await self._set_issue_state(number, "closed")
+
+    async def reopen_issue(self, number: IssueRef) -> bool:
+        return await self._set_issue_state(number, "open")
+
+    async def _set_issue_state(self, number: IssueRef, state: str) -> bool:
+        issue = as_issue_int(number, "GitHub")
+        try:
+            async with self._client() as client:
+                resp = await client.patch(
+                    f"/repos/{self._repo}/issues/{issue}", json={"state": state}
+                )
+                resp.raise_for_status()
+        except httpx.HTTPError:
+            return False
+        return True
 
     async def fetch_issues(self, filters: IssueFilters | None = None) -> list[IssueData]:
         """List the repo's issues, **paging to completion** up to ``limit``.
@@ -348,6 +457,31 @@ class HttpGitHubProvider:
                     break
                 page += 1
         return issues[: filters.limit]
+
+    async def iter_issues_for_recovery(self) -> AsyncIterator[IssueData]:
+        """Yield all states without an import watermark or a silent result cap."""
+        async with self._client() as client:
+            for page in range(1, _ISSUE_RECOVERY_MAX_PAGES + 1):
+                resp = await client.get(
+                    f"/repos/{self._repo}/issues",
+                    params={
+                        "state": "all",
+                        "per_page": _GITHUB_PAGE_SIZE,
+                        "page": page,
+                        "sort": "created",
+                        "direction": "asc",
+                    },
+                )
+                resp.raise_for_status()
+                batch = resp.json()
+                if not isinstance(batch, list):
+                    raise httpx.HTTPError("Invalid issue listing")
+                for item in batch:
+                    if not isinstance(item, dict) or "pull_request" not in item:
+                        yield self._parse_issue(item)
+                if len(batch) < _GITHUB_PAGE_SIZE and "next" not in resp.links:
+                    return
+        raise httpx.HTTPError("Issue listing exceeded the recovery page limit")
 
     async def fetch_comments(
         self, issue_number: IssueRef, since: datetime | None = None
@@ -468,10 +602,363 @@ class HttpGitHubProvider:
         accepted, and the project exists and is visible to it.
         """
         async with self._client() as client:
-            resp = await client.get(f"/repos/{self._repo}")
+            return await self._repository_info(client)
+
+    async def _repository_info(self, client: httpx.AsyncClient) -> dict[str, Any]:
+        resp = await client.get(f"/repos/{self._repo}")
+        resp.raise_for_status()
+        info = resp.json()
+        return dict(info) if isinstance(info, dict) else {}
+
+    def _notes_route(self, suffix: str = "") -> str:
+        if (
+            self._base_url != GITHUB_NOTES_API
+            or not github_notes_slug(self._repo)
+            or not self._token
+        ):
+            raise GitHubNotesError("unsupported GitHub notes destination")
+        return f"/repos/{self._repo}{suffix}"
+
+    async def notes_repository(self) -> GitHubNotesRepository:
+        self._notes_route()
+        async with self._client(trust_env=False) as client:
+            info = await self._repository_info(client)
+        slug, url, visibility, branch = (
+            info.get(key) for key in ("full_name", "html_url", "visibility", "default_branch")
+        )
+        if (
+            not isinstance(slug, str)
+            or not github_notes_slug(slug)
+            or slug.lower() != self._repo.lower()
+            or url != f"https://{GITHUB_NOTES_HOST}/{slug}"
+            or visibility not in ("private", "public")
+            or info.get("private") is not (visibility == "private")
+            or not isinstance(branch, str)
+            or not 1 <= len(branch) <= _NOTES_BRANCH_LIMIT
+            or any(part in ("", ".", "..") for part in branch.split("/"))
+        ):
+            raise GitHubNotesError("unconfirmed GitHub identity or visibility")
+        return GitHubNotesRepository(_notes_number(info.get("id")), url, visibility, branch)
+
+    async def notes_base_head(self, branch: str) -> str:
+        self._notes_route()
+        async with self._client(trust_env=False) as client:
+            return _notes_sha(await self._branch_head(client, self._repo, branch))
+
+    async def _notes_ref(self, client: httpx.AsyncClient, branch: str) -> str | None:
+        suffix = f"/git/ref/heads/{quote(branch, safe='')}"
+        resp = await client.get(self._notes_route(suffix))
+        if resp.status_code == _HTTP_NOT_FOUND:
+            return None
+        resp.raise_for_status()
+        return self._notes_ref_sha(resp.json(), branch)
+
+    async def notes_require_branch(self, branch: str, sha: str) -> None:
+        async with self._client(trust_env=False) as client:
+            if await self._notes_ref(client, branch) != sha:
+                raise GitHubNotesConflictError("the notes branch changed")
+
+    @staticmethod
+    def _notes_ref_sha(data: Any, branch: str) -> str:
+        ref = _notes_object(data)
+        target = _notes_object(ref.get("object"))
+        if ref.get("ref") != f"refs/heads/{branch}" or target.get("type") != "commit":
+            raise GitHubNotesError("invalid GitHub branch ref")
+        return _notes_sha(target.get("sha"))
+
+    async def _notes_pages(
+        self, client: httpx.AsyncClient, suffix: str, **filters: str
+    ) -> list[dict[str, Any]]:
+        collected: list[dict[str, Any]] = []
+        for page in range(1, _NOTES_MAX_PAGES + 1):
+            resp = await client.get(
+                self._notes_route(suffix),
+                params={**filters, "per_page": _NOTES_PAGE_SIZE, "page": page},
+            )
             resp.raise_for_status()
-            info = resp.json()
-            return dict(info) if isinstance(info, dict) else {}
+            batch = _notes_objects(resp.json())
+            links = resp.links
+            has_next = "next" in links
+            if (
+                len(batch) > _NOTES_PAGE_SIZE
+                or (resp.headers.get("link") and not links)
+                or links.keys() - {"first", "prev", "next", "last"}
+            ):
+                raise GitHubNotesError("invalid GitHub pagination")
+            try:
+                if has_next and int(httpx.URL(links["next"]["url"]).params["page"]) != page + 1:
+                    raise GitHubNotesError("unexpected GitHub next page")
+                if "last" in links:
+                    last = int(httpx.URL(links["last"]["url"]).params["page"])
+                    if last < page or (last > page) != has_next:
+                        raise GitHubNotesError("incomplete GitHub pagination")
+            except (KeyError, ValueError, httpx.InvalidURL) as exc:
+                raise GitHubNotesError("invalid GitHub pagination") from exc
+            collected.extend(batch)
+            if not has_next:
+                if len(batch) < _NOTES_PAGE_SIZE:
+                    return collected
+                # A full page without a next link needs an explicit end check.
+            elif len(batch) != _NOTES_PAGE_SIZE:
+                raise GitHubNotesError("incomplete GitHub page")
+        raise GitHubNotesError("GitHub listing exceeded the publication bound")
+
+    async def _notes_pr(self, client: httpx.AsyncClient, number: int) -> dict[str, Any]:
+        resp = await client.get(self._notes_route(f"/pulls/{number}"))
+        resp.raise_for_status()
+        pr = _notes_object(resp.json())
+        if _notes_number(pr.get("number")) != number:
+            raise GitHubNotesError("invalid GitHub pull request number")
+        return pr
+
+    async def _notes_pr_files(
+        self, client: httpx.AsyncClient, number: int, count: int
+    ) -> list[dict[str, Any]]:
+        if count >= _PR_FILES_LIMIT or count > _NOTES_PAGE_SIZE * _NOTES_MAX_PAGES:
+            raise GitHubNotesError("GitHub pull request file list may be incomplete")
+        files = await self._notes_pages(client, f"/pulls/{number}/files")
+        paths = set()
+        for entry in files:
+            name, status, previous = (
+                entry.get(key) for key in ("filename", "status", "previous_filename")
+            )
+            if (
+                not isinstance(name, str)
+                or not name
+                or name in paths
+                or status not in _GITHUB_FILE_STATUSES
+                or (status == "renamed" and previous is None)
+                or (previous is not None and (not isinstance(previous, str) or not previous))
+            ):
+                raise GitHubNotesError("invalid GitHub pull request file")
+            paths.add(name)
+        if len(files) != count:
+            raise GitHubNotesError("incomplete GitHub pull request file list")
+        return files
+
+    @staticmethod
+    def _notes_pr_side(pr: dict[str, Any], side: str, repo_id: int, branch: str) -> dict[str, Any]:
+        ref = _notes_object(pr.get(side))
+        if (
+            ref.get("ref") != branch
+            or _notes_number(_notes_object(ref.get("repo")).get("id")) != repo_id
+        ):
+            raise GitHubNotesError("unconfirmed GitHub pull request ref")
+        _notes_sha(ref.get("sha"))
+        return ref
+
+    async def _notes_check_pr_conflicts(
+        self, client: httpx.AsyncClient, repo_id: int, base: str, path: str
+    ) -> None:
+        seen = set()
+        for summary in await self._notes_pages(client, "/pulls", state="open", base=base):
+            number = _notes_number(summary.get("number"))
+            if number in seen:
+                raise GitHubNotesError("duplicate GitHub pull request")
+            seen.add(number)
+            listed_base = self._notes_pr_side(summary, "base", repo_id, base)["sha"]
+            listed_head = _notes_sha(_notes_object(summary.get("head")).get("sha"))
+            pr = await self._notes_pr(client, number)
+            current_base = self._notes_pr_side(pr, "base", repo_id, base)["sha"]
+            if (
+                summary.get("state") != "open"
+                or pr.get("state") != "open"
+                or current_base != listed_base
+                or _notes_sha(_notes_object(pr.get("head")).get("sha")) != listed_head
+            ):
+                raise GitHubNotesError("GitHub pull request changed during listing")
+            files = await self._notes_pr_files(
+                client, number, _notes_number(pr.get("changed_files"), zero=True)
+            )
+            if any(path in (entry["filename"], entry.get("previous_filename")) for entry in files):
+                raise GitHubNotesConflictError("an open pull request uses the notes path")
+
+    async def _notes_commit(self, client: httpx.AsyncClient, sha: str) -> dict[str, Any]:
+        resp = await client.get(self._notes_route(f"/commits/{_notes_sha(sha)}"))
+        resp.raise_for_status()
+        commit = _notes_object(resp.json())
+        if (
+            commit.get("sha") != sha
+            or "next" in resp.links
+            or (resp.headers.get("link") and not resp.links)
+        ):
+            raise GitHubNotesError("invalid or incomplete GitHub commit")
+        return commit
+
+    async def _notes_tree_entry(
+        self, client: httpx.AsyncClient, tree: str, name: str
+    ) -> dict[str, Any] | None:
+        resp = await client.get(self._notes_route(f"/git/trees/{_notes_sha(tree)}"))
+        resp.raise_for_status()
+        data = _notes_object(resp.json())
+        if data.get("sha") != tree or data.get("truncated") is not False:
+            raise GitHubNotesError("invalid or incomplete GitHub tree")
+        entries = _notes_objects(data.get("tree"))
+        names = [entry.get("path") for entry in entries]
+        if any(not isinstance(path, str) or not path or "/" in path for path in names) or len(
+            set(names)
+        ) != len(names):
+            raise GitHubNotesError("invalid GitHub tree entries")
+        return next((entry for entry in entries if entry["path"] == name), None)
+
+    async def _notes_path_entry(
+        self, client: httpx.AsyncClient, commit: dict[str, Any], path: str
+    ) -> dict[str, Any] | None:
+        tree = _notes_object(_notes_object(commit.get("commit")).get("tree"))
+        directory, name = path.split("/")
+        parent = await self._notes_tree_entry(client, _notes_sha(tree.get("sha")), directory)
+        if parent is None:
+            return None
+        if parent.get("type") != "tree" or parent.get("mode") != "040000":
+            raise GitHubNotesConflictError("the notes directory path is occupied")
+        return await self._notes_tree_entry(client, _notes_sha(parent.get("sha")), name)
+
+    async def notes_preflight(  # noqa: PLR0913 — expected repository, ref and path metadata
+        self,
+        repo_id: int,
+        base: str,
+        base_sha: str,
+        branch: str,
+        path: str,
+        *,
+        expected_branch_sha: str | None = None,
+    ) -> None:
+        async with asyncio.timeout(_NOTES_HTTP_BUDGET), self._client(trust_env=False) as client:
+            commit = await self._notes_commit(client, base_sha)
+            if await self._notes_path_entry(client, commit, path) is not None:
+                raise GitHubNotesConflictError("the default branch already has the notes path")
+            actual = await self._notes_ref(client, branch)
+            if actual != expected_branch_sha:
+                raise GitHubNotesConflictError("the notes branch is already present or changed")
+            await self._notes_check_pr_conflicts(client, repo_id, base, path)
+
+    async def notes_create_branch(self, branch: str, base_sha: str) -> None:
+        async with self._client(trust_env=False) as client:
+            resp = await client.post(
+                self._notes_route("/git/refs"),
+                json={"ref": f"refs/heads/{branch}", "sha": base_sha},
+            )
+            resp.raise_for_status()
+            if (
+                resp.status_code != HTTPStatus.CREATED
+                or self._notes_ref_sha(resp.json(), branch) != base_sha
+            ):
+                raise GitHubNotesError("unconfirmed GitHub branch creation")
+
+    async def notes_create_file(self, branch: str, path: str, content: bytes) -> str:
+        async with self._client(trust_env=False) as client:
+            resp = await client.put(
+                self._notes_route(f"/contents/{path}"),
+                json={
+                    "branch": branch,
+                    "message": "Publish approved standup notes",
+                    "content": base64.b64encode(content).decode("ascii"),
+                },
+            )
+            resp.raise_for_status()
+            if resp.status_code != HTTPStatus.CREATED:
+                raise GitHubNotesError("unconfirmed GitHub file creation")
+            return _notes_sha(_notes_object(_notes_object(resp.json()).get("commit")).get("sha"))
+
+    async def _notes_verify_commit(
+        self, client: httpx.AsyncClient, head: str, base_sha: str, path: str, digest: str
+    ) -> str:
+        commit = await self._notes_commit(client, head)
+        parents, files = (_notes_objects(commit.get(key)) for key in ("parents", "files"))
+        if (
+            len(parents) != 1
+            or parents[0].get("sha") != base_sha
+            or len(files) != 1
+            or not self._notes_file_added(files[0], path)
+        ):
+            raise GitHubNotesError("unexpected GitHub publication commit")
+        entry = await self._notes_path_entry(client, commit, path)
+        if entry is None or entry.get("type") != "blob" or entry.get("mode") != "100644":
+            raise GitHubNotesError("publication is not a regular file")
+        blob_sha = _notes_sha(entry.get("sha"))
+        resp = await client.get(self._notes_route(f"/git/blobs/{blob_sha}"))
+        resp.raise_for_status()
+        blob = _notes_object(resp.json())
+        size = _notes_number(blob.get("size"), zero=True)
+        encoded = blob.get("content")
+        if (
+            blob.get("sha") != blob_sha
+            or blob.get("encoding") != "base64"
+            or size > NOTES_MAX_BYTES
+            or not isinstance(encoded, str)
+            or len(encoded) > 2 * NOTES_MAX_BYTES
+        ):
+            raise GitHubNotesError("invalid GitHub publication blob")
+        decoded = base64.b64decode(encoded.replace("\n", ""), validate=True)
+        actual = sha256(decoded).hexdigest()
+        if len(decoded) != size or actual != digest:
+            raise GitHubNotesError("GitHub publication bytes differ")
+        return actual
+
+    @staticmethod
+    def _notes_file_added(entry: dict[str, Any], path: str) -> bool:
+        return (
+            entry.get("filename") == path
+            and entry.get("status") == "added"
+            and entry.get("previous_filename") is None
+        )
+
+    async def notes_verify_commit(self, head: str, base_sha: str, path: str, digest: str) -> None:
+        async with asyncio.timeout(_NOTES_HTTP_BUDGET), self._client(trust_env=False) as client:
+            await self._notes_verify_commit(client, head, base_sha, path, digest)
+
+    async def notes_create_pr(self, branch: str, base: str) -> int:
+        async with self._client(trust_env=False) as client:
+            resp = await client.post(
+                self._notes_route("/pulls"),
+                json={
+                    "head": branch,
+                    "base": base,
+                    "title": "Publish approved standup notes",
+                    "body": "Publishes the approved standup notes for this date.",
+                },
+            )
+            resp.raise_for_status()
+            if resp.status_code != HTTPStatus.CREATED:
+                raise GitHubNotesError("unconfirmed GitHub pull request creation")
+            return _notes_number(_notes_object(resp.json()).get("number"))
+
+    async def notes_verify_pr(  # noqa: PLR0913 — persisted publication identity
+        self,
+        repo: GitHubNotesRepository,
+        branch: str,
+        base: str,
+        base_sha: str,
+        head: str,
+        path: str,
+        digest: str,
+        *,
+        number: int | None = None,
+    ) -> GitHubNotesPullRequest:
+        async with asyncio.timeout(_NOTES_HTTP_BUDGET), self._client(trust_env=False) as client:
+            if number is None:
+                owner = repo.url.rsplit("/", 2)[1]
+                prs = await self._notes_pages(
+                    client, "/pulls", state="all", head=f"{owner}:{branch}"
+                )
+                if len(prs) != 1:
+                    raise GitHubNotesError("unconfirmed GitHub publication pull request")
+                number = _notes_number(prs[0].get("number"))
+            pr = await self._notes_pr(client, number)
+            self._notes_pr_side(pr, "base", repo.id, base)
+            url = f"{repo.url}/pull/{number}"
+            if (
+                pr.get("state") not in ("open", "closed")
+                or pr.get("html_url") != url
+                or self._notes_pr_side(pr, "head", repo.id, branch).get("sha") != head
+                or _notes_number(pr.get("changed_files"), zero=True) != 1
+            ):
+                raise GitHubNotesError("unexpected GitHub publication pull request")
+            files = await self._notes_pr_files(client, number, 1)
+            if not self._notes_file_added(files[0], path):
+                raise GitHubNotesError("unexpected GitHub publication pull request diff")
+            actual = await self._notes_verify_commit(client, head, base_sha, path, digest)
+            return GitHubNotesPullRequest(number, url, actual)
 
     def _parse_issue(self, issue: Any) -> IssueData:
         """GitHub's issue JSON as provider-neutral :class:`IssueData`.

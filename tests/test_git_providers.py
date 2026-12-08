@@ -23,9 +23,12 @@ touches the network.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import re
+from hashlib import sha256
 
 import httpx
 import pytest
@@ -36,9 +39,12 @@ from cfactory.config import Settings
 from cfactory.git_config import target_from_settings
 from cfactory.git_providers import (
     SUPPORTED_PROVIDERS,
+    GitHubNotesConflictError,
+    GitHubNotesError,
     HttpGitHubProvider,
     IssueProvider,
     build_provider,
+    run_sync,
 )
 from runners.github.providers.azure_devops_provider import AzureDevOpsProvider
 from runners.github.providers.gitlab_provider import GitLabProvider
@@ -172,7 +178,9 @@ def test_github_is_the_default_so_existing_deploys_are_unchanged():
     [("gitlab", GitLabProvider), ("GitLab", GitLabProvider), ("github", HttpGitHubProvider)],
 )
 def test_the_provider_type_is_selectable_by_config(kind, expected):
-    provider = build_provider(_target(Settings(git_provider=kind, git_provider_token=_TEST_TOKEN)), _PROJECT)
+    provider = build_provider(
+        _target(Settings(git_provider=kind, git_provider_token=_TEST_TOKEN)), _PROJECT
+    )
 
     assert isinstance(provider, expected)
 
@@ -197,7 +205,9 @@ def test_an_unaddressable_azure_path_is_a_config_error_not_a_bad_call():
 
 def test_an_unknown_provider_is_rejected():
     with pytest.raises(ValueError, match="unknown git provider"):
-        build_provider(_target(Settings(git_provider="bitbucket", git_provider_token=_TEST_TOKEN)), _PROJECT)
+        build_provider(
+            _target(Settings(git_provider="bitbucket", git_provider_token=_TEST_TOKEN)), _PROJECT
+        )
     assert "bitbucket" not in SUPPORTED_PROVIDERS
 
 
@@ -208,6 +218,65 @@ def test_every_selectable_provider_satisfies_the_board_protocol():
         project = "org/project/repo" if kind == "azure_devops" else _PROJECT
         settings = Settings(git_provider=kind, git_provider_token=_TEST_TOKEN)
         assert isinstance(build_provider(_target(settings), project), IssueProvider), kind
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        (
+            "github",
+            [
+                ("PATCH", b"/repos/acme/widgets/issues/7", {"state": "closed"}),
+                ("PATCH", b"/repos/acme/widgets/issues/7", {"state": "open"}),
+            ],
+        ),
+        (
+            "gitlab",
+            [
+                ("PUT", b"/api/v4/projects/acme%2Fwidgets/issues/7", {"state_event": "close"}),
+                ("PUT", b"/api/v4/projects/acme%2Fwidgets/issues/7", {"state_event": "reopen"}),
+            ],
+        ),
+    ],
+)
+@pytest.mark.parametrize("status_code", [200, 403, None], ids=["ok", "rejected", "transport-error"])
+def test_issue_state_requests(
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    expected: list[tuple[str, bytes, dict[str, str]]],
+    status_code: int | None,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if status_code is None:
+            raise httpx.ConnectError("connection failed", request=request)
+        return httpx.Response(status_code)
+
+    transport = httpx.MockTransport(record)
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_client",
+        lambda self: httpx.AsyncClient(
+            base_url=self._base_url, headers=self._headers, transport=transport
+        ),
+    )
+    provider = build_provider(
+        _target(Settings(git_provider=kind, git_provider_token=_TEST_TOKEN)),
+        _PROJECT,
+        transport=transport,
+    )
+    for change_state in (provider.close_issue, provider.reopen_issue):
+        with pytest.raises(ValueError):
+            run_sync(change_state("not-an-issue-number"))
+        if kind == "gitlab" and status_code is None:
+            with pytest.raises(httpx.ConnectError, match="connection failed"):
+                run_sync(change_state(str(_IID)))
+        else:
+            assert run_sync(change_state(str(_IID))) is (status_code == 200)
+
+    assert [(r.method, r.url.raw_path, json.loads(r.content)) for r in requests] == expected
 
 
 # ── the explicit opt-in survives the rewiring (RFC-0019 §3.5) ────────────────
@@ -419,3 +488,323 @@ def test_the_sync_error_carries_no_provider_detail(cards, ctx, monkeypatch, capl
     logged = "\n".join(record.getMessage() for record in caplog.records)
     assert match.group(1) in logged
     assert secret_host in logged
+
+
+_NOTES_BRANCH = "cfactory/standup-notes/2026-11-30"
+_NOTES_PATH = "standups/2026-11-30.md"
+_NOTES_BASE = "a" * 40
+_NOTES_HEAD = "b" * 40
+_NOTES_TOKEN = "test-notes-token-not-a-credential"  # noqa: S105 — fake test credential
+_NOTES_MARKDOWN = "# Standup\r\nUn café au lait.\n"
+_NOTES_DIGEST = sha256(_NOTES_MARKDOWN.encode()).hexdigest()
+_NOTES_REPO_ID = 4294967297
+_NOTES_PR = 7
+
+
+class FakeNotesGitHub:
+    """Stateful GitHub fake. Refuses all unrecognized requests."""
+
+    def __init__(self):
+        self.requests = []
+        self.mutations = []
+        self.metadata = {
+            "id": _NOTES_REPO_ID,
+            "full_name": _PROJECT,
+            "html_url": f"https://github.com/{_PROJECT}",
+            "visibility": "private",
+            "private": True,
+            "default_branch": "main",
+        }
+        self.overrides = {}
+        self.branch_sha = None
+        self.content = None
+        self.path_on_base = False
+        self.pr = None
+        self.lose_reply = None
+        self.after_mutation = lambda _: None
+        self.before_request = lambda _: None
+
+    def ref(self, sha):
+        return {"ref": f"refs/heads/{_NOTES_BRANCH}", "object": {"type": "commit", "sha": sha}}
+
+    def side(self, branch, sha):
+        return {"ref": branch, "sha": sha, "repo": {"id": _NOTES_REPO_ID}}
+
+    def pull(self, *, state="open", number=_NOTES_PR, changed_files=1):
+        return {
+            "state": state,
+            "number": number,
+            "changed_files": changed_files,
+            "html_url": f"{self.metadata['html_url']}/pull/{number}",
+            "base": self.side("main", _NOTES_BASE),
+            "head": self.side(_NOTES_BRANCH, _NOTES_HEAD),
+        }
+
+    def mutation(self, name, request, response):
+        self.mutations.append(name)
+        self.after_mutation(name)
+        if self.lose_reply == name:
+            raise httpx.ReadTimeout("fake lost reply", request=request)
+        return httpx.Response(201, json=response)
+
+    @staticmethod
+    def tree(sha, entries):
+        return httpx.Response(200, json={"sha": sha, "tree": entries, "truncated": False})
+
+    def handler(self, request):  # noqa: PLR0911, PLR0912 — one response per fake endpoint
+        assert request.url.host == "api.github.com"
+        assert request.headers["authorization"] == f"Bearer {_NOTES_TOKEN}"
+        self.requests.append(request)
+        self.before_request(request)
+        prefix = f"/repos/{_PROJECT}"
+        assert request.url.path.lower().startswith(prefix.lower())
+        route = request.url.path[len(prefix) :]
+        if route in self.overrides:
+            return self.overrides[route](request)
+        if route == "" and request.method == "GET":
+            return httpx.Response(200, json=self.metadata)
+        if route == "/commits/main":
+            return httpx.Response(200, json={"sha": _NOTES_BASE})
+        if route in (f"/commits/{_NOTES_BASE}", f"/commits/{_NOTES_HEAD}"):
+            at_head = route.endswith(_NOTES_HEAD)
+            return httpx.Response(
+                200,
+                json={
+                    "sha": _NOTES_HEAD if at_head else _NOTES_BASE,
+                    "commit": {"tree": {"sha": ("d" if at_head else "c") * 40}},
+                    "parents": [{"sha": _NOTES_BASE}] if at_head else [],
+                    "files": [{"filename": _NOTES_PATH, "status": "added"}] if at_head else [],
+                },
+            )
+        if route in (f"/git/trees/{'c' * 40}", f"/git/trees/{'d' * 40}"):
+            at_head = route.endswith("d" * 40)
+            return self.tree(
+                route.rsplit("/", 1)[-1],
+                [{"path": "standups", "mode": "040000", "type": "tree", "sha": "e" * 40}]
+                if at_head or self.path_on_base
+                else [],
+            )
+        if route == f"/git/trees/{'e' * 40}":
+            return self.tree(
+                "e" * 40,
+                [
+                    {
+                        "path": _NOTES_PATH.split("/")[1],
+                        "mode": "100644",
+                        "type": "blob",
+                        "sha": "f" * 40,
+                    }
+                ],
+            )
+        if route == f"/git/ref/heads/{_NOTES_BRANCH}" and request.method == "GET":
+            return (
+                httpx.Response(200, json=self.ref(self.branch_sha))
+                if self.branch_sha
+                else httpx.Response(404)
+            )
+        if route == "/git/refs" and request.method == "POST":
+            assert self.branch_sha is None
+            assert json.loads(request.content) == {
+                "ref": f"refs/heads/{_NOTES_BRANCH}",
+                "sha": _NOTES_BASE,
+            }
+            self.branch_sha = _NOTES_BASE
+            return self.mutation("branch", request, self.ref(_NOTES_BASE))
+        if route == f"/contents/{_NOTES_PATH}" and request.method == "PUT":
+            assert self.branch_sha == _NOTES_BASE and self.content is None
+            body = json.loads(request.content)
+            self.content = base64.b64decode(body["content"], validate=True)
+            assert body == {
+                "branch": _NOTES_BRANCH,
+                "message": "Publish approved standup notes",
+                "content": base64.b64encode(self.content).decode(),
+            }
+            self.branch_sha = _NOTES_HEAD
+            return self.mutation("file", request, {"commit": {"sha": _NOTES_HEAD}})
+        if route == f"/git/blobs/{'f' * 40}":
+            assert self.content is not None
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "f" * 40,
+                    "size": len(self.content),
+                    "encoding": "base64",
+                    "content": base64.encodebytes(self.content).decode(),
+                },
+            )
+        if route == "/pulls" and request.method == "GET":
+            params = request.url.params
+            if params["state"] == "all":
+                assert params["head"] == f"acme:{_NOTES_BRANCH}"
+            else:
+                assert params["state"] == "open" and params["base"] == "main"
+            return httpx.Response(200, json=[self.pr] if self.pr else [])
+        if route == "/pulls" and request.method == "POST":
+            assert self.pr is None and self.branch_sha == _NOTES_HEAD
+            assert json.loads(request.content) == {
+                "head": _NOTES_BRANCH,
+                "base": "main",
+                "title": "Publish approved standup notes",
+                "body": "Publishes the approved standup notes for this date.",
+            }
+            self.pr = self.pull()
+            return self.mutation("pr", request, self.pr)
+        if route == f"/pulls/{_NOTES_PR}":
+            return httpx.Response(200, json=self.pr)
+        if route == f"/pulls/{_NOTES_PR}/files":
+            return httpx.Response(200, json=[{"filename": _NOTES_PATH, "status": "added"}])
+        raise AssertionError(f"Unexpected fake GitHub request {request.method} {request.url}")
+
+
+@pytest.fixture
+def notes_provider():
+    gh = FakeNotesGitHub()
+    return gh, HttpGitHubProvider(
+        _PROJECT, _NOTES_TOKEN, _transport=httpx.MockTransport(gh.handler)
+    )
+
+
+@pytest.mark.parametrize("state,merged", [("open", False), ("closed", False), ("closed", True)])
+def test_notes_provider_round_trip(notes_provider, state, merged):
+    gh, provider = notes_provider
+    repo = run_sync(provider.notes_repository())
+    assert (repo.id, repo.url, repo.visibility) == (
+        _NOTES_REPO_ID,
+        gh.metadata["html_url"],
+        "private",
+    )
+    assert run_sync(provider.notes_base_head(repo.default_branch)) == _NOTES_BASE
+    run_sync(provider.notes_preflight(repo.id, "main", _NOTES_BASE, _NOTES_BRANCH, _NOTES_PATH))
+    run_sync(provider.notes_create_branch(_NOTES_BRANCH, _NOTES_BASE))
+    assert (
+        run_sync(provider.notes_create_file(_NOTES_BRANCH, _NOTES_PATH, _NOTES_MARKDOWN.encode()))
+        == _NOTES_HEAD
+    )
+    run_sync(provider.notes_verify_commit(_NOTES_HEAD, _NOTES_BASE, _NOTES_PATH, _NOTES_DIGEST))
+    assert run_sync(provider.notes_create_pr(_NOTES_BRANCH, "main")) == _NOTES_PR
+    gh.pr.update(state=state, merged=merged)
+    result = run_sync(
+        provider.notes_verify_pr(
+            repo, _NOTES_BRANCH, "main", _NOTES_BASE, _NOTES_HEAD, _NOTES_PATH, _NOTES_DIGEST
+        )
+    )
+    assert result.number == _NOTES_PR
+    assert result.url == f"{repo.url}/pull/{_NOTES_PR}"
+    assert result.content_sha256 == _NOTES_DIGEST
+    assert gh.content == _NOTES_MARKDOWN.encode()
+    assert gh.mutations == ["branch", "file", "pr"]
+
+
+@pytest.mark.parametrize(
+    "field,bad",
+    [
+        ("id", True),
+        ("html_url", "https://github.com.evil.test/acme/widgets"),
+        ("full_name", "other/widgets"),
+        ("visibility", "internal"),
+        ("private", False),
+    ],
+)
+def test_notes_provider_refuses_unknown_identity(notes_provider, field, bad):
+    gh, provider = notes_provider
+    gh.metadata[field] = bad
+    with pytest.raises(GitHubNotesError):
+        run_sync(provider.notes_repository())
+
+
+@pytest.mark.parametrize("conflict", ["file", "branch", "rename"])
+def test_notes_preflight_uses_exact_presence_and_previous_filename(notes_provider, conflict):
+    gh, provider = notes_provider
+    gh.path_on_base = conflict == "file"
+    gh.branch_sha = _NOTES_BASE if conflict == "branch" else None
+    if conflict == "rename":
+        gh.pr = gh.pull()
+        gh.overrides[f"/pulls/{_NOTES_PR}/files"] = lambda _req: httpx.Response(
+            200,
+            json=[
+                {"filename": "elsewhere.md", "previous_filename": _NOTES_PATH, "status": "renamed"}
+            ],
+        )
+    with pytest.raises(GitHubNotesConflictError):
+        run_sync(
+            provider.notes_preflight(
+                _NOTES_REPO_ID, "main", _NOTES_BASE, _NOTES_BRANCH, _NOTES_PATH
+            )
+        )
+    assert not gh.mutations
+
+
+@pytest.mark.parametrize(
+    "malformed", ["pr-cap", "partial", "next", "missing-next", "duplicate", "ref"]
+)
+def test_notes_preflight_stops_on_incomplete_results(notes_provider, malformed):
+    gh, provider = notes_provider
+    gh.pr = gh.pull(changed_files={"pr-cap": 3000, "partial": 2}.get(malformed, 1))
+    if malformed in ("next", "missing-next"):
+        rel = "next" if malformed == "next" else "last"
+        gh.overrides["/pulls"] = lambda _req: httpx.Response(
+            200, json=[gh.pr], headers={"Link": f'<https://evil.test/?page=2>; rel="{rel}"'}
+        )
+    if malformed == "duplicate":
+        gh.overrides["/pulls"] = lambda _req: httpx.Response(200, json=[gh.pr, gh.pr])
+        gh.overrides[f"/pulls/{_NOTES_PR}/files"] = lambda _req: httpx.Response(
+            200, json=[{"filename": "unrelated.md", "status": "added"}]
+        )
+    if malformed == "ref":
+        gh.overrides[f"/git/ref/heads/{_NOTES_BRANCH}"] = lambda _req: httpx.Response(
+            200, json={"ref": "refs/heads/not-the-notes-branch", "object": {"sha": _NOTES_BASE}}
+        )
+    with pytest.raises(GitHubNotesError):
+        run_sync(
+            provider.notes_preflight(
+                _NOTES_REPO_ID, "main", _NOTES_BASE, _NOTES_BRANCH, _NOTES_PATH
+            )
+        )
+    assert not gh.mutations
+
+
+@pytest.mark.parametrize("malformed", ["diff", "blob", "parent", "pr-head", "pr-diff", "mode"])
+def test_notes_provider_refuses_unverified_publication(notes_provider, malformed):
+    gh, provider = notes_provider
+    gh.content = _NOTES_MARKDOWN.encode()
+    gh.pr = gh.pull()
+    if malformed in ("diff", "parent"):
+        gh.overrides[f"/commits/{_NOTES_HEAD}"] = lambda _req: httpx.Response(
+            200,
+            json={
+                "sha": _NOTES_HEAD,
+                "parents": [{"sha": "d" * 40 if malformed == "parent" else _NOTES_BASE}],
+                "files": [
+                    {
+                        "filename": _NOTES_PATH,
+                        "status": "modified" if malformed == "diff" else "added",
+                    }
+                ],
+            },
+        )
+    elif malformed == "blob":
+        gh.overrides[f"/git/blobs/{'f' * 40}"] = lambda _req: httpx.Response(
+            200, json={"sha": "f" * 40, "size": 4, "encoding": "base64", "content": "%%%"}
+        )
+    elif malformed == "mode":
+        gh.overrides[f"/git/trees/{'e' * 40}"] = lambda _req: gh.tree(
+            "e" * 40, [{"path": _NOTES_PATH.split("/")[1], "type": "blob", "mode": "120000"}]
+        )
+    elif malformed == "pr-head":
+        gh.pr["head"] = gh.side(_NOTES_BRANCH, _NOTES_BASE)
+    else:
+        gh.overrides[f"/pulls/{_NOTES_PR}/files"] = lambda _req: httpx.Response(
+            200, json=[{"filename": _NOTES_PATH, "status": "modified"}]
+        )
+    with pytest.raises((GitHubNotesError, binascii.Error)):
+        run_sync(
+            provider.notes_verify_pr(
+                run_sync(provider.notes_repository()),
+                _NOTES_BRANCH,
+                "main",
+                _NOTES_BASE,
+                _NOTES_HEAD,
+                _NOTES_PATH,
+                _NOTES_DIGEST,
+            )
+        )

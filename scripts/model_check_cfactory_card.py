@@ -44,6 +44,7 @@ SNAPSHOT_MODULES = (
 REPORTED_VERSIONS = ("pydantic", "pydantic-settings", "httpx", "sqlalchemy")
 INVALID = 2
 FAIRNESS = (
+    "The model covers sequences without stops and does not check stop handling. "
     "Each dispatched stage eventually receives a success, failure or stuck event "
     "(weak fairness per stage); nothing is assumed about when a queued stage is dispatched."
 )

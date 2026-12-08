@@ -1012,6 +1012,8 @@ model checker and calls the real `refuse_reason`, `pending_stages` and
 
 ### What it covers
 
+The model covers sequences without stops. Stop handling is outside its scope.
+
 - 15 named starting cards: a plan, code, test sequence with and without a tier,
   an intake project and a correlation key; a build-only card; a finished plan
   with no build; and cards where two refusals apply at once.

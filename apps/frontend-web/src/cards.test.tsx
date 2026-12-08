@@ -470,8 +470,7 @@ describe("stage action buttons", () => {
 
 // A CardPatch must stay assignable from the mutable card fields — a compile-time
 // guard that the client's patch surface tracks the pinned contract.
-const _patch: CardPatch = { status: "blocked", priority: 3, tier: "hard", assignee: null };
-void _patch;
+export const _patch: CardPatch = { status: "blocked", priority: 3, tier: "hard", assignee: null };
 
 // ── Imported issue body + metadata (#213) ───────────────────────────────────
 // A card whose body came from a real issue: markdown with a heading, a task list,

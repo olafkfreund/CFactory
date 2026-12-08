@@ -27,10 +27,11 @@ from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, StrictInt, StrictStr
+from pydantic import BaseModel, Field, StrictInt, StrictStr
 
 from . import card_ops
-from .api_deps import action_transport_dep, audit_dep, cards_store_dep
+from .access import CardAccess, authorized_cards_store, card_access_dep
+from .api_deps import action_transport_dep, audit_dep
 from .audit import AuditStore
 from .auth import require_scope
 from .card_intake import InvestigationCardError
@@ -44,8 +45,10 @@ from .cards import (
     CardUpdate,
     DuplicateCardKeyError,
     DuplicateIssueRefError,
+    IssueState,
 )
 from .enterprise import identity_dep
+from .routes_git_config import tenant_dep
 
 router = APIRouter(tags=["cards"])
 
@@ -75,12 +78,13 @@ def _run_identity_call(card_key: str, call: Callable[[], dict[str, object]]) -> 
         ) from None
 
 
-def _stage_action(
+def _stage_action(  # noqa: PLR0913 — independent authorization and operation inputs
     store: CardStore,
     ctx: AuditContext,
     card_key: str,
     transport: httpx.BaseTransport | None,
     stage: str | None,
+    access: CardAccess,
 ) -> dict[str, object]:
     """Run one stage action (or the whole sequence when ``stage`` is None).
 
@@ -91,8 +95,12 @@ def _stage_action(
     """
     try:
         if stage is None:
-            return card_ops.run_card_sequence(store, ctx, card_key, transport=transport)
-        return card_ops.run_card_stage(store, ctx, card_key, stage, transport=transport)
+            return card_ops.run_card_sequence(
+                store, ctx, card_key, transport=transport, access=access
+            )
+        return card_ops.run_card_stage(
+            store, ctx, card_key, stage, transport=transport, access=access
+        )
     except CardNotFoundError:
         raise _not_found(card_key) from None
     except InvestigationCardError:
@@ -111,9 +119,10 @@ def _stage_action(
 
 
 @router.get("/api/cards")
-def list_cards(
-    store: Annotated[CardStore, Depends(cards_store_dep)],
+def list_cards(  # noqa: PLR0913 — independent authorization and operation inputs
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
     _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
     status: CardStatusT | None = None,
     milestone: str | None = None,
     assignee: str | None = None,
@@ -126,17 +135,28 @@ def list_cards(
     difficulty tier.
     """
     return card_ops.list_cards(
-        store, status=status, milestone=milestone, assignee=assignee, tier=tier
+        store, status=status, milestone=milestone, assignee=assignee, tier=tier, access=access
     )
 
 
+@router.get("/api/tenants/{tenant}/cards/issue-state-pending")
+def pending_issue_states(
+    tenant: Annotated[str, Depends(tenant_dep)],
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
+    _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
+) -> card_ops.PendingIssueStates:
+    return card_ops.list_pending_issue_states(store.scoped(tenant), access)
+
+
 @router.post("/api/cards", status_code=HTTPStatus.CREATED)
-def create_card(
+def create_card(  # noqa: PLR0913 — FastAPI dependencies
     req: CardCreate,
-    store: Annotated[CardStore, Depends(cards_store_dep)],
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
     audit: Annotated[AuditStore, Depends(audit_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
     _scope: Annotated[str | None, Depends(require_scope("write"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
     actor: Annotated[str, Depends(identity_dep)],
 ) -> Card:
     """Create a card. Omit ``card_key`` to have the next ``FCT-<n>`` assigned.
@@ -147,7 +167,16 @@ def create_card(
 
     409 if the tenant already holds that key."""
     try:
-        return card_ops.create_card(store, AuditContext(audit, actor), req, transport=transport)
+        return card_ops.create_card(
+            store,
+            AuditContext(audit, actor),
+            req,
+            project_id=store.project_id_for_card_create(req),
+            access=access,
+            transport=transport,
+        )
+    except CardNotFoundError as exc:
+        raise _not_found(str(exc.args[0])) from None
     except DuplicateCardKeyError as exc:
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT, detail=f"card already exists: {exc.args[0]!r}"
@@ -163,10 +192,11 @@ def create_card(
 def import_cards(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; see
     # update_card below. The injected seams are wiring, not a call-site argument
     # list, so splitting them would only hide it.
-    store: Annotated[CardStore, Depends(cards_store_dep)],
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
     audit: Annotated[AuditStore, Depends(audit_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
     _scope: Annotated[str | None, Depends(require_scope("write"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
     actor: Annotated[str, Depends(identity_dep)],
     project: str | None = None,
     repository_id: int | None = None,
@@ -204,14 +234,16 @@ def import_cards(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; se
         project=project,
         repository_id=repository_id,
         full=full,
+        access=access,
         transport=transport,
     )
 
 
 @router.get("/api/cards/sync-state")
 def card_sync_state(
-    store: Annotated[CardStore, Depends(cards_store_dep)],
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
     _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> dict[str, object]:
     """How current this board is, per configured repository (#374).
 
@@ -229,17 +261,18 @@ def card_sync_state(
     Reconciliation is automatic (`CFACTORY_IMPORT_POLL`, on by default) — this is
     what makes a stale board visible rather than silently wrong.
     """
-    return card_ops.sync_state(store)
+    return card_ops.sync_state(store, access=access)
 
 
 @router.get("/api/cards/{card_key}")
 def get_card(
     card_key: str,
-    store: Annotated[CardStore, Depends(cards_store_dep)],
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
     _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> Card:
     try:
-        return card_ops.get_card(store, card_key)
+        return card_ops.visible_card(store, card_key, access, "viewer")
     except CardNotFoundError:
         raise _not_found(card_key) from None
 
@@ -247,8 +280,9 @@ def get_card(
 @router.get("/api/cards/{card_key}/comments")
 def get_card_comments(
     card_key: str,
-    store: Annotated[CardStore, Depends(cards_store_dep)],
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
     _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> dict[str, object]:
     """This card's imported issue discussion, oldest first (Factory#375).
 
@@ -262,21 +296,26 @@ def get_card_comments(
     discussion. The two must not be confused, so they are not.
     """
     try:
-        return card_ops.card_comments(store, card_key)
+        return card_ops.card_comments(store, card_key, access=access)
     except CardNotFoundError:
         raise _not_found(card_key) from None
 
 
-@router.patch("/api/cards/{card_key}")
+class CardPatch(CardUpdate):
+    project_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+@router.patch("/api/cards/{card_key}", responses={409: {"description": "Card update conflict"}})
 def update_card(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; the
     # params are injected seams (store/audit/transport/scope/actor), not a
     # call-site argument list, so splitting them would only hide the wiring.
     card_key: str,
-    req: CardUpdate,
-    store: Annotated[CardStore, Depends(cards_store_dep)],
+    req: CardPatch,
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
     audit: Annotated[AuditStore, Depends(audit_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
     _scope: Annotated[str | None, Depends(require_scope("write"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
     actor: Annotated[str, Depends(identity_dep)],
 ) -> Card:
     """Update any mutable field. This is also how a card MOVES between board
@@ -291,7 +330,13 @@ def update_card(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; the
     nullable field."""
     try:
         return card_ops.update_card(
-            store, AuditContext(audit, actor), card_key, req, transport=transport
+            store,
+            AuditContext(audit, actor),
+            card_key,
+            req,
+            transport=transport,
+            access=access,
+            allow_issue_adoption=True,
         )
     except CardNotFoundError:
         raise _not_found(card_key) from None
@@ -299,6 +344,8 @@ def update_card(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; the
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT, detail={"reason": "investigation_card"}
         ) from None
+    except card_ops.TargetLockedError:
+        raise HTTPException(status_code=HTTPStatus.CONFLICT, detail="target_locked") from None
     except DuplicateIssueRefError as exc:
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT,
@@ -306,13 +353,56 @@ def update_card(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; the
         ) from None
 
 
-@router.post("/api/cards/{card_key}/sync-github")
-def sync_card_github(
+class IssueStateConfirmation(BaseModel):
+    wanted: IssueState
+
+
+class IssueStateResult(BaseModel):
+    ok: bool
+    error: str | None
+
+
+@router.post(
+    "/api/cards/{card_key}/actions/issue-state",
+    responses={409: {"description": "No pending intent or the requested state changed"}},
+)
+def confirm_issue_state(  # noqa: PLR0913 — FastAPI dependencies
     card_key: str,
-    store: Annotated[CardStore, Depends(cards_store_dep)],
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
     audit: Annotated[AuditStore, Depends(audit_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
     _scope: Annotated[str | None, Depends(require_scope("write"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
+    actor: Annotated[str, Depends(identity_dep)],
+    confirmation: IssueStateConfirmation,
+) -> IssueStateResult:
+    """Confirm the pending issue state change and record its delivery in the audit trail."""
+    try:
+        error = card_ops.confirm_issue_state(
+            store,
+            AuditContext(audit, actor),
+            card_key,
+            expected=confirmation.wanted,
+            transport=transport,
+            access=access,
+        )
+    except CardNotFoundError:
+        raise _not_found(card_key) from None
+    except card_ops.NoPendingIssueStateError:
+        raise HTTPException(HTTPStatus.CONFLICT, "no_pending_issue_state") from None
+    except card_ops.IssueStateChangedError:
+        raise HTTPException(HTTPStatus.CONFLICT, "issue_state_changed") from None
+    return IssueStateResult(ok=error is None, error=error)
+
+
+@router.post("/api/cards/{card_key}/sync-github")
+def sync_card_github(  # noqa: PLR0913 — FastAPI dependencies
+    card_key: str,
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
+    audit: Annotated[AuditStore, Depends(audit_dep)],
+    transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
+    _scope: Annotated[str | None, Depends(require_scope("write"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
     actor: Annotated[str, Depends(identity_dep)],
 ) -> dict[str, object]:
     """Sync this card with its GitHub issue (RFC-0019 §3.5).
@@ -329,7 +419,7 @@ def sync_card_github(
     """
     try:
         return card_ops.sync_card_github(
-            store, AuditContext(audit, actor), card_key, transport=transport
+            store, AuditContext(audit, actor), card_key, transport=transport, access=access
         )
     except CardNotFoundError:
         raise _not_found(card_key) from None
@@ -348,15 +438,21 @@ class StageActionDeps:
     FastAPI signature. Requires the WRITE scope, exactly as the other mutations do.
     """
 
-    store: Annotated[CardStore, Depends(cards_store_dep)]
+    store: Annotated[CardStore, Depends(authorized_cards_store)]
     audit: Annotated[AuditStore, Depends(audit_dep)]
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)]
     _scope: Annotated[str | None, Depends(require_scope("write"))]
     actor: Annotated[str, Depends(identity_dep)]
+    access: Annotated[CardAccess, Depends(card_access_dep)]
 
     def run(self, card_key: str, stage: str | None) -> dict[str, object]:
         return _stage_action(
-            self.store, AuditContext(self.audit, self.actor), card_key, self.transport, stage
+            self.store,
+            AuditContext(self.audit, self.actor),
+            card_key,
+            self.transport,
+            stage,
+            self.access,
         )
 
 
@@ -441,17 +537,19 @@ def stop_card_stage(
             run_id=body.run_id,
             expected_revision=body.expected_revision,
             transport=deps.transport,
+            access=deps.access,
         ),
     )
 
 
 @router.get("/api/cards/{card_key}/stages/{stage}/runs/{run_id}")
-def get_card_stage_run(
+def get_card_stage_run(  # noqa: PLR0913 — FastAPI dependencies
     card_key: str,
     stage: str,
     run_id: str,
-    store: Annotated[CardStore, Depends(cards_store_dep)],
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
     _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
     repository_id: int | None = None,
 ) -> dict[str, object]:
     """Read one attempt of one stage by its identity (#584): the current attempt
@@ -460,7 +558,7 @@ def get_card_stage_run(
     return _run_identity_call(
         card_key,
         lambda: card_ops.get_card_stage_run(
-            store, card_key, repository_id=repository_id, stage=stage, run_id=run_id
+            store, card_key, repository_id=repository_id, stage=stage, run_id=run_id, access=access
         ),
     )
 
@@ -468,12 +566,13 @@ def get_card_stage_run(
 @router.delete("/api/cards/{card_key}")
 def delete_card(
     card_key: str,
-    store: Annotated[CardStore, Depends(cards_store_dep)],
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
     audit: Annotated[AuditStore, Depends(audit_dep)],
     _scope: Annotated[str | None, Depends(require_scope("write"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
     actor: Annotated[str, Depends(identity_dep)],
 ) -> dict[str, object]:
     try:
-        return card_ops.delete_card(store, AuditContext(audit, actor), card_key)
+        return card_ops.delete_card(store, AuditContext(audit, actor), card_key, access=access)
     except CardNotFoundError:
         raise _not_found(card_key) from None

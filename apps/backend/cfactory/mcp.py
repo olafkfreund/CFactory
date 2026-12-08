@@ -60,9 +60,10 @@ from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from . import card_ops, git_config_ops, investigations, projects
+from .access import TENANT_ACCESS, CardAccess, card_access_dep
 from .api_deps import action_transport_dep, cards_store_dep
 from .audit import get_audit_store
-from .auth import READ, WRITE, extract_key, get_keystore, secret_matches
+from .auth import COCKPIT, READ, WRITE, extract_key, get_keystore, secret_matches
 from .capabilities import capability_matrix
 from .card_intake import InvestigationCardError
 from .card_ops import CardNotFoundError, StageRefusedError, UnknownStageError
@@ -237,6 +238,11 @@ _PRIORITY_PROP = {
 }
 
 BOARD_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "cfactory_list_pending_issue_states",
+        "description": "List issue state changes awaiting human confirmation on visible cards.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
     {
         "name": "cfactory_card_sync_state",
         "description": (
@@ -977,6 +983,10 @@ BOARD_TOOLS: list[dict[str, Any]] = [
                     "description": "Test command an investigation runs: one line, at most "
                     "1000 characters; empty or null clears it.",
                 },
+                "import_enabled": {
+                    "type": "boolean",
+                    "description": "Scheduled issue import. Requires org admin in grants mode.",
+                },
             },
         },
     },
@@ -1181,6 +1191,7 @@ TOOL_SCOPES: dict[str, str] = {
     "cfactory_get_anomalies": READ,
     "cfactory_list_cards": READ,
     "cfactory_card_sync_state": READ,
+    "cfactory_list_pending_issue_states": READ,
     "cfactory_get_card": READ,
     "cfactory_card_comments": READ,
     "cfactory_create_card": WRITE,
@@ -1258,6 +1269,10 @@ def _authenticate(request: Request) -> tuple[frozenset[str], bool]:
     """
     settings = get_settings()
     token = extract_key(request.headers.get("authorization"), request.headers.get("x-api-key"))
+    keystore = get_keystore()
+    scopes = keystore.scopes_for(token)
+    if settings.oidc_issuer and scopes is not None and COCKPIT in scopes:
+        raise HTTPException(status_code=403, detail="Cockpit keys cannot access MCP")
 
     # 1. Legacy full-scope bearer — count every match before checking scoped keys.
     if settings.mcp_secret and secret_matches(token, settings.mcp_secret):
@@ -1280,11 +1295,8 @@ def _authenticate(request: Request) -> tuple[frozenset[str], bool]:
         )
 
     # 2. Scoped API keys — the same keystore that gates /api and /connect.
-    keystore = get_keystore()
-    if keystore.configured:
-        scopes = keystore.scopes_for(token)
-        if scopes is not None:
-            return frozenset(scopes), False
+    if scopes is not None:
+        return frozenset(scopes), False
 
     # 3. Nothing matched. If something IS configured this is a bad token;
     #    if nothing is configured it is an unconfigured server (deny, not open).
@@ -1372,6 +1384,14 @@ def _tool_get_anomalies() -> dict[str, Any]:
 # Audit ``endpoint`` for a board mutation that arrived over MCP rather than REST,
 # so the trail records which surface an agent used.
 _MCP_ENDPOINT = "/mcp"
+_PROJECT_CATALOG_TOOLS = {
+    "cfactory_list_pending_issue_states",
+    "cfactory_get_git_config",
+    "cfactory_list_git_connections",
+    "cfactory_list_git_repositories",
+    "cfactory_list_projects",
+    "cfactory_resolve_project",
+}
 
 
 @dataclass(frozen=True)
@@ -1387,10 +1407,15 @@ class ToolContext:
     audit: card_ops.AuditContext
     transport: httpx.BaseTransport | None = None
     dev_open: bool = False
+    access: CardAccess = TENANT_ACCESS
 
 
 def _tool_card_sync_state(_args: dict[str, Any], ctx: ToolContext) -> Any:
     return card_ops.sync_state(ctx.cards)
+
+
+def _tool_list_pending_issue_states(_args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    return card_ops.list_pending_issue_states(ctx.cards, ctx.access).model_dump(mode="json")
 
 
 def _tool_list_cards(args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1412,7 +1437,14 @@ def _tool_card_comments(args: dict[str, Any], ctx: ToolContext) -> Any:
 
 
 def _tool_create_card(args: dict[str, Any], ctx: ToolContext) -> Any:
-    card = card_ops.create_card(ctx.cards, ctx.audit, CardCreate(**args), transport=ctx.transport)
+    data = CardCreate(**args)
+    card = card_ops.create_card(
+        ctx.cards,
+        ctx.audit,
+        data,
+        project_id=ctx.cards.project_id_for_card_create(data),
+        transport=ctx.transport,
+    )
     return card.model_dump(mode="json")
 
 
@@ -1458,7 +1490,7 @@ def _tool_delete_card(args: dict[str, Any], ctx: ToolContext) -> Any:
 
 
 def _tool_get_git_config(_args: dict[str, Any], ctx: ToolContext) -> Any:
-    return git_config_ops.get_git_config(ctx.cards)
+    return git_config_ops.get_git_config(ctx.cards, access=ctx.access)
 
 
 def _tool_set_git_config(args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1512,7 +1544,7 @@ def _tool_git_capabilities(_args: dict[str, Any], _ctx: ToolContext) -> Any:
 
 
 def _tool_list_git_connections(_args: dict[str, Any], ctx: ToolContext) -> Any:
-    return git_config_ops.list_git_connections(ctx.cards)
+    return git_config_ops.list_git_connections(ctx.cards, access=ctx.access)
 
 
 def _tool_create_git_connection(args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1561,16 +1593,18 @@ def _tool_delete_git_install(args: dict[str, Any], ctx: ToolContext) -> Any:
 def _tool_list_git_repositories(args: dict[str, Any], ctx: ToolContext) -> Any:
     raw = args.get("connection_id")
     return git_config_ops.list_git_repositories(
-        ctx.cards, _connection_id(args) if raw is not None else None
+        ctx.cards, _connection_id(args) if raw is not None else None, access=ctx.access
     )
 
 
 def _tool_list_projects(_args: dict[str, Any], ctx: ToolContext) -> Any:
-    return projects.list_projects(ctx.cards)
+    return projects.list_projects(ctx.cards, ctx.access, settings=get_settings())
 
 
 def _tool_resolve_project(args: dict[str, Any], ctx: ToolContext) -> Any:
-    return projects.resolve_project(ctx.cards, str(args.get("ref") or ""))
+    return projects.resolve_project(
+        ctx.cards, str(args.get("ref") or ""), ctx.access, settings=get_settings()
+    )
 
 
 def _tool_create_git_repository(args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1742,6 +1776,7 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "cfactory_get_anomalies": lambda _a, _c: _tool_get_anomalies(),
     "cfactory_list_cards": _tool_list_cards,
     "cfactory_card_sync_state": _tool_card_sync_state,
+    "cfactory_list_pending_issue_states": _tool_list_pending_issue_states,
     "cfactory_get_card": _tool_get_card,
     "cfactory_card_comments": _tool_card_comments,
     "cfactory_create_card": _tool_create_card,
@@ -1809,6 +1844,7 @@ _TOOL_ERRORS: tuple[tuple[type[Exception], Callable[[Any], dict[str, Any]]], ...
     ),
     (InvestigationCardError, lambda exc: {"error": str(exc), "reason": exc.reason}),
     (CardNotFoundError, lambda exc: {"error": f"no card {exc.args[0]!r}"}),
+    (card_ops.TargetLockedError, lambda exc: {"error": str(exc)}),
     (DuplicateCardKeyError, lambda exc: {"error": f"card already exists: {exc.args[0]!r}"}),
     (
         DuplicateIssueRefError,
@@ -1891,6 +1927,7 @@ def _tool_context(
     *,
     dev_open: bool = False,
     cards: CardStore | None = None,
+    access: CardAccess = TENANT_ACCESS,
 ) -> ToolContext:
     """Resolve the caller and the stores a board tool operates on.
 
@@ -1918,6 +1955,18 @@ def _tool_context(
         audit=card_ops.AuditContext(get_audit_store(), actor, endpoint=_MCP_ENDPOINT),
         transport=action_transport_dep(),
         dev_open=dev_open,
+        access=access,
+    )
+
+
+def _catalog_access(request: Request) -> CardAccess:
+    return card_access_dep(
+        keystore=get_keystore(),
+        transport=action_transport_dep(),
+        authorization=request.headers.get("authorization"),
+        x_api_key=request.headers.get("x-api-key"),
+        x_forwarded_id_token=request.headers.get("x-forwarded-id-token"),
+        x_tenant_id=request.headers.get("x-tenant-id"),
     )
 
 
@@ -1940,6 +1989,10 @@ def _tool_call_error(tool_name: str, exc: Exception, rpc_id: Any) -> dict[str, A
         if isinstance(exc, HTTPException):
             raise exc
         logger.warning("[cfactory-mcp] notes publication setup failed tool=%s", tool_name)
+    elif isinstance(exc, HTTPException):
+        error = _error(-32000, str(exc.detail), rpc_id)
+        error["error"]["data"] = {"status": exc.status_code}
+        return error
     else:
         logger.exception("[cfactory-mcp] tool call failed tool=%s", sanitize_log(tool_name))
     return _error(-32603, "Internal error", rpc_id)
@@ -2008,12 +2061,25 @@ async def mcp_endpoint(request: Request) -> Response:  # noqa: PLR0911
                 _result({"content": [{"type": "text", "text": json.dumps(payload)}]}, rpc_id)
             )
         _require_tool_scope(tool_name, granted)
+        catalog_read = tool_name in _PROJECT_CATALOG_TOOLS
+        import_toggle = (
+            tool_name == "cfactory_update_git_repository"
+            and isinstance(arguments, dict)
+            and "import_enabled" in arguments
+        )
         try:
+            access = (
+                await run_in_threadpool(_catalog_access, request)
+                if catalog_read or import_toggle
+                else TENANT_ACCESS
+            )
+            if import_toggle:
+                access.require_org_admin()
             cards_override = (
                 _notes_publication_cards(request) if tool_name in _NOTES_PUBLICATION_NAMES else None
             )
-            ctx = _tool_context(request, dev_open=dev_open, cards=cards_override)
-            if tool_name in _INVESTIGATION_NAMES or tool_name in _NOTES_PUBLICATION_NAMES:
+            ctx = _tool_context(request, dev_open=dev_open, cards=cards_override, access=access)
+            if catalog_read or tool_name in _INVESTIGATION_NAMES | _NOTES_PUBLICATION_NAMES:
                 payload = await run_in_threadpool(_dispatch_tool, tool_name, arguments, ctx)
             else:
                 payload = _dispatch_tool(tool_name, arguments, ctx)

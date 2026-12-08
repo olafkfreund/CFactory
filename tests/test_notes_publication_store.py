@@ -11,7 +11,7 @@ from alembic.script import ScriptDirectory
 from cfactory.cards import CardStore
 from cfactory.db import alembic_config
 from cfactory.notes_publication_store import NotesPublicationRow
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
 
 
 def _row(operation_id: str, repository_id: int) -> NotesPublicationRow:
@@ -95,7 +95,7 @@ def test_alembic_upgrade_adds_one_head_and_matches_create_all(db_url, tmp_path):
     created_url = f"sqlite:///{tmp_path / 'created.db'}"
     CardStore(created_url)
     config = alembic_config(db_url)
-    assert ScriptDirectory.from_config(config).get_heads() == ["6d1b3e04a601"]
+    assert ScriptDirectory.from_config(config).get_heads() == ["4a9f3e6b21c8"]
     command.upgrade(config, "9c2f6a41d8e5")
     migrated = create_engine(db_url)
     created = create_engine(created_url)
@@ -111,3 +111,49 @@ def test_alembic_upgrade_adds_one_head_and_matches_create_all(db_url, tmp_path):
     assert not store.claim(_row("different-operation", 2))[1]
     migrated.dispose()
     created.dispose()
+
+
+def test_card_project_migration_backfills_only_same_tenant_repository(db_url):
+    config = alembic_config(db_url)
+    command.upgrade(config, "a61fbc2d849e")
+    engine = create_engine(db_url)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO git_repository (id, tenant_id, connection_id, project,"
+                " aifactory_project_id) VALUES"
+                " (1, 'default', 1, 'acme/linked', 'proj-one'),"
+                " (2, 'default', 1, 'acme/unlinked', NULL),"
+                " (3, 'other', 2, 'acme/foreign', 'proj-other')"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO cards (card_key, title, acceptance_criteria, repository_id,"
+                " created_at, updated_at) VALUES"
+                " ('linked', 't', '[]', 1, '2026-01-01', '2026-01-01'),"
+                " ('unlinked', 't', '[]', 2, '2026-01-01', '2026-01-01'),"
+                " ('foreign', 't', '[]', 3, '2026-01-01', '2026-01-01'),"
+                " ('no-repo', 't', '[]', NULL, '2026-01-01', '2026-01-01')"
+            )
+        )
+
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        assert dict(
+            conn.execute(text("SELECT card_key, project_id FROM cards")).tuples().all()
+        ) == {
+            "linked": "proj-one",
+            "unlinked": None,
+            "foreign": None,
+            "no-repo": None,
+        }
+    indexes = {i["name"]: i["column_names"] for i in inspect(engine).get_indexes("cards")}
+    assert indexes["ix_cards_tenant_id_project_id"] == ["tenant_id", "project_id"]
+
+    command.downgrade(config, "a61fbc2d849e")
+    assert "project_id" not in {c["name"] for c in inspect(engine).get_columns("cards")}
+    assert "ix_cards_tenant_id_project_id" not in {
+        i["name"] for i in inspect(engine).get_indexes("cards")
+    }
+    engine.dispose()

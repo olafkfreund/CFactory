@@ -75,6 +75,7 @@ from .db import bootstrap_schema
 from .issue_import import poll_forever
 from .mcp import router as mcp_router
 from .progress import get_progress_hub, start_progress, stop_progress
+from .registry import refresh_registry_forever
 from .store import get_store
 from .upstream_ws import start_subscribers
 from .ws import get_manager
@@ -120,6 +121,8 @@ async def lifespan(_app: FastAPI):
         # Poll-based issue reconciliation (RFC-0020 §3.6). NOT live — see
         # cfactory.issue_import. Off unless CFACTORY_IMPORT_POLL is set.
         tasks.append(asyncio.create_task(poll_forever(get_cards_store(settings), settings)))
+    if settings.registry_tenants:
+        tasks.append(asyncio.create_task(refresh_registry_forever(settings, cards.apply_registry)))
     progress_tasks = start_progress(get_progress_hub(), get_manager(), settings)
     try:
         yield

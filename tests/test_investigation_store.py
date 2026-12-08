@@ -61,6 +61,19 @@ def test_kind_survives_every_loader(store):
     assert not store.update(work.card_key, {"priority": 3}).is_investigation
 
 
+def test_investigation_card_stores_and_returns_the_binding_project(store):
+    repo_id = _repo(store)
+    card = store.create_investigation_card(
+        title="Investigate: x",
+        description=_REQUEST,
+        repository_id=repo_id,
+        binding={"repository_id": repo_id, "aifactory_project_id": "widgets"},
+    )
+    assert card.model_dump()["project_id"] == "widgets"
+    saved = store.get(card.card_key)
+    assert saved is not None and saved.project_id == "widgets"
+
+
 def test_card_wire_shape_is_unchanged():
     assert "kind" not in _CARD_FIELDS["properties"]
     assert "kind" not in CardCreate.model_json_schema()["properties"]
@@ -81,6 +94,8 @@ def test_existing_rows_read_as_work_after_late_column_upgrade(tmp_path):
     engine = create_engine(url)
     CardStore(url)
     with engine.begin() as conn:
+        conn.execute(text("DROP INDEX ix_cards_tenant_id_project_id"))
+        conn.execute(text("ALTER TABLE cards DROP COLUMN project_id"))
         conn.execute(text("ALTER TABLE cards DROP COLUMN kind"))
         conn.execute(
             text(
@@ -89,8 +104,13 @@ def test_existing_rows_read_as_work_after_late_column_upgrade(tmp_path):
                 " ('OLD-1','default','t','[]','backlog',0,'[]','{}','2026-01-01','2026-01-01')"
             )
         )
-    reopened = CardStore(url)  # _ensure_late_columns adds kind
-    assert reopened.get("OLD-1") is not None and not reopened.get("OLD-1").is_investigation
+    reopened = CardStore(url)
+    card = reopened.get("OLD-1")
+    assert card is not None and not card.is_investigation
+    assert card.project_id is None
+    assert "ix_cards_tenant_id_project_id" in {
+        i["name"] for i in inspect(engine).get_indexes("cards")
+    }
     with reopened._session() as session:
         assert session.scalars(text("SELECT kind FROM cards")).all() == ["work"]
 
@@ -100,7 +120,7 @@ def test_migration_adds_both_columns_with_one_head(tmp_path):
     from alembic import command  # noqa: PLC0415
     from alembic.script import ScriptDirectory  # noqa: PLC0415
 
-    assert len(ScriptDirectory.from_config(alembic_config(url)).get_heads()) == 1
+    assert ScriptDirectory.from_config(alembic_config(url)).get_heads() == ["4a9f3e6b21c8"]
     bootstrap_schema(url)
     inspector = inspect(create_engine(url))
     assert "kind" in {c["name"] for c in inspector.get_columns("cards")}

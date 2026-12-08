@@ -50,6 +50,7 @@ from uuid import uuid4
 
 import httpx
 from factory_common.logsafe import sanitize_log
+from sqlalchemy.orm import Session
 
 from .actions import STOP_TASK_ENDPOINT, PreparedAction, execute_action
 from .cards import Card, CardStore
@@ -672,11 +673,12 @@ def _upstream_key(body: Any, service: str | None = None) -> str | None:
     return None
 
 
-def _send(
+def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
     store: CardStore,
     card: Card,
     action: PreparedAction,
     *,
+    repository_id: int | None,
     settings: Settings,
     transport: httpx.BaseTransport | None,
 ) -> dict[str, Any]:
@@ -694,7 +696,7 @@ def _send(
     queued = entry.get("status") == QUEUED and entry.get("run_id")
     identity = {
         "run_id": entry["run_id"] if queued else str(uuid4()),
-        "repository_id": store.repository_id_for_card(card),  # the dispatch-time value
+        "repository_id": repository_id,
     }
     if _stop_in_flight(entry):
         # The one place every dispatch path goes through (promotion to ready, a
@@ -808,10 +810,11 @@ def dispatch_card(
             "correlation_key": card.correlation_key,
         }
 
+    target = store.git_target_for_card(card, settings)
     action = prepare_dispatch(
         card,
-        project_id=aifactory_project_id(store, settings, card),
-        repo=repo_ref(store, settings, card),
+        project_id=target.aifactory_project_id,
+        repo=qualify_repo(target.provider, target.project),
     )
     if action is None:
         store.update(card.card_key, {"status": "blocked"})
@@ -824,7 +827,14 @@ def dispatch_card(
                 "to dispatch a low/medium card to AIFactory"
             ),
         }
-    return _send(store, card, action, settings=settings, transport=transport)
+    return _send(
+        store,
+        card,
+        action,
+        repository_id=target.repository_id,
+        settings=settings,
+        transport=transport,
+    )
 
 
 def maybe_dispatch(
@@ -873,7 +883,24 @@ def dispatch_stage(
             "stage": stage.value,
             "correlation_key": card.correlation_key,
         }
-    project_id = aifactory_project_id(store, settings, card)
+    target = store.git_target_for_card(card, settings)
+    project_id = target.aifactory_project_id
+    entry = _entry(_runs(card), stage.value)
+    if (
+        entry.get("status") == QUEUED
+        and "authorized_project_id" in entry
+        and (
+            entry["authorized_project_id"] != card.project_id
+            or card.project_id != project_id
+            or entry.get("repository_id") != target.repository_id
+        )
+    ):
+        return _refused(
+            StageRefusal(
+                "repository_project_changed", "The queued stage's authorized repository changed"
+            ),
+            stage,
+        )
     refusal = refuse_reason(card, stage, project_id=project_id)
     if refusal is not None:
         return _refused(refusal, stage)
@@ -881,8 +908,8 @@ def dispatch_stage(
         card,
         stage,
         project_id=project_id,
-        repo=repo_ref(store, settings, card),
-        git_url=card_clone_url(store, settings, card),
+        repo=qualify_repo(target.provider, target.project),
+        git_url=clone_url(target.provider, target.base_url, target.project),
     )
     if action is None:  # refuse_reason already covers every buildable case
         return _refused(
@@ -890,7 +917,14 @@ def dispatch_stage(
         )
     warnings = stage_warnings(card, stage)
     return {
-        **_send(store, card, action, settings=settings, transport=transport),
+        **_send(
+            store,
+            card,
+            action,
+            repository_id=target.repository_id,
+            settings=settings,
+            transport=transport,
+        ),
         "warnings": warnings,
     }
 
@@ -901,6 +935,7 @@ def start_sequence(
     *,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
+    enforce_project: bool = False,
 ) -> dict[str, Any]:
     """Queue plan -> code -> test and dispatch the first stage still owed.
 
@@ -937,7 +972,11 @@ def start_sequence(
             "skipped": "sequence_already_complete",
             "sequence": [],
         }
-    repository_id = store.repository_id_for_card(card)
+    repository_id = (
+        store.git_target_for_card(card, settings).repository_id
+        if enforce_project
+        else store.repository_id_for_card(card)
+    )
     queued = {
         s.value: {
             "service": STAGE_SERVICE[s].value,
@@ -945,6 +984,7 @@ def start_sequence(
             "detail": None,
             "run_id": str(uuid4()),
             "repository_id": repository_id,
+            **({"authorized_project_id": card.project_id} if enforce_project else {}),
         }
         for s in todo
     }
@@ -1058,7 +1098,7 @@ def _relay_stop(
     return False, "upstream_unconfirmed", relay
 
 
-def stop_stage(  # noqa: PLR0913 — the four identity values plus the two test seams
+def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport settings
     store: CardStore,
     card: Card,
     stage: Stage,
@@ -1068,8 +1108,9 @@ def stop_stage(  # noqa: PLR0913 — the four identity values plus the two test 
     repository_id: object,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
+    on_reserve: Callable[[Session, Card], None] | None = None,
 ) -> dict[str, Any]:
-    """Stop exactly one attempt of ``stage``. Never raises.
+    """Stop exactly one attempt of ``stage``.
 
     The stop is reserved in one locked write BEFORE any upstream request, so two
     callers cannot both relay it and a caller holding an old revision stops
@@ -1087,7 +1128,7 @@ def stop_stage(  # noqa: PLR0913 — the four identity values plus the two test 
         runs[stage.value] = _merge_run(entry, verdict[1])
         return runs, ({"status": "blocked"} if verdict[0] == "stopped" else {})
 
-    reserved = store.update_stage_runs(card.card_key, reserve)
+    reserved = store.update_stage_runs(card.card_key, reserve, on_update=on_reserve)
     if reserved is None or verdict[1] is None:
         return {
             "outcome": "refused",
@@ -1110,12 +1151,12 @@ def stop_stage(  # noqa: PLR0913 — the four identity values plus the two test 
         )
         if stopped:
             _confirm_stop(store, card, stage, entry, reason)
-    # Answer from the entry as stored NOW: a completion event may have settled
-    # this attempt while the relay was out.
+    # A completion event may have settled this attempt while the relay was out,
+    # and a subsequent dispatch may have moved it into history.
     after = store.get(card.card_key)
-    current = _runs(after).get(stage.value, {}) if after else {}
-    if current.get("run_id") == entry.get("run_id"):
-        entry = current
+    found = find_run(after, stage, run_id, repository_id=repository_id) if after else None
+    if found is not None:
+        entry, _ = found
     return {
         "outcome": "stopped" if entry.get("status") == STOPPED else "stop_accepted",
         "reason": reason,

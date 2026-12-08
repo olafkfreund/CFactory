@@ -402,6 +402,23 @@ def clone_url(provider: str | None, base_url: str | None, project: str | None) -
     return f"https://{host}/{project.strip('/')}.git"
 
 
+def registry_connection_identity(provider: str, base_url: str) -> tuple[str, str] | None:
+    """Return the web authority and mount path of a stored API endpoint."""
+    try:
+        parsed = urlsplit(base_url or PROVIDER_DEFAULT_BASE_URL.get(provider, ""))
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        return None
+    if not host or parsed.scheme not in {"http", "https"} or parsed.username is not None:
+        return None
+    if provider == GITHUB and host == "api.github.com":
+        host = "github.com"
+    default_port = 443 if parsed.scheme == "https" else 80
+    authority = host if port in (None, default_port) else f"{host}:{port}"
+    suffix = {GITHUB: "/api/v3", GITLAB: "/api/v4"}.get(provider, "")
+    return authority, parsed.path.rstrip("/").removesuffix(suffix).strip("/")
+
+
 def parse_repo_ref(ref: str | None) -> tuple[str, str] | None:
     """``(provider, project)`` for a repo reference, or ``None`` if there is none.
 
@@ -479,6 +496,8 @@ class GitTarget:
     # provider, host, credential and project). None means this target serves both
     # sides, which is every pre-Phase-4 connection.
     work_item: GitTarget | None = None
+    # The environment fallback may still draw its credential from a stored connection.
+    credential_connection_id: int | None = None
 
     @property
     def work_item_side(self) -> GitTarget:

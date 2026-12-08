@@ -220,6 +220,65 @@ def test_every_selectable_provider_satisfies_the_board_protocol():
         assert isinstance(build_provider(_target(settings), project), IssueProvider), kind
 
 
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        (
+            "github",
+            [
+                ("PATCH", b"/repos/acme/widgets/issues/7", {"state": "closed"}),
+                ("PATCH", b"/repos/acme/widgets/issues/7", {"state": "open"}),
+            ],
+        ),
+        (
+            "gitlab",
+            [
+                ("PUT", b"/api/v4/projects/acme%2Fwidgets/issues/7", {"state_event": "close"}),
+                ("PUT", b"/api/v4/projects/acme%2Fwidgets/issues/7", {"state_event": "reopen"}),
+            ],
+        ),
+    ],
+)
+@pytest.mark.parametrize("status_code", [200, 403, None], ids=["ok", "rejected", "transport-error"])
+def test_issue_state_requests(
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    expected: list[tuple[str, bytes, dict[str, str]]],
+    status_code: int | None,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if status_code is None:
+            raise httpx.ConnectError("connection failed", request=request)
+        return httpx.Response(status_code)
+
+    transport = httpx.MockTransport(record)
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_client",
+        lambda self: httpx.AsyncClient(
+            base_url=self._base_url, headers=self._headers, transport=transport
+        ),
+    )
+    provider = build_provider(
+        _target(Settings(git_provider=kind, git_provider_token=_TEST_TOKEN)),
+        _PROJECT,
+        transport=transport,
+    )
+    for change_state in (provider.close_issue, provider.reopen_issue):
+        with pytest.raises(ValueError):
+            run_sync(change_state("not-an-issue-number"))
+        if kind == "gitlab" and status_code is None:
+            with pytest.raises(httpx.ConnectError, match="connection failed"):
+                run_sync(change_state(str(_IID)))
+        else:
+            assert run_sync(change_state(str(_IID))) is (status_code == 200)
+
+    assert [(r.method, r.url.raw_path, json.loads(r.content)) for r in requests] == expected
+
+
 # ── the explicit opt-in survives the rewiring (RFC-0019 §3.5) ────────────────
 
 

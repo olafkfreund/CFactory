@@ -87,3 +87,4 @@ Revert the commit.
 - codex-plan r2: 2 findings
 - codex-plan r2 F1 [blocker] O3 did not exercise git_capabilities as a non-admin => fixed (025d8c0: git_capabilities case added; existing read-tool tests reused)
 - codex-plan r2 F2 [blocker] pytest commands lacked PYTHONPATH=apps/backend => fixed (025d8c0: PYTHONPATH as in the justfile and CI)
+- codex-diff r1: 0 findings (verdict NOT READY only because tests were not run in the review; the manager ran them: 80 passed, full suite 1772 passed)

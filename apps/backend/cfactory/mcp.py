@@ -1392,6 +1392,26 @@ _PROJECT_CATALOG_TOOLS = {
     "cfactory_list_projects",
     "cfactory_resolve_project",
 }
+_ORG_ADMIN_TOOLS: frozenset[str] = frozenset(
+    {
+        "cfactory_set_git_config",
+        "cfactory_verify_git_config",
+        "cfactory_set_git_credential",
+        "cfactory_delete_git_credential",
+        "cfactory_create_git_connection",
+        "cfactory_update_git_connection",
+        "cfactory_delete_git_connection",
+        "cfactory_verify_git_connection",
+        "cfactory_set_git_connection_credential",
+        "cfactory_delete_git_connection_credential",
+        "cfactory_start_git_install",
+        "cfactory_delete_git_install",
+        "cfactory_create_git_repository",
+        "cfactory_update_git_repository",
+        "cfactory_delete_git_repository",
+        "cfactory_set_default_git_repository",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -2062,18 +2082,14 @@ async def mcp_endpoint(request: Request) -> Response:  # noqa: PLR0911
             )
         _require_tool_scope(tool_name, granted)
         catalog_read = tool_name in _PROJECT_CATALOG_TOOLS
-        import_toggle = (
-            tool_name == "cfactory_update_git_repository"
-            and isinstance(arguments, dict)
-            and "import_enabled" in arguments
-        )
+        admin_tool = tool_name in _ORG_ADMIN_TOOLS
         try:
             access = (
                 await run_in_threadpool(_catalog_access, request)
-                if catalog_read or import_toggle
+                if catalog_read or admin_tool
                 else TENANT_ACCESS
             )
-            if import_toggle:
+            if admin_tool:
                 access.require_org_admin()
             cards_override = (
                 _notes_publication_cards(request) if tool_name in _NOTES_PUBLICATION_NAMES else None

@@ -74,3 +74,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: not obtained (the prompt forbade shell commands, so Codex could not read any file)
+- codex-plan r2: 2 findings
+- codex-plan r2 F1 [blocker] O3 did not exercise git_capabilities as a non-admin => fixed (025d8c0: git_capabilities case added; existing read-tool tests reused)
+- codex-plan r2 F2 [blocker] pytest commands lacked PYTHONPATH=apps/backend => fixed (025d8c0: PYTHONPATH as in the justfile and CI)

@@ -27,10 +27,16 @@ from cfactory import (
 )
 from cfactory.api_deps import action_transport_dep, audit_dep, cards_store_dep
 from cfactory.audit import AuditStore
-from cfactory.auth import KeyStore, keystore_dep, parse_api_keys
+from cfactory.auth import WRITE, KeyStore, keystore_dep, parse_api_keys
+from cfactory.capabilities import capability_matrix
 from cfactory.cards import Card, CardCreate, CardStore
 from cfactory.config import Settings
-from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate, GitRepositoryUpdate
+from cfactory.git_connections import (
+    GitConnectionCreate,
+    GitRepositoryCreate,
+    GitRepositoryUpdate,
+    repository_view,
+)
 from cfactory.models import Stage
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -959,3 +965,84 @@ def test_import_toggle_requires_org_admin_in_grants_mode(board, surface):
         )
     assert updated["import_enabled"] is False
     assert not env.store.repository(repo_id).import_enabled
+
+
+_MCP_GIT_MUTATORS = (
+    "cfactory_set_git_config",
+    "cfactory_verify_git_config",
+    "cfactory_set_git_credential",
+    "cfactory_delete_git_credential",
+    "cfactory_create_git_connection",
+    "cfactory_update_git_connection",
+    "cfactory_delete_git_connection",
+    "cfactory_verify_git_connection",
+    "cfactory_set_git_connection_credential",
+    "cfactory_delete_git_connection_credential",
+    "cfactory_start_git_install",
+    "cfactory_delete_git_install",
+    "cfactory_create_git_repository",
+    "cfactory_update_git_repository",
+    "cfactory_delete_git_repository",
+    "cfactory_set_default_git_repository",
+)
+
+
+@pytest.mark.parametrize("tool_name", _MCP_GIT_MUTATORS)
+def test_mcp_git_mutations_require_org_admin_in_grants_mode(board, tool_name):
+    env = board(f"mcp-git-{tool_name}")
+    denied = _tool_call(env, tool_name.removeprefix("cfactory_"))
+    assert denied.status_code == 200
+    assert denied.json()["error"] == {
+        "code": -32000,
+        "message": "Org admin required",
+        "data": {"status": 403},
+    }
+    assert env.other_requests == []
+
+
+def test_mcp_git_repository_refusals_leave_store_unchanged(board):
+    env = board("mcp-git-unchanged")
+    repo_id = env.repos["editable"]
+    before = [repository_view(repo) for repo in env.store.repositories()]
+    expected_error = {
+        "code": -32000,
+        "message": "Org admin required",
+        "data": {"status": 403},
+    }
+    denied_update = _tool_call(
+        env,
+        "update_git_repository",
+        arguments={"repository_id": repo_id, "aifactory_project_id": "private"},
+    )
+    assert denied_update.status_code == 200
+    assert denied_update.json()["error"] == expected_error
+    assert env.store.repository(repo_id).aifactory_project_id == "editable"
+
+    denied_create = _tool_call(
+        env,
+        "create_git_repository",
+        arguments={
+            "connection_id": env.connection_id,
+            "project": "acme/created-by-member",
+            "aifactory_project_id": "private",
+        },
+    )
+    assert denied_create.status_code == 200
+    assert denied_create.json()["error"] == expected_error
+    assert [repository_view(repo) for repo in env.store.repositories()] == before
+    assert env.other_requests == []
+
+
+def test_mcp_git_capabilities_allowed_for_non_admin_in_grants_mode(board):
+    env = board("mcp-git-capabilities")
+    result = _tool_result(_tool_call(env, "git_capabilities"))
+    assert result == capability_matrix().model_dump()
+    assert env.other_requests == []
+
+
+def test_mcp_org_admin_tools_cover_every_git_write_tool():
+    expected = {
+        name for name, scope in mcp.TOOL_SCOPES.items() if "git" in name and scope == WRITE
+    } - {"cfactory_sync_card_github"}
+    assert expected == mcp._ORG_ADMIN_TOOLS
+    assert frozenset(_MCP_GIT_MUTATORS) == mcp._ORG_ADMIN_TOOLS

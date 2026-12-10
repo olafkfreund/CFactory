@@ -39,19 +39,19 @@ CFactory, branch `fix/627-mcp-repo-admin-check` off `dev`. Item 1 of #627 only; 
 1. `apps/backend/cfactory/mcp.py`: apply the decisions. In `tests/test_card_access.py`, reusing its `board`, `_person`, `_tool_call` and `_tool_result` helpers:
    - parametrized over the 16 tool names: a non-admin person (`_person()` identity, as in `test_import_toggle_requires_org_admin_in_grants_mode`) gets the JSON-RPC error `{"code": -32000, "message": "Org admin required", "data": {"status": 403}}`. Arguments may be minimal; the check runs before dispatch.
    - for `update_git_repository` with `aifactory_project_id` and for `create_git_repository`: the store is unchanged after the refusal.
-   - a non-admin call to `get_git_config` and `list_git_repositories` succeeds.
+   - O3: the existing grants-mode tests already call `get_git_config`, `list_git_connections` and `list_git_repositories` as a non-admin (near lines 852 and 905); reuse them. Add a `git_capabilities` call through `_tool_call` as the default (non-admin) member and assert the result carries the capabilities matrix.
    - `_ORG_ADMIN_TOOLS == {name for name, scope in TOOL_SCOPES.items() if "git" in name and scope == WRITE} - {"cfactory_sync_card_github"}` (adjust the filter only if another WRITE tool has "git" in its name and is not configuration; record that as a deviation).
 
    → verify by:
    ```bash
-   /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/pytest tests/test_card_access.py tests/test_mcp.py -q
+   PYTHONPATH=apps/backend /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/pytest tests/test_card_access.py tests/test_mcp.py -q
    /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/ruff check apps/backend/cfactory/mcp.py tests/test_card_access.py
    /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/ruff format --check apps/backend/cfactory/mcp.py tests/test_card_access.py
    ```
    Red run: the parametrized test before the change → fails for every tool except `update_git_repository` with `import_enabled`.
    Deps: none
    Traps:
-   - Find how the repo runs pytest (rootdir, `pythonpath` in `pyproject.toml`) and run it the same way from the worktree root.
+   - Run pytest from the worktree root with `PYTHONPATH=apps/backend`, as the `justfile` and CI do; without it the shared venv may import another checkout's `cfactory`.
    - Use `/mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin`; the worktree has no venv.
    - Some tools are hidden behind feature switches in `tools/list`; the call path is what matters.
 
@@ -61,7 +61,7 @@ None.
 
 ## Tests
 
-The step's commands, then the whole suite: `/mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/pytest -q`.
+The step's commands, then the whole suite: `PYTHONPATH=apps/backend /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/pytest -q`.
 
 ## Rollback
 

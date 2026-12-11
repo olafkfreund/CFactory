@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 626
 intent: intent/2026-12-11-626-gitlab-subpath-urls.md
 ---
@@ -8,13 +8,15 @@ intent: intent/2026-12-11-626-gitlab-subpath-urls.md
 
 ## Design
 
-- `clone_url` (`git_config.py`, about lines 380-402): for a non-GitHub provider, keep the path of `base_url` with a trailing `/api/v4` (GitLab) removed, using the same rule as `registry_connection_identity` (lines 405-419). Result `https://{netloc}{/mount}/{project}.git`; an empty mount gives today's URL.
-- `GitLabProvider.__post_init__`: normalise `self._base_url = self._base_url.rstrip("/").removesuffix("/api/v4")`. Every request path already starts with `/api/v4`, note links append `/{repo}/-/...`, and the Duo URL appends `/api/v4/...`, so all three become correct with the mount kept.
-- `reconcile.match_repository` (lines 37-55): candidates are the connections whose mount is empty or a path prefix of `repo.namespace` (`namespace.startswith(mount + "/")`). Keep the ones with the longest mount; more than one is `ambiguous`, none is `connect_required`. The repository path is the namespace with that mount and its slash removed; the address checks then run on that path as today. Delete the shortcut comment and the `unsupported_mount_prefix` return.
+- New helper `gitlab_web_root(base_url: str | None) -> str` in `apps/backend/cfactory/git_config.py`: `(base_url or "https://gitlab.com").strip().rstrip("/").removesuffix("/api/v4")`. It is the one place that turns a stored GitLab `base_url` (with or without `/api/v4`, with or without a mount) into the web root with the mount kept.
+- `clone_url` (`git_config.py`, about lines 380-402): for `kind == GITLAB`, `https://{netloc}{/mount}/{project}.git`, where the mount is the path of `gitlab_web_root(base_url)`. Other providers unchanged.
+- `build_provider` (`apps/backend/cfactory/git_providers.py`, about lines 1076-1080): pass `_base_url=gitlab_web_root(base_url)` when `base_url` is set. `apps/backend/runners/github/` is vendored from Factory and drift-checked, so the provider is not edited; every request path there starts with `/api/v4`, note links append `/{repo}/-/...` and the Duo URL appends `/api/v4/...`, so a normalised web root makes all three correct.
+- GitLab OAuth (`apps/backend/cfactory/git_install.py`, `authorize_url` about line 405 and `_gitlab_token_call` about line 606): build from `gitlab_web_root(base_url)` instead of `(base_url or 'https://gitlab.com').rstrip('/')`.
+- Reconciler (`apps/backend/cfactory/reconcile.py`): a private `_match(repo, hosts)` returns `(connection_id, inner_path)` with the case kept, or a reason string. For GitLab, candidates are connections whose mount is empty or a case-insensitive prefix of the namespace followed by `/`; the longest mount wins; two with the same longest mount is `ambiguous`; none is `connect_required`; the inner path is the namespace without the mount and its slash. Other providers keep today's rule, including `unsupported_mount_prefix` for a mounted connection. The address checks run on the inner path. `match_repository` keeps its contract by returning `(connection_id, inner_path.casefold())` from `_match`, so `projects.py` is unchanged. `_link_project` uses `_match` and stores `project=inner_path` (case kept) on a new `GitRepositoryRow`, and the casefolded key for the index.
 
 ## Alternatives rejected
 
-- A new `gitlab_urls()` helper shared by all call sites: the provider package (`runners`) does not import `cfactory`; one `removesuffix` there is smaller than a new dependency between packages.
+- Normalising inside `GitLabProvider`: `runners/github/` is vendored from Factory and the drift check would fail.
 - Storing a separate web root on the connection: a schema change for a value derivable from `base_url`.
 
 ## Risks
@@ -25,6 +27,6 @@ intent: intent/2026-12-11-626-gitlab-subpath-urls.md
 ## Verification
 
 - O1: unit test in `tests/test_tfactory_ingest_git_url.py` for the mounted clone URL, with and without `/api/v4`.
-- O2: unit test in `tests/test_git_providers.py`: a provider built with `https://h/mount/api/v4` and with `https://h/mount` both have `_base_url == "https://h/mount"`; an issue-comment URL has no `/api/v4`.
-- O3: `tests/test_reconcile.py::test_ambiguous_authority_and_unsupported_mount_are_reported` is changed to expect the mounted connection and the inner path; one new case for two mounts of different length.
+- O2: tests in `tests/test_git_providers.py`: `build_provider` for GitLab with `https://h/mount/api/v4` and `https://h/mount` gives `_base_url == "https://h/mount"`; a request through an `httpx.MockTransport` hits `/mount/api/v4/projects/...` once; a parsed note URL has `/mount` once and no `/api/v4`. A test in `tests/test_git_install.py` for the mounted OAuth authorize and token URLs.
+- O3: `tests/test_reconcile.py`: the mounted repository links to the mounted connection and the stored row's `project` is the inner path; a second reconcile adds no duplicate; two mounts of different length pick the longest; a mixed-case mount matches.
 - O4: the existing GitHub, GHE and GitLab tests in those files pass unchanged.

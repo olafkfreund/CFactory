@@ -8,13 +8,24 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import warnings
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal, Self
+from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, ValidationInfo, field_validator
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic import (
+    AliasChoices,
+    Field,
+    PrivateAttr,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
+from pydantic.fields import FieldInfo
+from pydantic_settings import BaseSettings, NoDecode, PydanticBaseSettingsSource, SettingsConfigDict
 
 from .error_ref import InputRejectedError
 
@@ -26,6 +37,55 @@ logger = logging.getLogger(__name__)
 # CFACTORY_AUDIT_HMAC_SECRET. See check_audit_secret() below (#81).
 DEV_AUDIT_HMAC_SECRET = "dev-insecure-audit-hmac-secret-change-me"  # noqa: S105 — the dev default itself, see above
 
+# The single implicit tenant in local/single-tenant mode (#172).
+DEFAULT_TENANT = "default"
+_GRANTS_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
+_GRANTS_KEY = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+
+
+def _parse_grants_bindings(raw: SecretStr) -> dict[str, tuple[str, SecretStr]] | None:
+    entries = raw.get_secret_value().strip()
+    bindings: dict[str, tuple[str, SecretStr]] = {}
+    if not entries:
+        return bindings
+    for entry in entries.split(","):
+        head, colon, key = entry.partition(":")
+        tenant, equals, org_id = head.partition("=")
+        if not equals:
+            tenant, org_id = DEFAULT_TENANT, tenant
+        tenant, org_id, key = tenant.strip(), org_id.strip(), key.strip()
+        if (
+            not colon
+            or not _GRANTS_ID.fullmatch(tenant)
+            or not _GRANTS_ID.fullmatch(org_id)
+            or not _GRANTS_KEY.fullmatch(key)
+            or tenant in bindings
+        ):
+            return None
+        bindings[tenant] = (org_id, SecretStr(key))
+    return bindings
+
+
+@lru_cache(maxsize=1024)
+def warn_unbound_grants_tenant(tenant: str) -> None:
+    logger.warning("Project authorization has no grants binding for tenant %r", tenant)
+
+
+class _ServiceReadExcludedSource(PydanticBaseSettingsSource):
+    def __init__(self, source: PydanticBaseSettingsSource) -> None:
+        super().__init__(source.settings_cls)
+        self.source = source
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        return self.source.get_field_value(field, field_name)
+
+    def __call__(self) -> dict[str, Any]:
+        values = self.source()
+        values.pop("aifactory_grants_url", None)
+        values.pop("aifactory_grants", None)
+        values.pop("aifactory_registry", None)
+        return values
+
 
 class Settings(BaseSettings):
     """Deployment configuration, including every secret the cockpit holds.
@@ -36,7 +96,7 @@ class Settings(BaseSettings):
     in the traceback frame of anything that reads configuration, which put nine
     live secrets one unhandled exception away from the log sink.
 
-    ``repr=False`` rather than ``SecretStr`` here, deliberately. Settings values
+    Most credentials use ``repr=False`` rather than ``SecretStr``. These values
     are interpolated directly — ``f"Bearer {token}"`` (from ``token_for``) in
     :mod:`cfactory.actions` and :mod:`cfactory.upstream_ws` — and under
     ``SecretStr`` that line still compiles while silently sending
@@ -44,13 +104,30 @@ class Settings(BaseSettings):
     is a broken auth path, not a secure one. ``repr=False`` loses nothing that
     ``SecretStr`` would gain, because no Settings instance is ever
     ``model_dump()``-ed. Request models, whose secret is read at exactly one call
-    site where a miss fails loudly, use ``SecretStr`` instead — see
-    :class:`cfactory.routes_git_config.GitCredentialUpdate`.
+    site where a miss fails loudly, use ``SecretStr`` — see
+    :class:`cfactory.routes_git_config.GitCredentialUpdate`. Grants bindings also
+    use ``SecretStr`` so parsed keys stay masked until the grants client sends them.
     """
 
     model_config = SettingsConfigDict(
         env_prefix="CFACTORY_", env_file=".env", extra="ignore", populate_by_name=True
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],  # noqa: ARG003 — BaseSettings hook signature
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (
+            init_settings,
+            env_settings,
+            _ServiceReadExcludedSource(dotenv_settings),
+            _ServiceReadExcludedSource(file_secret_settings),
+        )
 
     # Server
     backend_port: int = 3111
@@ -99,6 +176,12 @@ class Settings(BaseSettings):
     aifactory_org_tokens: str | None = Field(default=None, repr=False)
     pfactory_org_tokens: str | None = Field(default=None, repr=False)
     tfactory_org_tokens: str | None = Field(default=None, repr=False)
+
+    aifactory_grants: SecretStr = Field(default=SecretStr(""), repr=False, frozen=True)
+    aifactory_registry: SecretStr = Field(default=SecretStr(""), repr=False, frozen=True)
+    aifactory_grants_url: str = Field(default="", frozen=True)
+    _grants_bindings: dict[str, tuple[str, SecretStr]] = PrivateAttr(default_factory=dict)
+    _registry_bindings: dict[str, tuple[str, SecretStr]] = PrivateAttr(default_factory=dict)
 
     # ── DEPRECATED: a one-release SEED, not configuration (RFC-0020 §3.3) ────
     # AIFactory project a dispatched planning card is built in (RFC-0019 §3.2).
@@ -512,6 +595,67 @@ class Settings(BaseSettings):
     # duplicate or dangling entry is reported whatever is listed here.
     audit_acknowledged_forks: str = ""
 
+    @model_validator(mode="after")
+    def _validate_grants_config(self) -> Self:
+        bindings = _parse_grants_bindings(self.aifactory_grants)
+        if bindings is None:
+            raise RuntimeError(
+                "Invalid CFACTORY_AIFACTORY_GRANTS binding. "
+                "Use comma-separated tenant=org_id:key entries with unique tenants."
+            )
+        self._grants_bindings = bindings
+        registry = _parse_grants_bindings(self.aifactory_registry)
+        if registry is None:
+            raise RuntimeError(
+                "Invalid CFACTORY_AIFACTORY_REGISTRY binding. "
+                "Use comma-separated tenant=org_id:key entries with unique tenants."
+            )
+        self._registry_bindings = registry
+        if bindings or registry:
+            self._validate_grants_url()
+        if self.oidc_issuer:
+            if bindings:
+                from .auth import COCKPIT, parse_api_keys  # noqa: PLC0415 — auth imports Settings
+
+                if not any(COCKPIT in scopes for scopes in parse_api_keys(self.api_keys).values()):
+                    raise RuntimeError(
+                        "OIDC grants require a CFACTORY_API_KEYS entry with the cockpit scope"
+                    )
+            if DEFAULT_TENANT not in bindings:
+                warn_unbound_grants_tenant(DEFAULT_TENANT)
+        return self
+
+    def _validate_grants_url(self) -> None:
+        url = self.aifactory_grants_url
+        try:
+            parsed = urlsplit(url)
+            valid = (
+                parsed.scheme in {"http", "https"}
+                and bool(parsed.hostname)
+                and parsed.username is None
+                and not parsed.query
+                and not parsed.fragment
+                and not any(c.isspace() or not c.isprintable() or c == "\\" for c in url)
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise RuntimeError(
+                "CFACTORY_AIFACTORY_GRANTS_URL must be an HTTP(S) base URL "
+                "when grants or registry bindings are configured"
+            )
+
+    def grants_binding(self, tenant: str) -> tuple[str, SecretStr] | None:
+        """Return the AIFactory org and grants key bound to this tenant."""
+        return self._grants_bindings.get(tenant)
+
+    def registry_binding(self, tenant: str) -> tuple[str, SecretStr] | None:
+        return self._registry_bindings.get(tenant)
+
+    @property
+    def registry_tenants(self) -> tuple[str, ...]:
+        return tuple(self._registry_bindings)
+
     def token_for(self, service: str) -> str | None:
         """Bearer token for ``service``: its own key, else the shared upstream one."""
         own = {
@@ -564,12 +708,6 @@ class Settings(BaseSettings):
             "aifactory": to_ws(self.aifactory_api_url),
             "tfactory": to_ws(self.tfactory_api_url),
         }
-
-
-# The single implicit tenant in local/single-tenant mode (#172). Existing rows
-# are backfilled to this value, and writers without a request context (poll
-# loops, WS subscribers) stamp it.
-DEFAULT_TENANT = "default"
 
 
 def resolve_tenant(x_tenant_id: str | None = None, settings: Settings | None = None) -> str:

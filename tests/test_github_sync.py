@@ -28,6 +28,7 @@ Contract points covered:
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -86,6 +87,8 @@ class FakeGitHub:
                 self.gets.append(request)
             if self.status_code != 200:
                 return httpx.Response(self.status_code, json={"message": "boom"})
+            if request.method == "GET" and request.url.path.endswith("/issues"):
+                return httpx.Response(200, json=[])
             return httpx.Response(200, json=self.issue)
 
         return httpx.MockTransport(handler)
@@ -337,12 +340,18 @@ def test_a_recovered_sync_clears_the_error(cards, ctx):
     broken = FakeGitHub(status_code=500)
     card = _make(cards, ctx, broken, status="ready")
     assert card.github_sync_error
+    cards.update(
+        card.card_key, {"issue_create_started_at": datetime.now(UTC) - timedelta(seconds=121)}
+    )
 
     healthy = FakeGitHub()
     result = card_ops.sync_card_github(cards, ctx, card.card_key, transport=healthy.transport())
 
     assert result["card"]["github_sync_error"] is None
     assert result["card"]["issue_ref"] == f"{_REPO}#42"
+    assert len(healthy.posts) == 1
+    assert [request.url.params["state"] for request in healthy.gets] == ["all"]
+    assert broken.posts[0].content != healthy.posts[0].content
 
 
 # ── both surfaces (RFC-0019 §3.3 — the parity law) ───────────────────────────

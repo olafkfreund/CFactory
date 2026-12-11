@@ -23,10 +23,13 @@ from __future__ import annotations
 
 import copy
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Literal, cast
+from hashlib import sha256
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints
 from sqlalchemy import DateTime, Index, Integer, Select, String, Text, func, or_, select, update
@@ -99,11 +102,15 @@ from .git_install import (
 )
 from .notes_publication_store import NotesPublicationStore
 
+if TYPE_CHECKING:
+    from .registry import RegistryProject
+
 logger = logging.getLogger(__name__)
 
 
 # The board columns. A card moves between these; there is no other status space.
 CardStatus = Literal["backlog", "ready", "in_progress", "blocked", "done"]
+IssueState = Literal["closed", "open"]
 # RFC-0011 difficulty tiers, reused verbatim so a card can be dispatched to the
 # intake path that already understands them.
 CardTier = Literal["low", "medium", "hard"]
@@ -128,6 +135,7 @@ Criterion = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1
 
 # Auto-assigned key prefix when the caller doesn't supply one (see ``create``).
 _KEY_PREFIX = "FCT-"
+_ISSUE_CREATE_TARGET_LIMIT = 512
 
 # The actor recorded when a credential is read by a path with no human behind it
 # — the card-write sync hook and the background import. Honest rather than
@@ -225,6 +233,7 @@ class CardRow(Base):
     # card pointing at a repository that is gone falls back to the default (see
     # ``resolve_repository``).
     repository_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     # Mirrored FROM GitHub, never pushed to it: GitHub is the record of truth for
     # these (see cfactory.github_sync — GitHub wins on conflict).
@@ -234,6 +243,14 @@ class CardRow(Base):
     # the card here rather than raising: the board stays up and stays truthful
     # about the fact that it may now be stale.
     github_sync_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+    issue_state_wanted: Mapped[IssueState | None] = mapped_column(String(8), nullable=True)
+    issue_state_rev: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    issue_create_attempt: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    issue_create_target: Mapped[str | None] = mapped_column(
+        String(_ISSUE_CREATE_TARGET_LIMIT), nullable=True
+    )
+    issue_create_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     # ── Issue comments (Factory#375) ─────────────────────────────────────────
     # When this card's comment thread was last read IN FULL and successfully.
@@ -263,6 +280,7 @@ class CardRow(Base):
 
     __table_args__ = (
         Index("ix_cards_tenant_id_card_key", "tenant_id", "card_key", unique=True),
+        Index("ix_cards_tenant_id_project_id", "tenant_id", "project_id"),
         # Import idempotency, enforced by the DATABASE rather than by an
         # application-level "does this exist?" check (RFC-0020 §3.6). The check
         # loses a race between two concurrent polls; the constraint does not.
@@ -361,6 +379,7 @@ class Card(BaseModel):
     # Which repository this card targets, or NULL for the tenant's default
     # (RFC-0020 §3.3, phase 8).
     repository_id: int | None = None
+    project_id: str | None = None
     issue_state: str | None
     labels: list[str]
     github_sync_error: str | None
@@ -391,10 +410,47 @@ class Card(BaseModel):
 
     # Not a field, so the wire schema is unchanged. ``CardStore._card`` sets it.
     _kind: str = PrivateAttr(default="work")
+    _issue_intent: tuple[IssueState | None, int] = PrivateAttr(default=(None, 0))
+    _issue_create_attempt: str | None = PrivateAttr(default=None)
+    _issue_create_target: str | None = PrivateAttr(default=None)
+    _issue_create_started_at: datetime | None = PrivateAttr(default=None)
 
     @property
     def is_investigation(self) -> bool:
         return self._kind == "investigation"
+
+    @property
+    def issue_intent(self) -> tuple[IssueState | None, int]:
+        return self._issue_intent
+
+    @property
+    def issue_create_attempt(self) -> str | None:
+        return self._issue_create_attempt
+
+    @property
+    def issue_create_target(self) -> str | None:
+        return self._issue_create_target
+
+    @property
+    def issue_create_started_at(self) -> datetime | None:
+        return self._issue_create_started_at
+
+
+class IssueCreateTarget(BaseModel):
+    connection_id: int | None
+    repository_id: int | None
+    project: str = Field(min_length=1, max_length=256)
+    host_fingerprint: str
+
+    @classmethod
+    def from_target(cls, target: GitTarget, project: str) -> IssueCreateTarget:
+        side = target.work_item_side
+        return cls(
+            connection_id=side.connection_id or side.credential_connection_id,
+            repository_id=side.repository_id,
+            project=project,
+            host_fingerprint=sha256(f"{side.provider}\n{side.base_url}".encode()).hexdigest(),
+        )
 
 
 class CardCreate(BaseModel):
@@ -637,6 +693,11 @@ class DuplicateIssueRefError(Exception):
 _LATE_COLUMNS = {
     "issue_ref": "",
     "issue_state": "",
+    "issue_state_wanted": "",
+    "issue_state_rev": "NOT NULL DEFAULT '0'",
+    "issue_create_attempt": "",
+    "issue_create_target": "",
+    "issue_create_started_at": "",
     "labels": "NOT NULL DEFAULT '[]'",
     "github_sync_error": "",
     "stage_runs": "NOT NULL DEFAULT '{}'",
@@ -645,6 +706,7 @@ _LATE_COLUMNS = {
     # Phase 8: which repository this card targets. NULL = the tenant default, so
     # every existing card keeps behaving exactly as it did.
     "repository_id": "",
+    "project_id": "",
     # Factory#375: when this card's comment thread was last read in full. NULL on
     # every existing card, which is exactly what it means — never read — so the
     # next poll backfills rather than claiming an empty thread is complete.
@@ -658,7 +720,12 @@ _LATE_COLUMNS = {
 # table, so ``create_all`` will not add it and every config read would fail.
 _LATE_CONFIG_COLUMNS = {"credential_rejected": ""}
 _LATE_CONNECTION_COLUMNS = {"work_item_connection_id": ""}
-_LATE_REPOSITORY_COLUMNS = {"work_item_project": "", "investigate_test_command": ""}
+_LATE_REPOSITORY_COLUMNS = {
+    "work_item_project": "",
+    "investigate_test_command": "",
+    "import_enabled": "NOT NULL DEFAULT TRUE",
+    "source": "NOT NULL DEFAULT 'manual'",
+}
 
 # And for ``card_import_state``, which #374 gives the poll lease. A board created
 # by §3.6 already HAS the table, so ``create_all`` will not add the column and
@@ -681,6 +748,7 @@ _DROPPED_INDEXES = ("ix_tenant_git_credential_tenant",)
 # create_all — without it two concurrent polls duplicate every card.
 _LATE_INDEXES = (
     "CREATE INDEX IF NOT EXISTS ix_cards_issue_ref ON cards (issue_ref)",
+    "CREATE INDEX IF NOT EXISTS ix_cards_tenant_id_project_id ON cards (tenant_id, project_id)",
     "CREATE UNIQUE INDEX IF NOT EXISTS ix_cards_tenant_id_issue_ref"
     " ON cards (tenant_id, issue_ref)",
     # Phase 8's replacement for the per-tenant credential index, on a table that
@@ -771,6 +839,8 @@ class CardStore:
         self._engine = make_engine(url)
         self._session = sessionmaker(self._engine, expire_on_commit=False)
         self._tenant: str | None = None  # None = unscoped (single-tenant mode)
+        self._git_target_check: Callable[[Card, GitTarget | None], None] | None = None
+        self._card_write_check: Callable[[Card], None] | None = None
         self._url = url
         self._audit: AuditStore | None = None
         if create:
@@ -826,6 +896,10 @@ class CardStore:
         """The one place a row becomes a :class:`Card`, so ``_kind`` is always set."""
         card = Card.model_validate(row)
         card._kind = row.kind
+        card._issue_intent = (row.issue_state_wanted, row.issue_state_rev)
+        card._issue_create_attempt = row.issue_create_attempt
+        card._issue_create_target = row.issue_create_target
+        card._issue_create_started_at = _as_utc(row.issue_create_started_at)
         return card
 
     def list(
@@ -882,7 +956,7 @@ class CardStore:
             row = session.scalars(stmt).first()
             return self._card(row) if row is not None else None
 
-    def create(self, data: CardCreate) -> Card:
+    def create(self, data: CardCreate, *, project_id: str | None = None) -> Card:
         """Insert a card, assigning a key when the caller omitted one.
 
         Raises :class:`DuplicateCardKeyError` if the tenant already holds that key —
@@ -897,7 +971,7 @@ class CardStore:
             with self._session.begin() as session:
                 if not fields.get("card_key"):
                     fields["card_key"] = self._next_card_key(session)
-                row = CardRow(**fields, tenant_id=tenant)
+                row = CardRow(**fields, tenant_id=tenant, project_id=project_id)
                 session.add(row)
                 session.flush()
                 return self._card(row)
@@ -928,7 +1002,141 @@ class CardStore:
                 highest = max(highest, int(suffix))
         return f"{_KEY_PREFIX}{highest + 1}"
 
-    def update(self, card_key: str, changes: dict[str, object]) -> Card | None:
+    def _lock_card(self, session: Session, card_key: str) -> None:
+        lock = update(CardRow).where(CardRow.card_key == card_key, CardRow.deleted_at.is_(None))
+        if self._tenant is not None:
+            lock = lock.where(CardRow.tenant_id == self._tenant)
+        session.execute(
+            lock.values(updated_at=CardRow.updated_at).execution_options(synchronize_session=False)
+        )
+
+    @staticmethod
+    def _snapshot_matches(row: CardRow, card: Card) -> bool:
+        return row.tenant_id == card.tenant_id and _as_utc(row.updated_at) == _as_utc(
+            card.updated_at
+        )
+
+    def pending_issue_states(self) -> Sequence[Card]:
+        stmt = self._select().where(CardRow.issue_state_wanted.is_not(None))
+        with self._session() as session:
+            return [self._card(row) for row in session.scalars(stmt)]
+
+    def issue_state_snapshot(self, card_key: str) -> Card | None:
+        with self._session.begin() as session:
+            self._lock_card(session, card_key)
+            row = self._get_row(session, card_key)
+            if row is None:
+                return None
+            card = self._card(row)
+            if self._card_write_check is not None:
+                self._card_write_check(card)
+            return card
+
+    def finish_issue_state(self, card: Card, error: str | None) -> None:
+        wanted, revision = card.issue_intent
+        store = self.scoped(card.tenant_id)
+        with store._session.begin() as session:
+            store._lock_card(session, card.card_key)
+            row = store._get_row(session, card.card_key)
+            if row is None or (row.issue_state_wanted, row.issue_state_rev) != (wanted, revision):
+                return
+            row.github_sync_error = error
+            if error is None:
+                row.issue_state = wanted
+                row.issue_state_wanted = None
+            row.updated_at = _now()
+
+    def update_issue_mirror(
+        self, card: Card, changes: dict[str, object], *, expected: Card | None = None
+    ) -> Card | None:
+        def prepare(current: Card) -> None:
+            if current.issue_intent[0] is not None or current.issue_intent != card.issue_intent:
+                changes.pop("status", None)
+                changes.pop("github_sync_error", None)
+            if current.issue_intent != card.issue_intent:
+                changes.pop("issue_state", None)
+
+        return self.update(card.card_key, changes, expected=expected, prepare=prepare)
+
+    def reserve_issue_create(
+        self, card_key: str, pin: Callable[[Card], IssueCreateTarget | None]
+    ) -> tuple[Card, str | None, bool] | None:
+        """Reserve the sole POST under the row lock, committing before the caller sends it."""
+        with self._session.begin() as session:
+            self._lock_card(session, card_key)
+            row = self._get_row(session, card_key)
+            if row is None:
+                return None
+            card = self._card(row)
+            if self._card_write_check is not None:
+                self._card_write_check(card)
+            if row.issue_ref is not None or row.issue_create_attempt is not None:
+                return card, row.issue_create_target, False
+            target = pin(card)
+            if target is None:
+                return card, None, False
+            encoded = target.model_dump_json()
+            if len(encoded) > _ISSUE_CREATE_TARGET_LIMIT:
+                raise GitConfigError("issue create target exceeds the storage limit")
+            row.issue_create_attempt = str(uuid4())
+            row.issue_create_target = encoded
+            row.issue_create_started_at = row.updated_at = _now()
+            return self._card(row), encoded, True
+
+    def has_issue_create_attempt(self, attempts: set[str]) -> bool:
+        stmt = (
+            self._select()
+            .with_only_columns(CardRow.id)
+            .where(
+                CardRow.tenant_id == self.tenant,
+                CardRow.issue_ref.is_(None),
+                CardRow.issue_create_attempt.in_(attempts),
+            )
+            .limit(1)
+        )
+        with self._session() as session:
+            return session.scalar(stmt) is not None
+
+    def retry_issue_create(self, card: Card) -> Card | None:
+        """Reserve a new POST only if the attempt just searched is still pending."""
+        attempt = str(uuid4())
+        updated = self.finish_issue_create(
+            card, {"issue_create_attempt": attempt, "issue_create_started_at": _now()}
+        )
+        return updated if updated is not None and updated.issue_create_attempt == attempt else None
+
+    def finish_issue_create(
+        self, card: Card, changes: dict[str, object], *, clear: bool = False
+    ) -> Card | None:
+        """Settle only this attempt. A second delivery may have settled it already."""
+        try:
+            with self._session.begin() as session:
+                self._lock_card(session, card.card_key)
+                row = self._get_row(session, card.card_key)
+                if row is None:
+                    return None
+                if self._card_write_check is not None and row.project_id != card.project_id:
+                    return self._card(row)
+                if row.issue_create_attempt == card.issue_create_attempt and row.issue_ref is None:
+                    for field, value in changes.items():
+                        setattr(row, field, value)
+                    if clear or row.issue_ref is not None:
+                        row.issue_create_attempt = row.issue_create_target = None
+                        row.issue_create_started_at = None
+                    row.updated_at = _now()
+                session.flush()
+                return self._card(row)
+        except IntegrityError as exc:
+            raise DuplicateIssueRefError(changes.get("issue_ref")) from exc
+
+    def update(
+        self,
+        card_key: str,
+        changes: dict[str, object],
+        *,
+        expected: Card | None = None,
+        prepare: Callable[[Card], None] | None = None,
+    ) -> Card | None:
         """Apply a partial update. Returns None when no card matches (in scope).
 
         ``changes`` is the PATCH body with unset fields excluded, so an absent
@@ -937,12 +1145,25 @@ class CardStore:
         Raises :class:`DuplicateIssueRefError` when the update would point a
         second card at an issue this tenant already has one for — the same
         unique index the import relies on, which a PATCH can now also hit.
+        `prepare` validates or completes the changes against the locked card.
         """
         try:
             with self._session.begin() as session:
+                if (
+                    expected is not None
+                    or self._card_write_check is not None
+                    or prepare is not None
+                ):
+                    self._lock_card(session, card_key)
                 row = self._get_row(session, card_key)
-                if row is None:
+                if row is None or (
+                    expected is not None and not self._snapshot_matches(row, expected)
+                ):
                     return None
+                if self._card_write_check is not None:
+                    self._card_write_check(self._card(row))
+                if prepare is not None:
+                    prepare(self._card(row))
                 for field, value in changes.items():
                     setattr(row, field, value)
                 row.updated_at = _now()
@@ -950,6 +1171,43 @@ class CardStore:
                 return self._card(row)
         except IntegrityError as exc:
             raise DuplicateIssueRefError(changes.get("issue_ref")) from exc
+
+    def update_stage_runs(
+        self,
+        card_key: str,
+        mutate: Callable[[dict[str, Any]], tuple[dict[str, Any], dict[str, Any]] | None],
+        *,
+        on_update: Callable[[Session, Card], None] | None = None,
+    ) -> Card | None:
+        """One locked read-merge-write of ``stage_runs`` (#584).
+
+        Takes the row lock first (a no-op UPDATE, as :meth:`locked_investigation`),
+        re-reads the row and hands ``mutate`` a copy of its CURRENT ``stage_runs``,
+        so two stage writers cannot overwrite each other from stale cards.
+        ``mutate`` returns ``None`` for "write nothing" or ``(runs, card_fields)``.
+        Returns the card as stored afterwards, or ``None`` when no card matches.
+        ``mutate`` must not call the store: this transaction holds the lock.
+        ``on_update`` runs in the same transaction, only when the card was changed.
+        """
+        with self._session.begin() as session:
+            self._lock_card(session, card_key)
+            row = self._get_row(session, card_key)
+            if row is None:
+                return None
+            if self._card_write_check is not None:
+                self._card_write_check(self._card(row))
+            result = mutate(copy.deepcopy(dict(row.stage_runs or {})))
+            if result is not None:
+                runs, card_fields = result
+                row.stage_runs = runs  # a NEW dict: in-place JSON edits do not persist
+                for field, value in card_fields.items():
+                    setattr(row, field, value)
+                row.updated_at = _now()
+                session.flush()
+            card = self._card(row)
+            if result is not None and on_update is not None:
+                on_update(session, card)
+            return card
 
     # ── Investigation cards (#561) ───────────────────────────────────────────
 
@@ -970,6 +1228,7 @@ class CardStore:
                 description=description,
                 status="backlog",
                 repository_id=repository_id,
+                project_id=binding.get("aifactory_project_id"),
                 kind="investigation",
                 stage_runs={
                     "investigate": {
@@ -1029,7 +1288,7 @@ class CardStore:
         row.updated_at = _now()
         session.add(row)
 
-    def delete(self, card_key: str) -> bool:
+    def delete(self, card_key: str, *, expected: Card | None = None) -> bool:
         """Take a card off the board. True if one was deleted, False if none matched.
 
         A **soft** delete (RFC-0020 §3.6): the row is tombstoned, not removed.
@@ -1041,8 +1300,10 @@ class CardStore:
         record of truth".
         """
         with self._session.begin() as session:
+            if expected is not None:
+                self._lock_card(session, card_key)
             row = self._get_row(session, card_key)
-            if row is None:
+            if row is None or (expected is not None and not self._snapshot_matches(row, expected)):
                 return False
             row.deleted_at = _now()
             return True
@@ -1090,7 +1351,12 @@ class CardStore:
             return [CardComment.model_validate(row) for row in session.scalars(stmt)]
 
     def store_comments(
-        self, card_key: str, comments: Sequence[CardComment], *, synced_at: datetime
+        self,
+        card_key: str,
+        comments: Sequence[CardComment],
+        *,
+        synced_at: datetime,
+        expected: Card | None = None,
     ) -> int:
         """Upsert a card's comments and mark the thread complete as of ``synced_at``.
 
@@ -1111,6 +1377,11 @@ class CardStore:
         """
         tenant = self._tenant or DEFAULT_TENANT
         with self._session.begin() as session:
+            if expected is not None:
+                self._lock_card(session, card_key)
+                card_row = self._get_row(session, card_key)
+                if card_row is None or not self._snapshot_matches(card_row, expected):
+                    return 0
             existing = {
                 row.comment_id: row
                 for row in session.scalars(
@@ -1491,6 +1762,22 @@ class CardStore:
         with self._session() as session:
             return list(session.scalars(stmt.order_by(GitRepositoryRow.id.asc())))
 
+    def apply_registry(
+        self, projects: Sequence[RegistryProject], tenant: str | None = None
+    ) -> None:
+        """Reconcile a registry snapshot under the repository writers' connection locks."""
+        from .reconcile import reconcile_registry  # noqa: PLC0415
+
+        tenant = self.tenant if tenant is None else tenant
+        store = self.scoped(tenant)
+        with store._session.begin() as session:
+            connections = select(GitConnectionRow).where(GitConnectionRow.tenant_id == tenant)
+            ids = list(session.scalars(connections.with_only_columns(GitConnectionRow.id)))
+            if ids:
+                store._lock_connections(session, ids)
+                locked = list(session.scalars(connections.where(GitConnectionRow.id.in_(ids))))
+                reconcile_registry(session, tenant, projects, locked)
+
     def repository(self, repository_id: int) -> GitRepositoryRow:
         """One of this tenant's repositories, or raise :class:`GitResourceNotFoundError`."""
         stmt = select(GitRepositoryRow).where(
@@ -1725,9 +2012,32 @@ class CardStore:
         settings = settings or get_settings()
         resolved = self.resolve_repository(repository_id=repository_id, project=project)
         if resolved is None:
-            return target_from_settings(
-                settings, self.tenant, self._tenant_credential(settings, actor=actor, audit=audit)
+            return self._environment_git_target(
+                settings, self._tenant_credential_connection_id(), actor=actor, audit=audit
             )
+        return self._repository_git_target(resolved, settings, actor=actor, audit=audit)
+
+    def _environment_git_target(
+        self, settings: Settings, connection_id: int | None, *, actor: str, audit: AuditStore | None
+    ) -> GitTarget:
+        credential = (
+            self.connection_credential(connection_id, settings, actor=actor, audit=audit)
+            if connection_id is not None
+            else env_credential(provider_token(settings))
+        )
+        return replace(
+            target_from_settings(settings, self.tenant, credential),
+            credential_connection_id=connection_id,
+        )
+
+    def _repository_git_target(
+        self,
+        resolved: ResolvedRepository,
+        settings: Settings,
+        *,
+        actor: str,
+        audit: AuditStore | None,
+    ) -> GitTarget:
         credential = self.connection_credential(
             resolved.connection.id, settings, actor=actor, audit=audit
         )
@@ -1735,6 +2045,36 @@ class CardStore:
         if resolved.connection.work_item_connection_id is not None:
             work_item = self._work_item_side(resolved, settings, actor=actor, audit=audit)
         return target_from_repository(resolved, settings, credential, work_item)
+
+    def git_target_for_issue_create(
+        self,
+        card: Card,
+        pinned: IssueCreateTarget,
+        settings: Settings | None = None,
+        *,
+        actor: str = SYSTEM_ACTOR,
+        audit: AuditStore | None = None,
+    ) -> GitTarget:
+        settings = settings or get_settings()
+        if pinned.repository_id is None:
+            if pinned.connection_id is not None:
+                self.connection(pinned.connection_id)
+            target = self._environment_git_target(
+                settings, pinned.connection_id, actor=actor, audit=audit
+            )
+            target = replace(target, project=pinned.project, import_project=pinned.project)
+        else:
+            repository = self.repository(pinned.repository_id)
+            connection = self.connection(repository.connection_id)
+            target = self._repository_git_target(
+                ResolvedRepository(connection, repository), settings, actor=actor, audit=audit
+            )
+        side = target.work_item_side
+        if side.project is None or IssueCreateTarget.from_target(target, side.project) != pinned:
+            raise GitConfigError("issue create target changed")
+        if self._git_target_check is not None:
+            self._git_target_check(card, target)
+        return target
 
     def _work_item_side(
         self,
@@ -1775,13 +2115,50 @@ class CardStore:
         two different providers, and a card that names nothing behaves exactly as
         it did before this phase.
         """
-        return self.git_target_for(
-            settings,
-            repository_id=card.repository_id,
-            project=_issue_project(card.issue_ref),
-            actor=actor,
-            audit=audit,
-        )
+        try:
+            target = self.git_target_for(
+                settings,
+                repository_id=card.repository_id,
+                project=_issue_project(card.issue_ref),
+                actor=actor,
+                audit=audit,
+            )
+        except GitResourceNotFoundError:
+            if self._git_target_check is not None:
+                self._git_target_check(card, None)
+            raise
+        if self._git_target_check is not None:
+            self._git_target_check(card, target)
+        return target
+
+    def with_git_target_check(
+        self, check: Callable[[Card, GitTarget | None], None], write_check: Callable[[Card], None]
+    ) -> CardStore:
+        view = copy.copy(self)
+        view._git_target_check = check
+        view._card_write_check = write_check
+        return view
+
+    def repository_id_for_card(self, card: Card) -> int | None:
+        """The id of the repository a card resolves to (as :meth:`git_target_for_card`
+        resolves it), or None when the tenant has no repository rows (#584)."""
+        try:
+            resolved = self.resolve_repository(
+                repository_id=card.repository_id, project=_issue_project(card.issue_ref)
+            )
+        except GitResourceNotFoundError:
+            return None
+        return resolved.repository.id if resolved else None
+
+    def project_id_for_card_create(self, data: CardCreate | Card) -> str | None:
+        """Read the card's repository binding without resolving git credentials."""
+        try:
+            resolved = self.resolve_repository(
+                repository_id=data.repository_id, project=_issue_project(data.issue_ref)
+            )
+        except GitResourceNotFoundError:
+            return None
+        return resolved.repository.aifactory_project_id if resolved else None
 
     def seed_git_config_from_env(self, settings: Settings | None = None) -> GitConfig | None:
         """Materialise this tenant's config from the legacy env vars. Once.
@@ -2104,14 +2481,17 @@ class CardStore:
         connection, which for the single-connection deployment every phase-3
         install is means "the tenant's credential", unchanged.
         """
-        resolved = self.default_repository()
-        connection = resolved.connection if resolved is not None else None
-        if connection is None:
-            existing = self.connections()
-            connection = existing[0] if existing else None
-        if connection is None:
+        connection_id = self._tenant_credential_connection_id()
+        if connection_id is None:
             return env_credential(provider_token(settings))
-        return self.connection_credential(connection.id, settings, actor=actor, audit=audit)
+        return self.connection_credential(connection_id, settings, actor=actor, audit=audit)
+
+    def _tenant_credential_connection_id(self) -> int | None:
+        resolved = self.default_repository()
+        if resolved is not None:
+            return resolved.connection.id
+        connections = self.connections()
+        return connections[0].id if connections else None
 
     def _holds_key(self, key_version: str, settings: Settings) -> bool:
         """Whether this process holds the KEK that wraps *key_version*."""

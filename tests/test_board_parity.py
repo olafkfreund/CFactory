@@ -1,9 +1,7 @@
 """Programmatic-equivalence parity check (RFC-0019 Phase 5, §3.3, #302).
 
-The design law: **every board action a human can take has an identical REST +
-MCP equivalent.** This module is the CI check that keeps the law true rather
-than aspirational — it fails when someone adds one surface and forgets the
-other.
+Each board operation has a REST and an MCP entry point unless it requires a
+human confirmation. This check catches drift between the two surfaces.
 
 Parity is asserted at the level of board OPERATIONS, not of names: REST exposes
 one ``PATCH /api/cards/{card_key}`` that covers update, move AND reprioritise,
@@ -40,7 +38,10 @@ from cfactory.mcp import INVESTIGATION_TOOLS, MCP_TOOLS, TOOL_SCOPES
 # the surface grew connections and repositories, and a marker per noun is a marker
 # somebody forgets to add. Any future ``cfactory_*_git_*`` tool is caught.
 BOARD_ROUTE_PREFIXES = ("/api/cards", "/api/tenants", "/api/investigations")
-BOARD_TOOL_MARKERS = ("card", "git_", "investigation", "project")
+BOARD_TOOL_MARKERS = ("card", "git_", "investigation", "project", "issue_state")
+
+# Spec B16 reserves issue state confirmation for a human click.
+HUMAN_CONFIRMATION_ROUTES = {("POST", "/api/cards/{card_key}/actions/issue-state")}
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,12 @@ BOARD_OPERATIONS: tuple[BoardOperation, ...] = (
     # other board capability: an agent deciding whether to trust the backlog needs
     # the same staleness signal the cockpit shows a human.
     BoardOperation("sync_state", "GET", "/api/cards/sync-state", "cfactory_card_sync_state"),
+    BoardOperation(
+        "pending_issue_states",
+        "GET",
+        "/api/tenants/{tenant}/cards/issue-state-pending",
+        "cfactory_list_pending_issue_states",
+    ),
     BoardOperation("delete", "DELETE", "/api/cards/{card_key}", "cfactory_delete_card"),
     # Explicit stage actions (RFC-0020 §3.7, #369). Unlike update/move/reprioritise
     # these are NOT one route behind several tools: each stage is its own route and
@@ -96,6 +103,16 @@ BOARD_OPERATIONS: tuple[BoardOperation, ...] = (
     BoardOperation("code", "POST", "/api/cards/{card_key}/actions/code", "cfactory_code_card"),
     BoardOperation("test", "POST", "/api/cards/{card_key}/actions/test", "cfactory_test_card"),
     BoardOperation("run", "POST", "/api/cards/{card_key}/actions/run", "cfactory_run_card"),
+    # #584: stop one exact stage attempt, and read one by its identity.
+    BoardOperation(
+        "stop", "POST", "/api/cards/{card_key}/actions/stop", "cfactory_stop_card_stage"
+    ),
+    BoardOperation(
+        "stage_run",
+        "GET",
+        "/api/cards/{card_key}/stages/{stage}/runs/{run_id}",
+        "cfactory_get_card_stage_run",
+    ),
     # Tenant git configuration (RFC-0020 §3.3, #363). One route per tool here:
     # reading a configuration, replacing it and proving it reaches its project
     # are three different capabilities, not three ergonomics for one call.
@@ -330,7 +347,7 @@ def _live_mcp_tools() -> set[str]:
 
 def test_every_rest_route_has_an_mcp_twin() -> None:
     claimed = {(op.method, op.path) for op in BOARD_OPERATIONS}
-    live = _live_rest_routes()
+    live = _live_rest_routes() - HUMAN_CONFIRMATION_ROUTES
     assert live == claimed, (
         "board REST/MCP parity broken (RFC-0019 §3.3).\n"
         f"  routes with no operation (add an MCP tool + a map line): {live - claimed}\n"
@@ -346,6 +363,19 @@ def test_every_mcp_tool_has_a_rest_twin() -> None:
         f"  tools with no operation (add a REST route + a map line): {live - claimed}\n"
         f"  operations whose tool no longer exists: {claimed - live}"
     )
+
+
+def test_issue_state_confirmation_has_no_mcp_twin() -> None:
+    expected = {("POST", "/api/cards/{card_key}/actions/issue-state")}
+    assert expected == HUMAN_CONFIRMATION_ROUTES
+    assert _live_rest_routes() >= HUMAN_CONFIRMATION_ROUTES
+    tools = {tool["name"] for tool in MCP_TOOLS}
+    mapped_routes = {
+        (op.method, op.path)
+        for op in BOARD_OPERATIONS + INVESTIGATION_OPERATIONS
+        if op.tool in tools
+    }
+    assert HUMAN_CONFIRMATION_ROUTES.isdisjoint(mapped_routes)
 
 
 def test_scopes_match_the_operation() -> None:
@@ -365,7 +395,9 @@ def test_investigation_parity_when_on(monkeypatch) -> None:
     config.reset_settings()
     try:
         operations = BOARD_OPERATIONS + INVESTIGATION_OPERATIONS
-        assert _live_rest_routes() == {(op.method, op.path) for op in operations}
+        assert _live_rest_routes() - HUMAN_CONFIRMATION_ROUTES == {
+            (op.method, op.path) for op in operations
+        }
         assert _live_mcp_tools() == {op.tool for op in operations}
         assert {op.tool: TOOL_SCOPES[op.tool] for op in INVESTIGATION_OPERATIONS} == {
             op.tool: WRITE if op.mutates else READ for op in INVESTIGATION_OPERATIONS

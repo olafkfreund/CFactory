@@ -372,6 +372,19 @@ describe("stageBlocker (the backend's preconditions, mirrored for the UI)", () =
     expect(stageBlocker(BUILT, "test")).toBeNull();
   });
 
+  it("blocks a stage that is being stopped, and run with it (#584)", () => {
+    const stopping = { ...CARD, stage_runs: { plan: { status: "stopping" as const } } };
+    expect(stageBlocker(stopping, "plan")).toMatch(/being stopped/);
+    expect(stageBlocker(stopping, "code")).toBeNull();
+    expect(stageBlocker(stopping, "run")).toMatch(/being stopped/);
+  });
+
+  it("parses a stopped run with its identity and history (#584)", () => {
+    const run = { status: "stopped", run_id: "r-2", revision: 3, history: [{ run_id: "r-1" }] };
+    const parsed = CardSchema.parse({ ...CARD, stage_runs: { code: run } });
+    expect(parsed.stage_runs.code).toMatchObject(run);
+  });
+
   it("blocks a stage that is already running, and only that stage", () => {
     const planning = { ...CARD, stage_runs: { plan: { status: "dispatched" as const } } };
     expect(stageBlocker(planning, "plan")).toMatch(/already running/);
@@ -457,8 +470,7 @@ describe("stage action buttons", () => {
 
 // A CardPatch must stay assignable from the mutable card fields — a compile-time
 // guard that the client's patch surface tracks the pinned contract.
-const _patch: CardPatch = { status: "blocked", priority: 3, tier: "hard", assignee: null };
-void _patch;
+export const _patch: CardPatch = { status: "blocked", priority: 3, tier: "hard", assignee: null };
 
 // ── Imported issue body + metadata (#213) ───────────────────────────────────
 // A card whose body came from a real issue: markdown with a heading, a task list,

@@ -92,6 +92,8 @@ Revert the merge commit.
 
 ## Review triage
 
+- claude-diff r1: 1 finding
+- claude-diff r1 F1 the unknown-provider assert ended up inside the new GitLab test => fixed (moved back)
 - agy-plan r1: 5 findings
 - agy-plan r1 F1 [blocker] gitlab_provider.py is vendored and drift-checked => fixed (plan: normalise in build_provider)
 - agy-plan r1 F2 [blocker] _link_project stores the mounted namespace => fixed (plan: _match returns the inner path, stored as project)

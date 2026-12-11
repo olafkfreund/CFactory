@@ -208,6 +208,7 @@ def test_an_unknown_provider_is_rejected():
         build_provider(
             _target(Settings(git_provider="bitbucket", git_provider_token=_TEST_TOKEN)), _PROJECT
         )
+    assert "bitbucket" not in SUPPORTED_PROVIDERS
 
 
 def test_gitlab_mounted_base_url_normalises_and_keeps_mount_in_requests_and_notes(monkeypatch):
@@ -272,7 +273,6 @@ def test_gitlab_mounted_base_url_normalises_and_keeps_mount_in_requests_and_note
     assert requests[0].url.raw_path.split(b"?")[0] == b"/mount/api/v4/projects/g%2Fr/issues/7/notes"
     assert len(comments) == 1
     assert comments[0].url == "https://gitlab.test/mount/g/r/-/issues/7#note_42"
-    assert "bitbucket" not in SUPPORTED_PROVIDERS
 
 
 def test_every_selectable_provider_satisfies_the_board_protocol():

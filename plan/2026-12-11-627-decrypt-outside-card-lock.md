@@ -1,0 +1,81 @@
+---
+status: draft
+issue: 627
+spec: spec/2026-12-11-627-decrypt-outside-card-lock.md
+coders:
+  1: agy # owner rule (2026-12-10): Codex and agy implement, Claude manages; Codex has no shell this session
+tiers:
+  1: "heavy — concurrency and authorization path of card writes"
+reviewers:
+  - agy (plan) # agent-team: the step is heavy; Codex, the default plan reviewer, cannot run shell commands this session
+  - claude (diff) # a provider other than the implementer (agy)
+files:
+  - apps/backend/cfactory/card_ops.py
+  - tests/test_card_access.py
+  - tests/test_cards_api.py
+  - plan/2026-12-11-627-decrypt-outside-card-lock.md
+dependencies: []
+---
+
+# Plan: card PATCH resolves its target before taking the card lock
+
+CFactory, branch `fix/627-decrypt-outside-card-lock` off `dev`. Item 2 of #627; item 1 shipped in #632, so the PR says `Closes #627`.
+
+## Decisions carried from the spec
+
+- In `update_card` (`apps/backend/cfactory/card_ops.py`, about lines 464-505), after `store = _checked_git(store, access)`:
+  - `current = store.get(card_key)`; `None` → `raise CardNotFoundError(card_key)`.
+  - `attempt = dict(fields)`; `sync = _prepare_card_patch(store, current, attempt, access, allow_issue_adoption)`.
+  - `updated = store.update(card_key, attempt, expected=current)`.
+  - If `updated is None`: today's code unchanged, `updated = store.update(card_key, fields, prepare=prepare)` with the existing `prepare` closure (which resets `sync`), then `None` → `CardNotFoundError`.
+  - The rest of the function is unchanged; the final `if` reads `fields`: change it to read the fields of the attempt that wrote (`attempt` or `fields`), since `_prepare_card_patch` adds `issue_state_wanted` to the dict it is given.
+- Before coding, read `_adopt_pending_issue` (`card_ops.py`, about line 552). If it writes to the database or calls out, skip the optimistic attempt when `current.issue_create_attempt` is set (go straight to the locked path) and record that under Deviations.
+- `store.get` honours the tenant scope like `update`; check that `_checked_git`'s wrapped store exposes `get` with the same scope (it is a view of the same store).
+- One-line comment above the optimistic attempt: `# #627: target lookups open their own connections; run them before the card lock, fall back to the locked path if the card moved.`
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 No target lookups while the card lock is held, in the normal case | new test test_patch_resolves_target_before_card_lock (retarget and grants sync cases) | pre-merge |
+| O2 A card changed between read and write still patches correctly | new test test_patch_falls_back_to_locked_path_when_card_moved | pre-merge |
+| O3 Authorization and lock rules unchanged | existing tests in tests/test_cards_api.py, tests/test_card_access.py, tests/test_git_multi_connection.py, tests/test_store_concurrency.py | pre-merge |
+
+## Steps
+
+1. Apply the decisions. Tests, reusing the helpers in `tests/test_card_access.py` (`board`, `_person`, grants-mode fixtures) and `tests/test_cards_api.py`:
+   - `test_patch_resolves_target_before_card_lock`: monkeypatch the store class's `update` to set a flag for its duration, and `project_id_for_card_create` and `git_target_for_card` to append the flag to a list; PATCH a card's `repository_id` (retarget) and, in grants mode, PATCH a status that syncs; assert every recorded flag is `False`.
+   - `test_patch_falls_back_to_locked_path_when_card_moved`: monkeypatch `store.get` (or the first `update` call) so the card's `updated_at` is bumped by another write between the read and the optimistic write; assert the PATCH result carries the change and the locked path ran (e.g. `prepare` was passed on the second `update` call).
+   → verify by:
+   ```bash
+   PYTHONPATH=apps/backend /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/pytest tests/test_card_access.py tests/test_cards_api.py tests/test_git_multi_connection.py tests/test_store_concurrency.py tests/test_mcp.py -q
+   /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/ruff check apps/backend/cfactory/card_ops.py tests/test_card_access.py tests/test_cards_api.py
+   /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/ruff format --check apps/backend/cfactory/card_ops.py tests/test_card_access.py tests/test_cards_api.py
+   ```
+   Red run: `test_patch_resolves_target_before_card_lock` before the change fails (lookups record `True`).
+   Deps: none
+   Traps:
+   - Run pytest from the worktree root with `PYTHONPATH=apps/backend`; use `/mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin` (no venv in the worktree).
+   - Keep `_card_write_check` / `_git_target_check` untouched; they still run under the lock inside `update`.
+   - HTTP details stay literal strings (banned-constructs gate).
+   - `tests/test_card_lifecycle_model.py` needs `factory_cli`, which the local venv lacks; it is not in the command above.
+
+## Post-merge
+
+None.
+
+## Tests
+
+The commands under step 1, all green.
+
+## Rollback
+
+Revert the merge commit.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage

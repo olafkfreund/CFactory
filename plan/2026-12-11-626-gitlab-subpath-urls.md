@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 626
 spec: spec/2026-12-11-626-gitlab-subpath-urls.md
 coders:

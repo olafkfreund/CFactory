@@ -44,14 +44,16 @@ CFactory, branch `fix/627-decrypt-outside-card-lock` off `dev`. Item 2 of #627; 
 ## Steps
 
 1. Apply the decisions. Tests, reusing the helpers in `tests/test_card_access.py` (`board`, `_person`, grants-mode fixtures) and `tests/test_cards_api.py`:
-   - `test_patch_resolves_target_before_card_lock`: monkeypatch the store class's `update` to set a flag for its duration, and `project_id_for_card_create` and `git_target_for_card` to append the flag to a list; PATCH a card's `repository_id` (retarget) and, in grants mode, PATCH a status that syncs; assert every recorded flag is `False`.
-   - `test_patch_falls_back_to_locked_path_when_card_moved`: monkeypatch `store.get` (or the first `update` call) so the card's `updated_at` is bumped by another write between the read and the optimistic write; assert the PATCH result carries the change and the locked path ran (e.g. `prepare` was passed on the second `update` call).
+   - `test_patch_resolves_target_before_card_lock`: monkeypatch the store class's `update` to set a flag for its duration, and `project_id_for_card_create` and `git_target_for_card` to append the flag to a list; PATCH a card's `repository_id` (retarget) and, in grants mode, PATCH a status that syncs; assert the recorded list is non-empty, that both lookups fired at least once across the two PATCHes, and that every recorded flag is `False`.
+   - `test_patch_falls_back_to_locked_path_when_card_moved`: monkeypatch `CardStore.update` on the class (grants mode copies the store with `copy.copy`) with a one-shot wrapper that, when `expected is not None`, first makes a concurrent edit to the same card through the real `update` (e.g. its title), then calls the real `update`; assert the returned card carries both the concurrent edit and the PATCH edit, and that a later `update` call received `prepare`. Do not freeze `_now` (the snapshot compares `updated_at`).
    → verify by:
    ```bash
    PYTHONPATH=apps/backend /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/pytest tests/test_card_access.py tests/test_cards_api.py tests/test_git_multi_connection.py tests/test_store_concurrency.py tests/test_mcp.py -q
    /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/ruff check apps/backend/cfactory/card_ops.py tests/test_card_access.py tests/test_cards_api.py
    /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/ruff format --check apps/backend/cfactory/card_ops.py tests/test_card_access.py tests/test_cards_api.py
+   git add -N apps/backend/cfactory/card_ops.py && /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin/python scripts/ratchet_lint.py --tool mypy --base origin/dev --package apps/backend --package scripts
    ```
+   (The ratchet only gates committed files; the manager reruns it after committing.)
    Red run: `test_patch_resolves_target_before_card_lock` before the change fails (lookups record `True`).
    Deps: none
    Traps:
@@ -79,3 +81,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 the lock test passes vacuously if no lookup fires => fixed (plan: assert non-empty and both lookups fired)
+- agy-plan r1 F2 patching store.get also fires on later reads; grants mode copies the store => fixed (plan: one-shot class-level update wrapper)
+- agy-plan r1 F3 verify misses the mypy ratchet => fixed (plan: ratchet_lint --tool mypy)
+- agy-plan r1 F4 updated_at is wall-clock => rejected: existing snapshot contract used by every locked write; the test must not freeze _now (in plan)

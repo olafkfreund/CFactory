@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 627
 intent: intent/2026-12-11-627-decrypt-outside-card-lock.md
 ---

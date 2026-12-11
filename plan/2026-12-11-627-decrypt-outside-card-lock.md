@@ -76,9 +76,15 @@ Revert the merge commit.
 
 ## Deviations
 
-None yet.
+- Step 1: the `# #627` comment is wrapped over two lines (same words) to stay within the 100-character line limit.
 
 ## Evidence
+
+- 1: `PYTHONPATH=apps/backend pytest tests/test_card_access.py tests/test_cards_api.py tests/test_git_multi_connection.py tests/test_store_concurrency.py tests/test_mcp.py -q` → 166 passed; ruff check and format --check → clean; `mypy --strict apps/backend/cfactory/card_ops.py` → no issues
+- 1 red: `PYTHONPATH=apps/backend pytest tests/test_card_access.py tests/test_cards_api.py -q -k "before_card_lock or card_moved"` (before the change) → 2 failed: lookups ran under the lock (assert all(held is False ...)); concurrent title lost ('original' == 'concurrent')
+- O1: `pytest tests/test_card_access.py -q -k before_card_lock` → passed
+- O2: `pytest tests/test_cards_api.py -q -k card_moved` → passed
+- O3: `pytest tests/test_card_access.py tests/test_cards_api.py tests/test_git_multi_connection.py tests/test_store_concurrency.py tests/test_mcp.py -q` → 166 passed
 
 ## Review triage
 

@@ -88,6 +88,10 @@ Revert the merge commit.
 
 ## Review triage
 
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 the fallback test runs only in tenant mode => rejected: grants checks under the lock are unchanged code, covered by the existing grants tests
+- claude-diff r1 F2 the fallback still looks up targets under the lock when writes collide => rejected: by design in the spec (normal case only); stated in the PR
+- claude-diff r1 F3 a failure on the unlocked read is not retried under the lock => rejected: the result equals the caller's PATCH landing just before the concurrent change
 - agy-plan r1: 4 findings
 - agy-plan r1 F1 the lock test passes vacuously if no lookup fires => fixed (plan: assert non-empty and both lookups fired)
 - agy-plan r1 F2 patching store.get also fires on later reads; grants mode copies the store => fixed (plan: one-shot class-level update wrapper)

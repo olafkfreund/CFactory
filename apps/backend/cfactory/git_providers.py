@@ -73,6 +73,7 @@ from .git_config import (
     PROVIDER_DEFAULT_BASE_URL,
     SUPPORTED_PROVIDERS,
     GitTarget,
+    gitlab_web_root,
     provider_token,
 )
 
@@ -1076,7 +1077,7 @@ def build_provider(
     if kind == ProviderType.GITLAB.value:
         kwargs: dict[str, Any] = {"_token": token}
         if base_url:
-            kwargs["_base_url"] = base_url
+            kwargs["_base_url"] = gitlab_web_root(base_url)
         return get_provider(ProviderType.GITLAB, project, **kwargs)
 
     if kind == ProviderType.AZURE_DEVOPS.value:

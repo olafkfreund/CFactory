@@ -211,6 +211,70 @@ def test_an_unknown_provider_is_rejected():
     assert "bitbucket" not in SUPPORTED_PROVIDERS
 
 
+def test_gitlab_mounted_base_url_normalises_and_keeps_mount_in_requests_and_notes(monkeypatch):
+    for raw in ("https://gitlab.test/mount/api/v4", "https://gitlab.test/mount/"):
+        p = build_provider(
+            _target(
+                Settings(
+                    git_provider="gitlab",
+                    git_provider_token=_TEST_TOKEN,
+                    git_provider_url=raw,
+                )
+            ),
+            "g/r",
+        )
+        assert isinstance(p, GitLabProvider)
+        assert p._base_url == "https://gitlab.test/mount"
+
+    default_p = build_provider(
+        _target(Settings(git_provider="gitlab", git_provider_token=_TEST_TOKEN)),
+        "g/r",
+    )
+    assert isinstance(default_p, GitLabProvider)
+    assert default_p._base_url == "https://gitlab.com"
+
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "id": 42,
+                    "body": "looks good",
+                    "author": {"username": "alice"},
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "updated_at": "2026-12-01T00:00:00Z",
+                }
+            ],
+        )
+
+    transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_client",
+        lambda self: httpx.AsyncClient(
+            base_url=self._base_url, headers=self._headers, transport=transport
+        ),
+    )
+    provider = build_provider(
+        _target(
+            Settings(
+                git_provider="gitlab",
+                git_provider_token=_TEST_TOKEN,
+                git_provider_url="https://gitlab.test/mount/api/v4",
+            )
+        ),
+        "g/r",
+    )
+    comments = run_sync(provider.fetch_comments(7))
+    assert len(requests) == 1
+    assert requests[0].url.raw_path.split(b"?")[0] == b"/mount/api/v4/projects/g%2Fr/issues/7/notes"
+    assert len(comments) == 1
+    assert comments[0].url == "https://gitlab.test/mount/g/r/-/issues/7#note_42"
+
+
 def test_every_selectable_provider_satisfies_the_board_protocol():
     """The segregation is checked, not assumed: what the board asks of a provider
     is a subset of what the canonical protocol already promises."""

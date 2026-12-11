@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 
-from .git_config import CODE_PROVIDERS, project_is_addressable, registry_connection_identity
+from .git_config import (
+    CODE_PROVIDERS,
+    GITLAB,
+    project_is_addressable,
+    registry_connection_identity,
+)
 from .git_connections import GitRepositoryRow
 
 if TYPE_CHECKING:
@@ -34,11 +39,30 @@ def connection_index(connections: Sequence[GitConnectionRow]) -> ConnectionIndex
     return hosts
 
 
-def match_repository(repo: RegistryRepository, hosts: ConnectionIndex) -> tuple[int, str] | str:
-    if repo.status != "ok":
-        return repo.status
-    candidates = hosts.get((repo.provider, repo.instance.lower()), ())
-    # shortcut: mounted connections cannot safely build clone and API URLs until #626
+def _select_gitlab_connection(
+    namespace: str, candidates: Sequence[tuple[int, str]]
+) -> tuple[int, str] | str:
+    matching = [
+        (cid, m)
+        for cid, m in candidates
+        if not m or namespace[: len(m) + 1].casefold() == f"{m}/".casefold()
+    ]
+    if not matching:
+        return "connect_required"
+    longest = max(len(m) for _, m in matching)
+    best = [(cid, m) for cid, m in matching if len(m) == longest]
+    if len(best) > 1:
+        return "ambiguous"
+    cid, mount = best[0]
+    return cid, (namespace[len(mount) + 1 :] if mount else namespace)
+
+
+def _select_connection(
+    repo: RegistryRepository, candidates: Sequence[tuple[int, str]]
+) -> tuple[int, str] | str:
+    if repo.provider == GITLAB:
+        return _select_gitlab_connection(repo.namespace, candidates)
+    # shortcut: non-GitLab mounted connections cannot safely build clone and API URLs
     if any(mount and repo.namespace.startswith(f"{mount}/") for _, mount in candidates):
         return "unsupported_mount_prefix"
     roots = [connection_id for connection_id, mount in candidates if not mount]
@@ -46,14 +70,28 @@ def match_repository(repo: RegistryRepository, hosts: ConnectionIndex) -> tuple[
         return "ambiguous"
     if not roots:
         return "connect_required"
-    path = repo.namespace
+    return roots[0], repo.namespace
+
+
+def _match(repo: RegistryRepository, hosts: ConnectionIndex) -> tuple[int, str] | str:
+    if repo.status != "ok":
+        return repo.status
+    selected = _select_connection(repo, hosts.get((repo.provider, repo.instance.lower()), ()))
+    if isinstance(selected, str):
+        return selected
+    cid, path = selected
     if (
         len(path) > _REPOSITORY_PATH_MAX
         or path != path.strip()
         or not project_is_addressable(path, repo.provider)
     ):
         return "invalid_repository_path"
-    return roots[0], path.casefold()
+    return cid, path
+
+
+def match_repository(repo: RegistryRepository, hosts: ConnectionIndex) -> tuple[int, str] | str:
+    m = _match(repo, hosts)
+    return m if isinstance(m, str) else (m[0], m[1].casefold())
 
 
 def repository_index(rows: Iterable[GitRepositoryRow]) -> RepositoryIndex:
@@ -90,15 +128,17 @@ def _link_project(
     repositories: RepositoryIndex,
 ) -> None:
     for repo in project.repositories:
-        match = match_repository(repo, hosts)
+        match = _match(repo, hosts)
         if isinstance(match, str):
             continue
-        row = repositories.get(match)
-        if match not in repositories:
-            row = repositories[match] = GitRepositoryRow(
+        cid, path = match
+        key = cid, path.casefold()
+        row = repositories.get(key)
+        if key not in repositories:
+            row = repositories[key] = GitRepositoryRow(
                 tenant_id=tenant,
-                connection_id=match[0],
-                project=repo.namespace,
+                connection_id=cid,
+                project=path,
                 aifactory_project_id=project.id,
                 import_enabled=False,
                 source="registry",

@@ -238,12 +238,15 @@ def test_registry_refresh_creates_links_and_preserves_manual_and_archived_rows(s
     }
 
 
-def test_ambiguous_authority_and_unsupported_mount_are_reported(store, monkeypatch):
+def test_ambiguous_authority_mounted_gitlab_and_non_gitlab_mount(store, monkeypatch):
     store.create_connection(GitConnectionCreate(provider="github"))
     store.create_connection(
         GitConnectionCreate(provider="github", base_url="https://api.github.com:443")
     )
     store.create_connection(
+        GitConnectionCreate(provider="github", base_url="https://ghe.example.com/ghe-mount/api/v3")
+    )
+    gl_mounted = store.create_connection(
         GitConnectionCreate(
             provider="gitlab", base_url="https://gitlab.example.com:8443/mount/api/v4"
         )
@@ -252,12 +255,18 @@ def test_ambiguous_authority_and_unsupported_mount_are_reported(store, monkeypat
         _project(
             "live",
             _repo("acme/ambiguous"),
+            _repo("ghe-mount/acme/widgets", provider="github", instance="ghe.example.com"),
             _repo("mount/acme/widgets", provider="gitlab", instance="gitlab.example.com:8443"),
             _repo("mountain/acme/widgets", provider="gitlab", instance="gitlab.example.com:8443"),
         ),
     ]
     store.apply_registry(snapshot)
-    assert store.repositories() == []
+    rows = store.repositories()
+    assert len(rows) == 1
+    assert rows[0].connection_id == gl_mounted.id
+    assert rows[0].project == "acme/widgets"
+    store.apply_registry(snapshot)
+    assert len(store.repositories()) == 1
     monkeypatch.setattr(
         routes_projects,
         "get_settings",
@@ -273,11 +282,64 @@ def test_ambiguous_authority_and_unsupported_mount_are_reported(store, monkeypat
     assert view["connect_required"] is True
     assert {r["path"]: r["reason"] for r in view["repository_issues"]} == {
         "acme/ambiguous": "ambiguous",
-        "mount/acme/widgets": "unsupported_mount_prefix",
+        "ghe-mount/acme/widgets": "unsupported_mount_prefix",
         "mountain/acme/widgets": "connect_required",
     }
-    assert view["repositories"] == []
-    assert store.repositories() == []
+    assert view["repositories"] == [
+        {
+            "repository_id": rows[0].id,
+            "path": "acme/widgets",
+            "provider": "gitlab",
+            "primary": True,
+        }
+    ]
+
+
+def test_gitlab_mount_longest_match_ambiguity_and_case_folding(store, monkeypatch):
+    store.create_connection(
+        GitConnectionCreate(provider="gitlab", base_url="https://gitlab.example.com/a/api/v4")
+    )
+    nested = store.create_connection(
+        GitConnectionCreate(provider="gitlab", base_url="https://gitlab.example.com/a/b/api/v4")
+    )
+    store.create_connection(
+        GitConnectionCreate(provider="gitlab", base_url="https://gitlab.other.com/same/api/v4")
+    )
+    store.create_connection(
+        GitConnectionCreate(provider="gitlab", base_url="https://gitlab.other.com/same")
+    )
+    cased = store.create_connection(
+        GitConnectionCreate(provider="gitlab", base_url="https://gitlab.case.com/Mount/api/v4")
+    )
+    snapshot = [
+        _project(
+            "p1",
+            _repo("a/b/x/r", provider="gitlab", instance="gitlab.example.com"),
+            _repo("same/x/r", provider="gitlab", instance="gitlab.other.com"),
+            _repo("mount/acme/w", provider="gitlab", instance="gitlab.case.com"),
+        )
+    ]
+    store.apply_registry(snapshot)
+    by_conn = {r.connection_id: r for r in store.repositories()}
+    assert set(by_conn) == {nested.id, cased.id}
+    assert by_conn[nested.id].project == "x/r"
+    assert by_conn[cased.id].project == "acme/w"
+
+    monkeypatch.setattr(
+        routes_projects,
+        "get_settings",
+        lambda: Settings(
+            aifactory_registry="org:registry-key", aifactory_grants_url="https://registry.test"
+        ),
+    )
+    monkeypatch.setattr(registry, "fetch_registry", lambda *_args, **_kwargs: tuple(snapshot))
+    monkeypatch.setattr(registry, "_snapshots", {})
+    app = create_app()
+    app.dependency_overrides[cards_store_dep] = lambda: store
+    (view,) = TestClient(app).get("/api/tenants/default/projects").json()
+    assert {r["path"]: r["reason"] for r in view["repository_issues"]} == {
+        "same/x/r": "ambiguous",
+    }
 
 
 def test_unbound_catalog_keeps_legacy_shape(store):

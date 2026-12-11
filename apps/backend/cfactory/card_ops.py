@@ -484,19 +484,29 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
     """
     fields = changes.model_dump(exclude_unset=True)
     store = _checked_git(store, access)
-    sync = False
+    current = store.get(card_key)
+    if current is None:
+        raise CardNotFoundError(card_key)
+    # #627: target lookups open their own connections; run them before the card lock,
+    # fall back to the locked path if the card moved.
+    attempt = dict(fields)
+    sync = _prepare_card_patch(store, current, attempt, access, allow_issue_adoption)
+    updated = store.update(card_key, attempt, expected=current)
+    written = attempt
+    if updated is None:
 
-    def prepare(card: Card) -> None:
-        nonlocal sync
-        sync = _prepare_card_patch(store, card, fields, access, allow_issue_adoption)
+        def prepare(card: Card) -> None:
+            nonlocal sync
+            sync = _prepare_card_patch(store, card, fields, access, allow_issue_adoption)
 
-    updated = store.update(card_key, fields, prepare=prepare)
+        updated = store.update(card_key, fields, prepare=prepare)
+        written = fields
     if updated is None:
         raise CardNotFoundError(card_key)
     _record(ctx, kind="update_card", card_key=card_key, status_code=int(HTTPStatus.OK))
     if (
-        "issue_create_attempt" in fields
-        or "issue_state_wanted" in fields
+        "issue_create_attempt" in written
+        or "issue_state_wanted" in written
         or (access.mode == "grants" and not sync)
     ):
         return updated

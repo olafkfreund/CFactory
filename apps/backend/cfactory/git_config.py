@@ -375,6 +375,11 @@ def qualify_repo(provider: str | None, project: str | None) -> str | None:
     return project if kind == GITHUB else f"{kind}{_QUALIFIER}{project}"
 
 
+def gitlab_web_root(base_url: str | None) -> str:
+    """Web root URL for a GitLab instance, with any trailing ``/api/v4`` stripped."""
+    return (base_url or "https://gitlab.com").strip().rstrip("/").removesuffix("/api/v4")
+
+
 def clone_url(provider: str | None, base_url: str | None, project: str | None) -> str | None:
     """HTTPS clone URL for ``project`` on its own host, or ``None``.
 
@@ -399,6 +404,9 @@ def clone_url(provider: str | None, base_url: str | None, project: str | None) -
         host = netloc
     else:
         return None
+    if kind == GITLAB:
+        mount = urlsplit(gitlab_web_root(base_url)).path.strip("/")
+        return f"https://{host}/{mount + '/' if mount else ''}{project.strip('/')}.git"
     return f"https://{host}/{project.strip('/')}.git"
 
 

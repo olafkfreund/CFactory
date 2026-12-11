@@ -78,9 +78,17 @@ Revert the merge commit.
 
 ## Deviations
 
-None yet.
+- Step 1: `reconcile.py` splits the connection choice out of `_match` into `_select_gitlab_connection` and `_select_connection` to stay within ruff's PLR0911 return limit; same behaviour as the decisions.
 
 ## Evidence
+
+- 1: `PYTHONPATH=apps/backend pytest tests/test_tfactory_ingest_git_url.py tests/test_git_providers.py tests/test_reconcile.py tests/test_git_config.py tests/test_git_mixed_resolution.py tests/test_git_install.py tests/test_projects.py -q` → 184 passed
+- 1: `ruff check` on the four source files and the new tests → clean (pre-existing findings in tests/test_git_install.py and tests/test_git_providers.py unchanged from dev); `ruff format --check` → only tests/test_git_install.py, already unformatted on dev
+- 1 red: `PYTHONPATH=apps/backend pytest tests/test_tfactory_ingest_git_url.py tests/test_git_providers.py tests/test_reconcile.py tests/test_git_install.py -q` (before the change) → 5 failed, e.g. assert 'https://gitlab.acme.dev/g/p.git' == 'https://gitlab.acme.dev/mount/g/p.git'
+- O1: `pytest tests/test_tfactory_ingest_git_url.py -q -k mount` → passed
+- O2: `pytest tests/test_git_providers.py tests/test_git_install.py -q -k mounted` → passed
+- O3: `pytest tests/test_reconcile.py -q` → passed
+- O4: `pytest tests/test_git_config.py tests/test_git_mixed_resolution.py tests/test_git_install.py -q` → passed
 
 ## Review triage
 

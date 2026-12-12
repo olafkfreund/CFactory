@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 646
 author: olafkfreund
 ---
@@ -23,14 +23,17 @@ Found in the plan review for #644.
 
 ## Proposed outcome
 
-- **O1.** An MCP client can settle a pending attempt by setting the card's `issue_ref`, under the same rule as REST: same repository, the issue is in the pinned project, the attempt is cleared.
-- **O2.** When the pinned target no longer exists, an explicit change of the card's `issue_ref` or `repository_id` (REST or MCP) releases the attempt and applies as an ordinary retarget.
-- **O3.** Nothing clears an attempt on its own: without an explicit write the card stays locked, and every write that is refused today for another reason (another repository, an issue outside the pinned project) is still refused while the pinned target exists.
-- **O4.** The guide says how to release a stuck card on both surfaces.
+- **O1.** When the pinned target no longer exists, an explicit change of the card's `issue_ref` or `repository_id` (REST or MCP) releases the attempt and applies as an ordinary retarget.
+- **O2.** Nothing clears an attempt on its own: without an explicit write the card stays locked, and every write that is refused today for another reason (another repository, an issue outside the pinned project) is still refused while the pinned target exists.
+- **O3.** The guide and the MCP schema say what releases a stuck card on each surface.
 
 ## Affected users and systems
 
 CFactory backend: the card patch path (`card_ops.py`), the MCP `cfactory_update_card` tool, `docs/guides/github-card-sync.md`. Users of GitLab targets and anyone who turns sync off or deletes a repository while an attempt is pending.
+
+## Not in this task
+
+Whether an MCP client may adopt a pending issue by setting `issue_ref`. MCP is refused on purpose today (#574, with a test). Allowing it is an open question for the owner, tracked on #646; until it is answered, adoption stays REST-only.
 
 ## Constraints
 

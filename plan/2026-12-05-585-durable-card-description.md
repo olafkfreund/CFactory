@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 585
 spec: spec/2026-12-05-585-durable-card-description.md
 coders:        # this wave is Fable-only: every step is done by a Claude team member
@@ -10,6 +10,8 @@ coders:        # this wave is Fable-only: every step is done by a Claude team me
   5: claude    # sequential after 4, same Claude team
   6: claude    # documentation, after 5
   7: claude    # final verification
+  8: agy       # owner (2026-12-12): Codex and agy work as parallel teams; heavy and long
+  9: agy       # same session as step 8
 tiers:
   1: "light — two dict/text edits in one file, checked by an existing test module"
   2: "light — one small pure function, checked by a new assertion on the request body"
@@ -18,9 +20,12 @@ tiers:
   5: "standard — local wiring in card_ops and two error renderers, with REST/MCP regression tests"
   6: "light — documentation only"
   7: "light — runs existing checks"
+  8: "heavy — merge of 25 dev commits (grants authorization, #627 lock split) into card_ops, github_sync, git_providers and routes_cards; a wrong resolution drops an authorization check"
+  9: "heavy — security: an issue-body write must go only to a repository the caller is authorized for (diff review round 3 P1)"
 reviewers:
   - codex # plan review of this draft before approval
   - codex # diff review after the last step, given only this plan, git diff and the reviewer contract
+  - claude (diff) # steps 8-9 are implemented by agy; Claude reviews the merged diff
 files:
   - intent/2026-12-05-585-durable-card-description.md
   - spec/2026-12-05-585-durable-card-description.md
@@ -125,6 +130,23 @@ dependencies: []
    `PYTHONPATH=apps/backend apps/backend/.venv/bin/pytest -q` (whole suite), `apps/backend/.venv/bin/ruff check apps/backend tests` and `ruff format --check`, `PYTHONPATH=apps/backend apps/backend/.venv/bin/python scripts/dump_api_contract.py --check`. If the contract check reports a difference, regenerate with the script's write mode and commit `apps/frontend-web/src/api-contract.json` (and `openapi.yaml` only if a check names it) in the same commit, and say why under `## Deviations`.
    Deps: 1, 2, 3, 4, 5, 6
    Traps: the worktree has no `apps/backend/.venv`; symlink it from the main clone (`ln -sfn /mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv <worktree>/apps/backend/.venv`) and do not commit the link. Never skip hooks. `gh` watch commands need `--interval 60`. A CI failure shared by every PR (base image CVE) is reported as blocked, not polled.
+
+8. Merge `origin/dev` into the branch (scope extension, 2026-12-12). Dev rewrote `card_ops.py` for grants: `CardAccess`, `_checked_git`, `_prepare_card_patch`, issue-create attempts and the #627 rule that target lookups run before the card lock. Resolve the conflicts in `card_ops.py`, `git_providers.py`, `github_sync.py`, `routes_cards.py` and `tests/test_github_sync.py`. Keep every dev behaviour and authorization check, and every #585 decision (D1-D10).
+   - In `update_card`, the description push (`_saved_description`) runs after `_prepare_card_patch` has authorized the patch and before `store.update`. It runs outside the card lock, like dev's target lookups. If the card changes between the push and the store update (`store.update(..., expected=current)` returns None), the call answers `description_conflict` and does not retry the push under the lock.
+   - In `create_card`, keep dev's `access.require_project` and target checks before the adoption conflict check.
+   → verify by the full backend suite (`PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest -q`), `scripts/dump_api_contract.py --check`, and ruff on the changed files.
+   Deps: 7
+   Traps: do not drop `_require_card_role`, `access.require_*` or `git_target_for_card` calls from dev. `DescriptionNotSavedError` stays re-exported from `card_ops`.
+
+9. Bind issue-body writes to an authorized repository (diff review round 3 P1). `maybe_push_description` and `issue_sync_on` get the git target only through the store that `_checked_git(store, access)` returns. In grants mode they also go through `store.git_target_for_card(card, ...)` for the card as stored, so a caller who cannot resolve the card's repository or project gets a refusal before any provider call. Do not build a provider from a request-supplied repository.
+   Tests in `tests/test_github_sync.py` or `tests/test_card_ops*.py`, grants mode:
+     - a member of project A updating the description of a card linked to an issue in a repository they cannot resolve gets 403 or 404, and the provider transport records no request;
+     - a member with access gets the write;
+     - legacy tenant mode is unchanged.
+   Red first: record the failing run.
+   → verify by the step 8 commands.
+   Deps: 8
+   Traps: the repo-level authorization helpers are in `cfactory/access.py` and `cfactory/git_config.py` (dev); reuse them.
 
 ## Known limits (accepted, do not fix in this plan)
 

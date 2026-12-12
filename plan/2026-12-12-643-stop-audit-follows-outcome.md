@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 643
 spec: spec/2026-12-12-643-stop-audit-follows-outcome.md
 tiers:

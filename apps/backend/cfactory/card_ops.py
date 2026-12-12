@@ -54,7 +54,15 @@ from .config import Settings, get_settings
 from .error_ref import error_reference
 from .git_config import GitTarget
 from .git_connections import GitResourceNotFoundError
-from .github_sync import IssueRef, apply_issue_state, maybe_sync, sync_card
+from .github_sync import (
+    DescriptionNotSavedError as DescriptionNotSavedError,  # noqa: PLC0414 — explicit re-export
+    IssueRef,
+    apply_issue_state,
+    issue_sync_on,
+    maybe_push_description,
+    maybe_sync,
+    sync_card,
+)
 from .grants import Role
 from .issue_import import import_issues
 
@@ -238,6 +246,20 @@ def _record_sync(ctx: AuditContext, card_key: str, result: dict[str, object]) ->
         endpoint=f"{ctx.endpoint}/{card_key}",
         status_code=int(HTTPStatus.OK) if result.get("ok") else 0,
         ok=bool(result.get("ok", False)),
+    )
+
+
+def _record_push(ctx: AuditContext, card_key: str, ok: bool) -> None:
+    """Audit one issue-body write (CFactory#585): ``ok=True`` only when the body
+    was written, ``ok=False`` when the push was refused or failed."""
+    ctx.audit.record(
+        actor=ctx.actor,
+        kind="push_card_description",
+        correlation_key=card_key,
+        target_service="git_provider",
+        endpoint=f"{ctx.endpoint}/{card_key}",
+        status_code=int(HTTPStatus.OK) if ok else 0,
+        ok=ok,
     )
 
 
@@ -444,14 +466,22 @@ def create_card(  # noqa: PLR0913 — independent authorization and operation in
     """
     access.require_project(project_id, "member")
     store = _checked_git(store, access)
-    if access.mode == "grants" and (data.issue_ref or data.status == "ready"):
-        # A partial card: only the fields target resolution reads.
+    if data.issue_ref or data.status == "ready":
+        # Only the fields used by target resolution are needed before insertion.
         target_fields: dict[str, Any] = {
             "repository_id": data.repository_id,
             "issue_ref": data.issue_ref,
             "project_id": project_id,
         }
-        store.git_target_for_card(Card.model_construct(**target_fields))
+        preview = Card.model_construct(**target_fields)
+        if access.mode == "grants":
+            store.git_target_for_card(preview)
+        if data.description and issue_sync_on(store, preview, actor=ctx.actor, audit=ctx.audit):
+            raise DescriptionNotSavedError(
+                "description_conflict",
+                "adopting an existing issue takes its body as the description; create the "
+                "card without a description, then update it",
+            )
     card = store.create(data, project_id=project_id)
     _record(ctx, kind="create_card", card_key=card.card_key, status_code=int(HTTPStatus.CREATED))
     if access.mode == "grants" and not (card.issue_ref or card.status == "ready"):
@@ -490,14 +520,33 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
     # #627: target lookups open their own connections; run them before the card lock,
     # fall back to the locked path if the card moved.
     attempt = dict(fields)
-    sync = _prepare_card_patch(store, current, attempt, access, allow_issue_adoption)
+    sync = _prepare_card_patch(store, ctx, current, attempt, access, allow_issue_adoption)
+    push = None
+    if "description" in attempt:
+        push = _push_description(store, ctx, current, attempt, transport)
+        if push is not None:
+            attempt["description"] = push["description"]
     updated = store.update(card_key, attempt, expected=current)
     written = attempt
     if updated is None:
 
         def prepare(card: Card) -> None:
             nonlocal sync
-            sync = _prepare_card_patch(store, card, fields, access, allow_issue_adoption)
+            if push is not None:
+                message = (
+                    "the issue body was already written; reload the card and retry"
+                    if push["written"]
+                    else "the card changed; reload and retry"
+                )
+                raise DescriptionNotSavedError("description_conflict", message)
+            sync = _prepare_card_patch(store, ctx, card, fields, access, allow_issue_adoption)
+            if "description" in fields:
+                preview = card.model_copy(update=fields)
+                if issue_sync_on(store, preview, actor=ctx.actor, audit=ctx.audit):
+                    raise DescriptionNotSavedError(
+                        "description_conflict",
+                        "the card now tracks a synced issue; reload and retry",
+                    )
 
         updated = store.update(card_key, fields, prepare=prepare)
         written = fields
@@ -515,8 +564,9 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
     return result
 
 
-def _prepare_card_patch(
+def _prepare_card_patch(  # noqa: PLR0913 — patch authorization and audit context
     store: CardStore,
+    ctx: AuditContext,
     card: Card,
     fields: dict[str, Any],
     access: CardAccess,
@@ -530,6 +580,8 @@ def _prepare_card_patch(
         for name in ("repository_id", "issue_ref")
     )
     if card.issue_ref and retargeting:
+        if "description" in fields:
+            _check_description_retarget(store, ctx, card, fields)
         raise TargetLockedError("target_locked")
     assigning = "project_id" in fields
     if assigning:
@@ -641,6 +693,55 @@ def _deliver_issue_state(
         )
         return f"the provider call failed (reference {reference})", provider
     return None, provider
+
+
+def _check_description_retarget(
+    store: CardStore, ctx: AuditContext, card: Card, fields: dict[str, Any]
+) -> None:
+    preview = card.model_copy(update=fields)
+    if any(issue_sync_on(store, c, actor=ctx.actor, audit=ctx.audit) for c in (card, preview)):
+        raise DescriptionNotSavedError(
+            "description_conflict",
+            "change the issue link and the description in separate calls",
+        )
+
+
+def _push_description(
+    store: CardStore,
+    ctx: AuditContext,
+    card: Card,
+    fields: dict[str, Any],
+    transport: httpx.BaseTransport | None,
+) -> dict[str, Any] | None:
+    """Return the provider result, or None for a local description (CFactory#585).
+
+    On a card that tracks an issue the description IS the issue body, so it is
+    written to the issue first and what the host saved is what gets stored.
+    Raises :class:`DescriptionNotSavedError` before anything is stored when the
+    write is refused or fails, or when the same call also changes the link.
+    """
+    description: str | None = fields["description"]
+    if any(
+        name in fields and fields[name] != getattr(card, name)
+        for name in ("issue_ref", "repository_id")
+    ):
+        _check_description_retarget(store, ctx, card, fields)
+        return None
+    try:
+        result = maybe_push_description(
+            store,
+            card,
+            description,
+            transport=transport,
+            actor=ctx.actor,
+            audit=ctx.audit,
+        )
+    except DescriptionNotSavedError:
+        _record_push(ctx, card.card_key, ok=False)
+        raise
+    if result is not None and result["written"]:
+        _record_push(ctx, card.card_key, ok=True)
+    return result
 
 
 def sync_card_github(

@@ -16,6 +16,7 @@ rather than a merge algorithm:
 | Field | Owner | On conflict |
 |---|---|---|
 | `title` | GitHub | **GitHub wins** — the issue's title overwrites the card's. |
+| `description` (the issue body) | GitHub | **GitHub wins** — mirrored down. A board edit is pushed only as an explicit, checked update: it replaces the issue body when that body is unchanged since the card last synced, and is refused (`description_conflict`) otherwise. |
 | `labels` | GitHub | **GitHub wins** — mirrored down, never pushed up. |
 | `issue_state` (open/closed) | GitHub | **GitHub wins** — mirrored down. |
 | `status` (board column) | shared at the `done` end | Closed issue → card `done`. Reopened issue while the card says `done` → card `in_progress`. Any other column on an open issue is the board's own. |

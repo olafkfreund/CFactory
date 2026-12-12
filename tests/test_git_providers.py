@@ -34,7 +34,7 @@ import httpx
 import pytest
 from cfactory import card_ops, github_sync
 from cfactory.card_ops import AuditContext
-from cfactory.cards import CardCreate, CardStore
+from cfactory.cards import CardCreate, CardStore, CardUpdate
 from cfactory.config import Settings
 from cfactory.git_config import target_from_settings
 from cfactory.git_providers import (
@@ -45,6 +45,7 @@ from cfactory.git_providers import (
     IssueProvider,
     build_provider,
     run_sync,
+    update_issue_body,
 )
 from runners.github.providers.azure_devops_provider import AzureDevOpsProvider
 from runners.github.providers.gitlab_provider import GitLabProvider
@@ -91,14 +92,19 @@ class FakeGitLab:
         }
         self.posts: list[httpx.Request] = []
         self.gets: list[httpx.Request] = []
+        self.puts: list[httpx.Request] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
             self.posts.append(request)
+        elif request.method == "PUT":
+            self.puts.append(request)
         else:
             self.gets.append(request)
         if self.status_code != 200:
             return httpx.Response(self.status_code, json={"message": "boom"})
+        if request.method == "PUT":
+            self.issue = {**self.issue, "description": json.loads(request.content)["description"]}
         return httpx.Response(200, json=self.issue)
 
 
@@ -407,6 +413,93 @@ def test_the_issue_is_opened_without_labels(cards, ctx, gitlab):
     _make(cards, ctx, status="ready")
 
     assert "labels" not in json.loads(gitlab.posts[0].content)
+
+
+# ── issue body update (CFactory#585) ─────────────────────────────────────────
+
+
+def test_gitlab_body_update_puts_the_description_to_the_iid(gitlab, settings):
+    provider = build_provider(_target(settings), _PROJECT)
+
+    saved = run_sync(update_issue_body(provider, str(_IID), "new brief"))
+
+    assert [r.url.raw_path for r in gitlab.puts] == [
+        f"/api/v4/projects/acme%2Fwidgets/issues/{_IID}".encode()
+    ]
+    assert json.loads(gitlab.puts[0].content) == {"description": "new brief"}
+    assert saved.body == "new brief"
+    assert saved.number == str(_IID)
+    assert gitlab.gets == [] and gitlab.posts == []
+
+
+def test_github_body_update_patches_the_issue_body():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        body = json.loads(request.content)["body"] if request.method == "PATCH" else "old"
+        return httpx.Response(
+            200, json={"number": 7, "title": "t", "state": "open", "labels": [], "body": body}
+        )
+
+    provider = HttpGitHubProvider(_PROJECT, _TEST_TOKEN, _transport=httpx.MockTransport(handler))
+
+    saved = run_sync(update_issue_body(provider, "7", "new brief"))
+
+    path = f"/repos/{_PROJECT}/issues/7"
+    assert [(r.method, r.url.path) for r in seen] == [("GET", path), ("PATCH", path)]
+    assert json.loads(seen[1].content) == {"body": "new brief"}
+    assert saved.body == "new brief"
+
+
+def test_github_body_update_refuses_a_pull_request():
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.method)
+        return httpx.Response(
+            200,
+            json={"number": 7, "title": "t", "state": "open", "labels": [], "pull_request": {}},
+        )
+
+    provider = HttpGitHubProvider(_PROJECT, _TEST_TOKEN, _transport=httpx.MockTransport(handler))
+
+    with pytest.raises(ValueError, match="pull request"):
+        run_sync(update_issue_body(provider, "7", "x"))
+    assert seen == ["GET"]
+
+
+def test_a_host_without_a_body_update_says_so():
+    ado = build_provider(
+        _target(Settings(git_provider="azure_devops", git_provider_token=_TEST_TOKEN)),
+        "org/proj/repo",
+    )
+
+    with pytest.raises(NotImplementedError, match="azure_devops"):
+        run_sync(update_issue_body(ado, "7", "x"))
+
+
+def test_a_gitlab_cards_description_is_put_to_its_issue(cards, ctx, gitlab):
+    card = _make(cards, ctx, status="ready")
+
+    updated = card_ops.update_card(
+        cards, ctx, card.card_key, CardUpdate(description="new brief")
+    )
+
+    assert len(gitlab.puts) == 1
+    assert json.loads(gitlab.puts[0].content) == {"description": "new brief"}
+    assert updated.description == "new brief"
+
+
+def test_a_stale_gitlab_body_is_a_conflict_and_nothing_is_put(cards, ctx, gitlab):
+    card = _make(cards, ctx, status="ready")
+    gitlab.issue["description"] = "edited in GitLab"
+
+    with pytest.raises(github_sync.DescriptionNotSavedError) as refused:
+        card_ops.update_card(cards, ctx, card.card_key, CardUpdate(description="new brief"))
+
+    assert refused.value.code == "description_conflict"
+    assert gitlab.puts == []
 
 
 def test_a_backlog_card_opens_nothing(cards, ctx, gitlab):

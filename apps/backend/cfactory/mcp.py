@@ -66,7 +66,12 @@ from .audit import get_audit_store
 from .auth import COCKPIT, READ, WRITE, extract_key, get_keystore, secret_matches
 from .capabilities import capability_matrix
 from .card_intake import InvestigationCardError
-from .card_ops import CardNotFoundError, StageRefusedError, UnknownStageError
+from .card_ops import (
+    CardNotFoundError,
+    DescriptionNotSavedError,
+    StageRefusedError,
+    UnknownStageError,
+)
 from .cards import (
     CardCreate,
     CardStore,
@@ -191,6 +196,15 @@ _REPOSITORY_ID_PROP = {
 # into both the create and the update schema so the two can never drift.
 _CARD_FIELDS: dict[str, Any] = {
     "title": {"type": "string", "description": "One-line statement of intent."},
+    "description": {
+        "type": ["string", "null"],
+        "description": (
+            "Free-form markdown brief. On a card that tracks an issue this IS the issue "
+            "body: the call writes it to the issue, replacing the whole body, and is "
+            "refused with reason 'description_conflict' when the issue body changed "
+            "since the card last synced (sync the card, then retry). null clears it."
+        ),
+    },
     "acceptance_criteria": {
         "type": "array",
         "items": {"type": "string"},
@@ -332,8 +346,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
     {
         "name": "cfactory_update_card",
         "description": (
-            "Edit an existing card's content: title, acceptance criteria, tier, assignee, "
-            "milestone. Only the fields you pass are changed. To change the board column "
+            "Edit an existing card's content: title, description, acceptance criteria, tier, "
+            "assignee, milestone. Only the fields you pass are changed. To change the board column "
             "use cfactory_move_card; to change ordering use cfactory_reprioritise_card."
         ),
         "inputSchema": {
@@ -1875,6 +1889,8 @@ _TOOL_ERRORS: tuple[tuple[type[Exception], Callable[[Any], dict[str, Any]]], ...
     (StageRefusedError, lambda exc: {"error": exc.message, "reason": exc.code}),
     # 422 over REST; only the run-identity tools take a stage argument (#584).
     (UnknownStageError, lambda exc: {"error": f"unknown stage {exc.args[0]!r}"}),
+    # A description its issue did not take (CFactory#585): 409 over REST.
+    (DescriptionNotSavedError, lambda exc: {"error": exc.message, "reason": exc.code}),
     # A rejected git configuration: 400 over REST, the same sentence here.
     (GitConfigError, lambda exc: {"error": str(exc)}),
     # A connection or repository this tenant does not have: 404 over REST. "Not

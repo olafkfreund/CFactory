@@ -52,6 +52,7 @@ from urllib.parse import quote
 
 import httpx
 from runners.github.providers.factory import get_provider
+from runners.github.providers.gitlab_provider import GitLabProvider
 from runners.github.providers.protocol import (
     IssueComment,
     IssueData,
@@ -85,6 +86,7 @@ __all__ = [
     "build_provider",
     "provider_token",
     "run_sync",
+    "update_issue_body",
 ]
 
 _TIMEOUT_SECONDS = 10.0
@@ -387,6 +389,20 @@ class HttpGitHubProvider:
     async def fetch_issue(self, number: IssueRef) -> IssueData:
         async with self._client() as client:
             resp = await client.get(f"/repos/{self._repo}/issues/{as_issue_int(number, 'GitHub')}")
+            resp.raise_for_status()
+            return self._parse_issue(resp.json())
+
+    async def update_issue_body(
+        self, number: IssueRef, body: str, *, snapshot: IssueData | None = None
+    ) -> IssueData:
+        """Replace an issue body, reusing the caller's snapshot when provided."""
+        if snapshot is None:
+            snapshot = await self.fetch_issue(number)
+        if "pull_request" in snapshot.raw_data:  # the issues endpoint would edit the PR
+            raise ValueError("refusing to rewrite a pull request body")
+        path = f"/repos/{self._repo}/issues/{as_issue_int(number, 'GitHub')}"
+        async with self._client() as client:
+            resp = await client.patch(path, json={"body": body})
             resp.raise_for_status()
             return self._parse_issue(resp.json())
 
@@ -1026,6 +1042,28 @@ def _parse_datetime(value: Any) -> datetime:
         return datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return datetime.now(UTC)
+
+
+async def update_issue_body(
+    provider: IssueProvider, number: IssueRef, body: str, *, snapshot: IssueData | None = None
+) -> IssueData:
+    """Replace an issue's whole body on the hosts that can (CFactory#585).
+
+    A module function rather than a protocol method: the vendored providers must
+    keep satisfying :class:`IssueProvider` unedited, so the GitLab write is made
+    here through the provider's own client.
+    """
+    if isinstance(provider, HttpGitHubProvider):
+        return await provider.update_issue_body(number, body, snapshot=snapshot)
+    if isinstance(provider, GitLabProvider):
+        async with provider._client() as client:
+            resp = await client.put(
+                f"/api/v4/projects/{provider._project_id}/issues/{as_issue_int(number, 'GitLab')}",
+                json={"description": body},
+            )
+            resp.raise_for_status()
+            return provider._parse_issue_data(resp.json())
+    raise NotImplementedError(f"{provider.provider_type.value}: issue body update is not supported")
 
 
 def build_provider(

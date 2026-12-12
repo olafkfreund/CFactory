@@ -105,7 +105,7 @@ env:
   # like a network fault, not like a bad pin. Every other pin in this repo is
   # full-length for the same reason.
   #
-  HUB_PIN_SHA: "574afc1b853c12a177ef27d645230697817c6f09"
+  HUB_PIN_SHA: "d29ed5654b3372772c212b692c26ef8144928940"
 
 jobs:
   conformance:

@@ -586,6 +586,8 @@ paths:
         dispatched card is built in. `status` is derived, never stored. No
         credential is ever returned — credentials stay deployment-level until
         RFC-0020 phase 3. Never 404s: an unconfigured tenant is a state.
+        In grants mode, repository paths, the AIFactory project ID and the
+        verification error are null when the default project is hidden.
       responses:
         "200":
           description: The configuration, with its derived status.
@@ -669,6 +671,76 @@ paths:
                   config: { $ref: "#/components/schemas/GitConfig" }
         "403": { description: The tenant in the path is not the caller's tenant. }
 
+  /api/tenants/{tenant}/cards/issue-state-pending:
+    parameters:
+      - { name: tenant, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Cards]
+      summary: List pending issue state changes on visible cards (requires `read`)
+      responses:
+        "200":
+          description: Issue state changes awaiting confirmation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pending]
+                properties:
+                  pending:
+                    type: array
+                    items:
+                      type: object
+                      required: [card_key, wanted, issue_ref]
+                      properties:
+                        card_key: { type: string }
+                        wanted: { type: string, enum: [closed, open] }
+                        issue_ref: { type: string }
+        "403": { description: Tenant mismatch or missing read scope. }
+
+  /api/tenants/{tenant}/projects:
+    parameters:
+      - { name: tenant, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Projects]
+      summary: List the caller's visible projects (requires `read`)
+      description: >-
+        Bound tenants see the AIFactory registry and manually registered
+        projects absent from it. Other tenants see projects derived from their
+        configured repositories.
+      responses:
+        "200":
+          description: The visible projects.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/TenantProject" }
+        "403": { description: The tenant in the path is not the caller's tenant. }
+
+  /api/tenants/{tenant}/projects/resolve:
+    parameters:
+      - { name: tenant, in: path, required: true, schema: { type: string } }
+      - { name: ref, in: query, required: true, schema: { type: string } }
+    get:
+      tags: [Projects]
+      summary: Resolve a visible project by slug, id, or alias (requires `read`)
+      responses:
+        "200":
+          description: The project or the reason resolution failed.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [project]
+                    properties:
+                      project: { $ref: "#/components/schemas/TenantProject" }
+                  - type: object
+                    required: [error]
+                    properties:
+                      error: { type: string, enum: [unknown, ambiguous] }
+        "403": { description: The tenant in the path is not the caller's tenant. }
+
   /api/tenants/{tenant}/git-repositories:
     parameters:
       - { name: tenant, in: path, required: true, schema: { type: string } }
@@ -698,10 +770,11 @@ paths:
       - { name: repository_id, in: path, required: true, schema: { type: integer } }
     patch:
       tags: [Git config]
-      summary: Update a repository's projects, AIFactory project, labels, or investigation test command (requires `write`)
+      summary: Update a repository's project settings or automatic issue import (requires `write`)
       description: >-
         Partial update: only fields present in the body are applied. Sending
         `null` (or `""` for `investigate_test_command`) clears a nullable field.
+        In grants mode, the caller must be an org admin.
         Changing `investigate_test_command` is audited as
         `set_investigate_test_command` with SHA-256 digests of the old and new
         values.
@@ -796,6 +869,41 @@ paths:
         "422": { description: "Refused: `request_contains_secret` or validation error." }
         "502": { description: "Refused: `provider_unavailable`." }
         "503": { description: "Refused: `investigations_draining`." }
+
+  /api/cards/{card_key}/actions/issue-state:
+    parameters:
+      - { name: card_key, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [Cards]
+      summary: Confirm an issue state change (requires `write` and project member access)
+      description: >-
+        Applies the pending close or reopen and records the attempt in the audit trail.
+        Provider failures are recorded on the card and leave the intent pending.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [wanted]
+              properties:
+                wanted:
+                  type: string
+                  enum: [closed, open]
+                  description: The state shown to the caller when they confirmed.
+      responses:
+        "200":
+          description: The result of applying the issue state.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, error]
+                properties:
+                  ok: { type: boolean }
+                  error: { type: string, nullable: true }
+        "403": { description: Insufficient scope or project role. }
+        "404": { description: Card absent or outside the caller's visibility. }
+        "409": { description: "Conflict with detail `no_pending_issue_state` or `issue_state_changed`." }
 
   /api/cards/{key}/actions/investigate:
     parameters:
@@ -1038,7 +1146,8 @@ paths:
       summary: Update a card — also how it MOVES (status) and is REPRIORITISED (priority)
       description: >-
         Partial update: only fields present in the body are applied. Requires
-        the `write` scope. Audited.
+        the `write` scope. Audited. A tracked issue locks the repository and issue reference.
+        Moving a tracked card into or out of done records a pending issue state change.
       requestBody:
         required: true
         content:
@@ -1051,6 +1160,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Card" }
         "404": { description: No card for the key (in this tenant). }
+        "409": { description: "Card update conflict. A tracked target change returns detail target_locked." }
     delete:
       tags: [Cards]
       summary: Delete a planning card (requires the `write` scope). Audited.
@@ -1266,12 +1376,47 @@ components:
             `env` while the tenant is still falling back to the deployment's
             (deprecated, one-release) environment variables; `stored` once saved.
 
+    TenantProject:
+      type: object
+      required: [id, slug, name, created_at, repository_ids, repo_paths]
+      properties:
+        id: { type: string }
+        slug: { type: string }
+        name: { type: string }
+        created_at: { type: string, description: Empty when the registry supplies no creation time. }
+        repository_ids: { type: array, items: { type: integer } }
+        repo_paths: { type: array, items: { type: string } }
+        registry: { type: boolean, description: Present when the tenant has a registry binding. }
+        archived: { type: boolean }
+        connect_required: { type: boolean }
+        repositories:
+          type: array
+          items:
+            type: object
+            required: [repository_id, path, provider, primary]
+            properties:
+              repository_id: { type: integer }
+              path: { type: string }
+              provider: { type: string }
+              primary: { type: boolean }
+        repository_issues:
+          type: array
+          items:
+            type: object
+            required: [path, provider, reason]
+            properties:
+              path: { type: string }
+              provider: { type: string }
+              reason:
+                type: string
+                enum: [connect_required, unsupported_mount_prefix, ambiguous, conflict, unresolved, invalid_repository_path, not_linked]
+
     GitRepository:
       type: object
       description: >-
         One repository a tenant works on through a git connection (RFC-0020 §3.3,
         phase 8). Holds no credential — credentials belong to the connection.
-      required: [id, connection_id, tenant_id, project, default_labels, is_default]
+      required: [id, connection_id, tenant_id, project, default_labels, import_enabled, source, is_default]
       properties:
         id: { type: integer }
         connection_id: { type: integer }
@@ -1281,6 +1426,8 @@ components:
         aifactory_project_id: { type: string, nullable: true }
         default_labels: { type: array, items: { type: string } }
         work_item_project: { type: string, nullable: true }
+        import_enabled: { type: boolean, description: Whether scheduled issue import polls this repository. }
+        source: { type: string, enum: [manual, registry] }
         investigate_test_command:
           type: string
           nullable: true
@@ -1309,6 +1456,7 @@ components:
           nullable: true
           items: { type: string }
         work_item_project: { type: string, maxLength: 256, nullable: true }
+        import_enabled: { type: boolean, description: Enable or disable scheduled issue import. }
         investigate_test_command:
           type: string
           nullable: true
@@ -1375,6 +1523,14 @@ components:
             Which of the tenant's repositories this card targets (RFC-0020
             §3.3). Null means the tenant DEFAULT, which is what every card
             created before there was more than one means.
+        project_id:
+          type: string
+          nullable: true
+          description: >-
+            The AIFactory project this card belongs to (#575): backfilled from
+            the card's repository, set on create from the target repository,
+            changed only by an org admin. Null cards are visible to org admins
+            only when per-project authorization is on.
         issue_state:
           type: string
           nullable: true

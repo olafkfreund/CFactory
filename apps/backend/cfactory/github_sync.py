@@ -21,14 +21,9 @@ wins" a one-line rule instead of a merge algorithm.
 
 Direction of travel:
 
-* **card -> issue**: two writes. ``create_issue``, only when the card has no
-  issue yet; and an explicit, version-checked body update
-  (:func:`maybe_push_description`, CFactory#585) when a caller edits the
-  ``description`` of a card that tracks an issue — refused when the issue body
-  changed since the card last synced, so the provider still wins a conflict.
-  Nothing else is ever pushed — a later local title edit is NOT propagated,
-  because propagating it would make the board a second writer of an
-  authoritative field and re-open the conflict we just closed.
+* **card -> issue**: a ready card can open an issue. An explicit description
+  edit writes its body after checking the last synced description. A confirmed
+  issue-state change can close or reopen it. Issue titles stay host-owned.
 * **issue -> card**: ``fetch_issue`` and mirror it down. This is the half that
   keeps the board from lying about work that moved on the host.
 
@@ -45,10 +40,9 @@ card's columns keep their ``github_*`` names — renaming a column is a migratio
 with no behavioural payoff, and the RFC-0020 phases that own the settings UI can
 carry that if it is ever wanted.
 
-Idempotency has no new column, exactly as with the §3.2 intake: ``issue_ref``
-non-NULL *is* "this card already has an issue", so a second sync adopts and
-mirrors instead of opening a duplicate. Adopting an issue somebody else filed is
-the same code path — set ``issue_ref`` on the card and sync.
+A card with an ``issue_ref`` mirrors that issue. The create path reserves an
+attempt before posting and uses its marker to recover an issue after a lost
+response.
 
 Fail-safe, same contract as ``card_intake.dispatch_card``: nothing here raises.
 A provider outage records the reason on the card (``github_sync_error``) and
@@ -70,19 +64,52 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
+from threading import Lock
 from typing import Any
 
 import httpx
+from fastapi import HTTPException
 from runners.github.providers.protocol import IssueData
 
 from .audit import AuditStore
-from .cards import SYSTEM_ACTOR, Card, CardStore, DuplicateIssueRefError
+from .cards import (
+    SYSTEM_ACTOR,
+    Card,
+    CardStore,
+    DuplicateIssueRefError,
+    IssueCreateTarget,
+    IssueState,
+)
 from .config import Settings, get_settings
 from .error_ref import error_reference
 from .git_config import PROJECT_PATTERN, UNRESOLVED_PROVIDER, GitTarget
-from .git_providers import IssueProvider, build_provider, run_sync, update_issue_body
+from .git_providers import (
+    HttpGitHubProvider,
+    IssueProvider,
+    build_provider,
+    run_sync,
+    update_issue_body,
+)
 
 logger = logging.getLogger(__name__)
+_POSSIBLE_DUPLICATE = "possible duplicate: check the issue tracker"
+_SYNC_UNCONFIGURED = "github sync not configured"
+_ISSUE_CREATION_IN_PROGRESS = "issue creation in progress"
+# Leave another replica's create time to finish. The GitHub HTTP client timeout is 10 s.
+_ISSUE_CREATE_RECOVERY_GRACE = timedelta(seconds=120)
+# shortcut: the cockpit runs one process; use shared locks before scaling issue delivery.
+_ISSUE_CREATE_LOCKS = tuple(Lock() for _ in range(64))
+_UNCERTAIN_CREATE_STATUSES = {
+    HTTPStatus.REQUEST_TIMEOUT,
+    HTTPStatus.CONFLICT,
+    HTTPStatus.TOO_MANY_REQUESTS,
+}
+_CREATE_MARKER_PREFIX = "<!-- cfactory-issue-create:"
+_CREATE_MARKER_RE = re.compile(
+    rf"^{re.escape(_CREATE_MARKER_PREFIX)}([0-9a-f-]{{36}}) -->\r?(?:\n|$)", re.MULTILINE
+)
 
 # A ref to an issue in a project ("owner/repo#123"). Anchored and
 # character-restricted because these strings end up interpolated into a request
@@ -152,9 +179,20 @@ def sync_enabled(target: GitTarget) -> bool:
     )
 
 
-def _issue_body(card: Card) -> str:
+def issue_create_markers(body: str) -> set[str]:
+    return set(_CREATE_MARKER_RE.findall(body))
+
+
+def issue_description(body: str) -> str | None:
+    return _CREATE_MARKER_RE.sub("", body) or None
+
+
+def _issue_body(card: Card, attempt: str) -> str:
     """The issue body a card opens with: the plan, plus the card id to trace back."""
-    lines = [f"_Planned on the CFactory board as `{card.card_key}`._"]
+    lines = [
+        f"{_CREATE_MARKER_PREFIX}{attempt} -->",
+        f"_Planned on the CFactory board as `{card.card_key}`._",
+    ]
     if card.description:
         lines += ["", card.description]
     if card.acceptance_criteria:
@@ -170,9 +208,18 @@ def _provider(
     return build_provider(target.work_item_side, project, transport=transport)
 
 
+class _DefiniteIssueCreateError(Exception):
+    """The create request was rejected before an issue could be created."""
+
+
 def _open_issue(
-    card: Card, *, target: GitTarget, transport: httpx.BaseTransport | None
-) -> tuple[IssueRef, IssueData]:
+    card: Card,
+    attempt: str,
+    project: str,
+    *,
+    target: GitTarget,
+    transport: httpx.BaseTransport | None,
+) -> IssueData:
     """Open a new issue for a card in the tenant's configured project.
 
     The only labels sent are the tenant's ``default_labels``, and an
@@ -183,25 +230,32 @@ def _open_issue(
     such a label on the way in (``git_config.validate_labels``), so it cannot
     reach here whatever the tenant typed. That rule is provider-independent.
     """
-    side = target.work_item_side
-    project = side.project
-    if project is None:
-        if target.work_item is not None:
-            raise ValueError(
-                "cannot open an issue: no work-item project is configured for this repository"
-            )
-        raise ValueError(
-            "cannot open an issue: no project is configured for this tenant — set one "
-            "in Settings > Git integration (or set the card's issue_ref to adopt an "
-            "existing issue)"
-        )
-    labels = list(side.default_labels) or None
-    issue = run_sync(
-        _provider(project, target, transport).create_issue(card.title, _issue_body(card), labels)
-    )
+    labels = list(target.work_item_side.default_labels) or None
+    provider = _provider(project, target, transport)
+    try:
+        issue = run_sync(provider.create_issue(card.title, _issue_body(card, attempt), labels))
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if (
+            exc.request.method == "POST"
+            and HTTPStatus.BAD_REQUEST <= status < HTTPStatus.INTERNAL_SERVER_ERROR
+            and status not in _UNCERTAIN_CREATE_STATUSES
+        ):
+            raise _DefiniteIssueCreateError("The provider rejected issue creation") from exc
+        raise
     if not issue.number:
         raise ValueError(f"provider returned no issue number for {card.card_key!r}")
-    return IssueRef(project, issue.number), issue
+    return issue
+
+
+async def _recover_issue(provider: HttpGitHubProvider, attempt: str) -> IssueData | None:
+    match = None
+    async for issue in provider.iter_issues_for_recovery():
+        if attempt in issue_create_markers(issue.body):
+            if match is not None:
+                raise ValueError("Multiple issues carry the create attempt marker")
+            match = issue
+    return match
 
 
 def _fetch_issue(
@@ -224,24 +278,21 @@ class DescriptionNotSavedError(Exception):
         self.message = message
 
 
-def issue_sync_on(  # noqa: PLR0913 — the same keyword-only seams as ``sync_card``.
+def issue_sync_on(
     store: CardStore,
-    issue_ref: str | None,
-    repository_id: int | None,
+    card: Card,
     *,
     settings: Settings | None = None,
     actor: str = SYSTEM_ACTOR,
     audit: AuditStore | None = None,
 ) -> bool:
-    """True when *issue_ref* names an issue on a target this tenant syncs with."""
-    ref = IssueRef.parse(issue_ref)
-    if ref is None:
+    """Whether the card links to an issue on its authorized, sync-enabled target."""
+    if IssueRef.parse(card.issue_ref) is None:
         return False
     return sync_enabled(
-        store.git_target_for(
+        store.git_target_for_card(
+            card,
             settings or get_settings(),
-            repository_id=repository_id,
-            project=ref.project,
             actor=actor,
             audit=audit,
         )
@@ -262,8 +313,8 @@ def maybe_push_description(  # noqa: PLR0913 — the same keyword-only seams as 
 
     ``None`` means "not a push event": the card tracks no issue, or the tenant
     does not sync. Otherwise ``{"written": bool, "description": saved body}``.
-    Raises :class:`DescriptionNotSavedError` and nothing else; the card is not
-    touched here, the caller stores the saved body.
+    Target authorization failures propagate. Conflicts and provider errors raise
+    :class:`DescriptionNotSavedError`. The caller stores the saved body.
     """
     ref = IssueRef.parse(card.issue_ref)
     if card.is_investigation or ref is None:
@@ -276,9 +327,9 @@ def maybe_push_description(  # noqa: PLR0913 — the same keyword-only seams as 
         # Built once: each build fetches the credential and writes an audit entry.
         provider = _provider(ref.project, target, transport)
         issue = run_sync(provider.fetch_issue(ref.number))
-        host = issue.body or ""
+        host = issue_description(issue.body or "") or ""
         if host == want:
-            return {"written": False, "description": issue.body or None}
+            return {"written": False, "description": host or None}
         if host != (card.description or ""):
             raise DescriptionNotSavedError(
                 "description_conflict",
@@ -286,7 +337,11 @@ def maybe_push_description(  # noqa: PLR0913 — the same keyword-only seams as 
             )
         # shortcut: no conditional update on GitHub/GitLab issues, an edit between the
         # fetch and the write is overwritten; upgrade when a host offers If-Match.
-        saved = run_sync(update_issue_body(provider, ref.number, want, snapshot=issue))
+        # Recovery markers are host metadata excluded from the mirrored description.
+        markers = "".join(
+            match[0].rstrip("\r\n") + "\n" for match in _CREATE_MARKER_RE.finditer(issue.body or "")
+        )
+        saved = run_sync(update_issue_body(provider, ref.number, markers + want, snapshot=issue))
     except DescriptionNotSavedError:
         raise
     except Exception as exc:  # noqa: BLE001 — third-party provider code sits behind
@@ -295,7 +350,24 @@ def maybe_push_description(  # noqa: PLR0913 — the same keyword-only seams as 
         raise DescriptionNotSavedError(
             "description_not_saved", f"the issue body could not be saved (reference {error_id})"
         ) from None
-    return {"written": True, "description": saved.body or None}
+    return {"written": True, "description": issue_description(saved.body or "")}
+
+
+def apply_issue_state(
+    ref: IssueRef, wanted: IssueState, target: GitTarget, transport: httpx.BaseTransport | None
+) -> None:
+    if target.work_item_side.provider not in ("github", "gitlab"):
+        raise NotImplementedError("Issue state write-back is unsupported for this provider")
+    if not sync_enabled(target):
+        raise ValueError("Issue sync is not configured")
+    provider = _provider(ref.project, target, transport)
+    issue = run_sync(provider.fetch_issue(ref.number))
+    if "pull_request" in issue.raw_data or issue.state not in ("open", "closed"):
+        raise ValueError("The provider did not return an open or closed issue")
+    if issue.state != wanted:
+        change_state = provider.close_issue if wanted == "closed" else provider.reopen_issue
+        if not run_sync(change_state(ref.number)):
+            raise httpx.HTTPError("The provider rejected the issue state change")
 
 
 def _is_missing(exc: Exception) -> bool:
@@ -334,10 +406,8 @@ def _status_for(issue_state: str, card_status: str) -> str | None:
 def _mirror(card: Card, ref: IssueRef, issue: IssueData) -> dict[str, Any]:
     """The card fields the issue overwrites — the provider-wins rule, in code.
 
-    Every mirrored value is taken from the issue unconditionally — that IS the
-    conflict rule; a local edit is not consulted, so it cannot win. The final
-    comparison against the card only drops no-op writes, it never protects a
-    local value.
+    A pending state confirmation keeps the board status and last sync error
+    while the issue's other fields continue to mirror.
 
     Reads only normalised ``IssueData``, so nothing host-shaped reaches a card:
     GitHub's ``[{"name": "bug"}]`` and GitLab's ``["bug"]`` have both already
@@ -347,14 +417,16 @@ def _mirror(card: Card, ref: IssueRef, issue: IssueData) -> dict[str, Any]:
     assignee, correlation_key. Those are planning-only and survive a sync
     untouched no matter what the issue says.
     """
-    changes: dict[str, Any] = {"github_sync_error": None, "issue_ref": str(ref)}
+    changes: dict[str, Any] = {"issue_ref": str(ref)}
+    if card.issue_intent[0] is None:
+        changes["github_sync_error"] = None
 
     if issue.title:
         changes["title"] = issue.title  # Provider wins: the issue's title is the title.
 
     # Provider wins: the issue's body is the card's description (RFC-0020 §3.6
     # classifies it mirrored, exactly like the title, so no field has two owners).
-    changes["description"] = issue.body or None
+    changes["description"] = issue_description(issue.body)
 
     # Provider wins: labels are the issue's.
     changes["labels"] = [name for name in issue.labels if isinstance(name, str)]
@@ -362,86 +434,20 @@ def _mirror(card: Card, ref: IssueRef, issue: IssueData) -> dict[str, Any]:
     if issue.state:
         changes["issue_state"] = issue.state
         status = _status_for(issue.state, card.status)
-        if status is not None:
+        if status is not None and card.issue_intent[0] is None:
             changes["status"] = status  # Provider wins on open/closed.
 
     return {field: v for field, v in changes.items() if getattr(card, field) != v}
 
 
-def sync_card(  # noqa: PLR0913 — keyword-only seams: which settings, which transport, and
-    # WHO the call is for (#334). An options object would hide the actor at the call
-    # sites, which is the one thing this signature exists to make visible.
-    store: CardStore,
-    card: Card,
-    *,
-    settings: Settings | None = None,
-    transport: httpx.BaseTransport | None = None,
-    actor: str = SYSTEM_ACTOR,
-    audit: AuditStore | None = None,
-) -> dict[str, Any]:
-    """Open-or-adopt the card's issue and mirror it back down. Never raises.
+def _sync_failure(card: Card, exc: Exception, *, recovering: bool = False) -> str:
+    reference = error_reference(logger, f"issue sync failed for {card.card_key}", exc)
+    return (
+        _POSSIBLE_DUPLICATE if recovering else f"the provider call failed (reference {reference})"
+    )
 
-    Idempotent: a card that already carries an ``issue_ref`` is adopted and
-    mirrored, never re-created, so calling this twice opens one issue.
 
-    On failure the card is marked (``github_sync_error``) and ``ok=False`` is
-    returned — the board neither 500s nor pretends the sync happened.
-    """
-    if card.is_investigation:
-        return {"ok": False, "skipped": "investigation_card"}
-    settings = settings or get_settings()
-    # THIS CARD's repository (RFC-0020 §3.3 phase 8): the one it names, else the one
-    # its issue lives in, else the tenant default. A card imported from a GitLab
-    # repo therefore syncs back to GitLab even when the tenant's default repository
-    # is on GitHub — the provider, the host and the credential all come from that
-    # repository's connection.
-    target = store.git_target_for_card(card, settings, actor=actor, audit=audit)
-    if not sync_enabled(target):
-        return {"synced": False, "ok": True, "reason": "github sync not configured"}
-
-    ref = IssueRef.parse(card.issue_ref)
-    created = ref is None
-    try:
-        if ref is None:
-            ref, issue = _open_issue(card, target=target, transport=transport)
-        else:
-            issue = _fetch_issue(ref, target=target, transport=transport)
-    except Exception as exc:  # noqa: BLE001 — the never-raises contract IS the
-        # feature, and the blast radius widened with RFC-0020: behind the protocol
-        # sits third-party provider code we do not control (a malformed GitLab
-        # payload is a KeyError, an unimplemented host surface a
-        # NotImplementedError). Naming a list of exception types would mean an
-        # unlisted one 500s the board — precisely the outcome this clause exists
-        # to prevent. Nothing is swallowed: the FULL failure goes to the log, and
-        # a correlation id lands on the card (so the board shows it) and in the
-        # return value the caller audits.
-        #
-        # The exception's own text used to be that reason. It reaches an API
-        # response (`POST /cards/{key}:sync`), and it is written by third-party
-        # provider code and the stdlib: a DNS failure names an internal host, a
-        # file error names a path on disk (CodeQL py/stack-trace-exposure,
-        # CWE-209). The id is greppable in the log, where the detail belongs.
-        error_id = error_reference(logger, f"issue sync failed for {card.card_key}", exc)
-        reason = f"the provider call failed (reference {error_id})"
-        changes: dict[str, Any] = {"github_sync_error": reason}
-        if _is_missing(exc):
-            # Deleted or transferred on the host (RFC-0020 §3.6). The card is
-            # marked, NOT deleted: human planning data is not destroyed by a 404.
-            changes["issue_state"] = "missing"
-        store.update(card.card_key, changes)
-        return {"synced": False, "ok": False, "created": False, "error": reason}
-
-    changes = _mirror(card, ref, issue)
-    try:
-        if changes:
-            store.update(card.card_key, changes)
-    except DuplicateIssueRefError:
-        # Another card in this tenant already holds this issue (RFC-0020 §3.6's
-        # unique index). One issue, one card — so this sync stops rather than
-        # producing a second projection of the same work.
-        reason = f"another card already tracks {ref}"
-        store.update(card.card_key, {"github_sync_error": reason})
-        return {"synced": False, "ok": False, "created": created, "error": reason}
+def _sync_success(ref: IssueRef, changes: dict[str, Any], *, created: bool) -> dict[str, Any]:
     return {
         "synced": True,
         "ok": True,
@@ -449,6 +455,222 @@ def sync_card(  # noqa: PLR0913 — keyword-only seams: which settings, which tr
         "issue_ref": str(ref),
         "mirrored": sorted(k for k in changes if k != "github_sync_error"),
     }
+
+
+def _sync_existing_issue(
+    store: CardStore, card: Card, target: GitTarget, transport: httpx.BaseTransport | None
+) -> dict[str, Any]:
+    if not sync_enabled(target):
+        return {"synced": False, "ok": True, "reason": _SYNC_UNCONFIGURED}
+    try:
+        ref = IssueRef.parse(card.issue_ref)
+        if ref is None:
+            raise ValueError("invalid issue reference")
+        issue = _fetch_issue(ref, target=target, transport=transport)
+    except Exception as exc:  # noqa: BLE001 — provider failures belong on the card
+        reason = _sync_failure(card, exc)
+        changes: dict[str, Any] = {"github_sync_error": reason}
+        if _is_missing(exc):
+            changes["issue_state"] = "missing"
+        store.update_issue_mirror(card, changes)
+        return {"synced": False, "ok": False, "created": False, "error": reason}
+
+    changes = _mirror(card, ref, issue)
+    try:
+        if changes:
+            store.update_issue_mirror(card, changes)
+    except DuplicateIssueRefError:
+        reason = f"another card already tracks {ref}"
+        store.update_issue_mirror(card, {"github_sync_error": reason})
+        return {"synced": False, "ok": False, "created": False, "error": reason}
+    return _sync_success(ref, changes, created=False)
+
+
+def _recover_pinned_issue(
+    target: GitTarget, project: str, attempt: str, transport: httpx.BaseTransport | None
+) -> IssueData | None:
+    if target.work_item_side.provider != "github" or not sync_enabled(target):
+        raise ValueError("The provider cannot list all issues for recovery")
+    provider = _provider(project, target, transport)
+    if not isinstance(provider, HttpGitHubProvider):
+        raise ValueError("The provider cannot list all issues for recovery")
+    return run_sync(_recover_issue(provider, attempt))
+
+
+def _complete_issue_create(
+    store: CardStore,
+    card: Card,
+    pinned: IssueCreateTarget,
+    issue: IssueData,
+    *,
+    created: bool,
+) -> dict[str, Any]:
+    ref = IssueRef(pinned.project, issue.number)
+    changes = _mirror(card, ref, issue)
+    changes["github_sync_error"] = None
+    if pinned.repository_id is not None and pinned.repository_id != card.repository_id:
+        changes["repository_id"] = pinned.repository_id
+    try:
+        settled = store.finish_issue_create(card, changes)
+    except DuplicateIssueRefError:
+        reason = f"another card already tracks {ref}"
+        store.finish_issue_create(card, {"github_sync_error": reason})
+        return {"synced": False, "ok": False, "created": created, "error": reason}
+    if settled is None or settled.issue_ref != str(ref):
+        return {
+            "synced": False,
+            "ok": False,
+            "created": created,
+            "error": "issue create attempt changed",
+        }
+    return _sync_success(ref, changes, created=created)
+
+
+def _post_reserved_issue(
+    store: CardStore,
+    card: Card,
+    pinned: IssueCreateTarget,
+    target: GitTarget,
+    transport: httpx.BaseTransport | None,
+) -> dict[str, Any]:
+    attempt = card.issue_create_attempt
+    if attempt is None:
+        return {"synced": False, "ok": False, "reason": "issue create attempt changed"}
+    try:
+        issue = _open_issue(card, attempt, pinned.project, target=target, transport=transport)
+    except Exception as exc:  # noqa: BLE001 — unknown POST outcomes must remain recoverable
+        reason = _sync_failure(card, exc)
+        store.finish_issue_create(
+            card, {"github_sync_error": reason}, clear=isinstance(exc, _DefiniteIssueCreateError)
+        )
+        return {"synced": False, "ok": False, "created": False, "error": reason}
+    return _complete_issue_create(store, card, pinned, issue, created=True)
+
+
+def _resume_issue_create(
+    store: CardStore,
+    card: Card,
+    pinned: IssueCreateTarget,
+    target: GitTarget,
+    transport: httpx.BaseTransport | None,
+) -> dict[str, Any]:
+    attempt = card.issue_create_attempt
+    if attempt is None:
+        return {"synced": False, "ok": False, "reason": "issue create attempt changed"}
+    try:
+        issue = _recover_pinned_issue(target, pinned.project, attempt, transport)
+    except Exception as exc:  # noqa: BLE001 — an incomplete search cannot justify a new POST
+        reason = _sync_failure(card, exc, recovering=True)
+        store.finish_issue_create(card, {"github_sync_error": reason})
+        return {"synced": False, "ok": False, "created": False, "error": reason}
+    if issue is not None:
+        return _complete_issue_create(store, card, pinned, issue, created=False)
+
+    reserved = store.retry_issue_create(card)
+    if reserved is None:
+        return {"synced": False, "ok": False, "reason": "issue create attempt changed"}
+    return _post_reserved_issue(store, reserved, pinned, target, transport)
+
+
+def _sync_issue_create(  # noqa: PLR0911, PLR0913 — early exits for distinct sync outcomes
+    store: CardStore,
+    card: Card,
+    settings: Settings,
+    *,
+    transport: httpx.BaseTransport | None,
+    actor: str,
+    audit: AuditStore | None,
+    automatic: bool,
+) -> dict[str, Any]:
+    target: GitTarget | None = None
+
+    def pin(current: Card) -> IssueCreateTarget | None:
+        nonlocal target
+        target = store.git_target_for_card(current, settings, actor=actor, audit=audit)
+        project = target.work_item_side.project
+        if not sync_enabled(target) or (
+            automatic and (project is None or current.status != "ready")
+        ):
+            return None
+        if project is None:
+            raise ValueError("cannot open an issue: no work-item project is configured")
+        return IssueCreateTarget.from_target(target, project)
+
+    try:
+        reservation = store.reserve_issue_create(card.card_key, pin)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — configuration failures belong on the card
+        reason = _sync_failure(card, exc)
+        store.update_issue_mirror(card, {"github_sync_error": reason}, expected=card)
+        return {"synced": False, "ok": False, "created": False, "error": reason}
+    if reservation is None:
+        return {"synced": False, "ok": False, "reason": "card no longer exists"}
+
+    card, encoded, created = reservation
+    if card.issue_ref is not None:
+        target = store.git_target_for_card(card, settings, actor=actor, audit=audit)
+        return _sync_existing_issue(store, card, target, transport)
+    if card.issue_create_attempt is None:
+        return {"synced": False, "ok": True, "reason": _SYNC_UNCONFIGURED}
+    started_at = card.issue_create_started_at
+    if not created and (
+        started_at is None or started_at >= datetime.now(UTC) - _ISSUE_CREATE_RECOVERY_GRACE
+    ):
+        store.finish_issue_create(card, {"github_sync_error": _ISSUE_CREATION_IN_PROGRESS})
+        return {
+            "synced": False,
+            "ok": False,
+            "created": False,
+            "error": _ISSUE_CREATION_IN_PROGRESS,
+        }
+
+    try:
+        pinned = IssueCreateTarget.model_validate_json(encoded or "")
+        if target is None:
+            target = store.git_target_for_issue_create(
+                card, pinned, settings, actor=actor, audit=audit
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — configuration failures belong on the card
+        reason = _sync_failure(card, exc)
+        store.finish_issue_create(card, {"github_sync_error": reason})
+        return {"synced": False, "ok": False, "created": False, "error": reason}
+
+    sync = _post_reserved_issue if created else _resume_issue_create
+    return sync(store, card, pinned, target, transport)
+
+
+def sync_card(  # noqa: PLR0913 — independent settings, audit and transport seams
+    store: CardStore,
+    card: Card,
+    *,
+    settings: Settings | None = None,
+    transport: httpx.BaseTransport | None = None,
+    actor: str = SYSTEM_ACTOR,
+    audit: AuditStore | None = None,
+    automatic: bool = False,
+) -> dict[str, Any]:
+    """Mirror an existing issue, or reserve and settle an issue-create attempt."""
+    if card.is_investigation:
+        return {"ok": False, "skipped": "investigation_card"}
+    settings = settings or get_settings()
+    store = store.scoped(card.tenant_id)
+    if card.issue_ref is None:
+        lock = _ISSUE_CREATE_LOCKS[hash((card.tenant_id, card.card_key)) % len(_ISSUE_CREATE_LOCKS)]
+        with lock:
+            return _sync_issue_create(
+                store,
+                card,
+                settings,
+                transport=transport,
+                actor=actor,
+                audit=audit,
+                automatic=automatic,
+            )
+    target = store.git_target_for_card(card, settings, actor=actor, audit=audit)
+    return _sync_existing_issue(store, card, target, transport)
 
 
 def maybe_sync(  # noqa: PLR0913 — keyword-only seams: which settings, which transport, and
@@ -479,10 +701,15 @@ def maybe_sync(  # noqa: PLR0913 — keyword-only seams: which settings, which t
     """
     if card.is_investigation:
         return None
-    settings = settings or get_settings()
-    target = store.git_target_for_card(card, settings, actor=actor, audit=audit)
-    if not sync_enabled(target):
+    if not (card.issue_ref or card.issue_create_attempt or card.status == "ready"):
         return None
-    if not card.issue_ref and not (card.status == "ready" and target.work_item_side.project):
-        return None
-    return sync_card(store, card, settings=settings, transport=transport, actor=actor, audit=audit)
+    result = sync_card(
+        store,
+        card,
+        settings=settings,
+        transport=transport,
+        actor=actor,
+        audit=audit,
+        automatic=True,
+    )
+    return None if result.get("reason") == _SYNC_UNCONFIGURED else result

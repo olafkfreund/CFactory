@@ -134,6 +134,27 @@ def oidc_actor(id_token: str | None, settings: Settings) -> str | None:
     unset accepts any token from the issuer, which is the right default for a
     single-realm deployment and is documented as such on the setting.
     """
+    claims = verified_oidc_claims(id_token, settings)
+    return _claim_actor(claims) if claims is not None else None
+
+
+def oidc_email(id_token: str | None, settings: Settings) -> str | None:
+    """Return the usable email claim in a verified token."""
+    claims = verified_oidc_claims(id_token, settings)
+    return email_from_verified_claims(claims) if claims is not None else None
+
+
+def email_from_verified_claims(claims: dict[str, object]) -> str | None:
+    email = claims.get("email")
+    if not isinstance(email, str) or not email or claims.get("email_verified", True) is not True:
+        return None
+    if any(c.isspace() or ord(c) < _FIRST_PRINTABLE for c in email):
+        return None
+    return email
+
+
+def verified_oidc_claims(id_token: str | None, settings: Settings) -> dict[str, object] | None:
+    """Verify the token once, including for callers whose token has no email."""
     if not id_token or not settings.oidc_issuer:
         return None
     # nginx forwards the whole header value, which is "Bearer <token>".
@@ -144,7 +165,7 @@ def oidc_actor(id_token: str | None, settings: Settings) -> str | None:
         client = _jwks_client(settings)
         if client is None:
             return None
-        claims = jwt.decode(
+        return jwt.decode(
             token,
             client.get_signing_key_from_jwt(token).key,
             algorithms=list(_ALGORITHMS),
@@ -171,7 +192,6 @@ def oidc_actor(id_token: str | None, settings: Settings) -> str | None:
             type(exc).__name__,
         )
         return None
-    return _claim_actor(claims)
 
 
 def identity_dep(

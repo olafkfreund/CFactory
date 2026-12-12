@@ -8,7 +8,8 @@ from math import trunc
 from pathlib import Path
 
 import pytest
-from cfactory import api_deps, auth, mcp, projects, routes_git_config
+from cfactory import api_deps, auth, mcp, projects, registry, routes_git_config
+from cfactory.access import CardAccess
 from cfactory.app import create_app
 from cfactory.audit import AuditStore
 from cfactory.auth import READ
@@ -169,3 +170,100 @@ def test_rest_and_mcp_are_read_scoped_and_tenant_bound(
     )
     assert denied.status_code == 403
     assert "read" in denied.json()["detail"]
+
+
+def test_hidden_projects_do_not_shape_visible_names(tmp_path: Path) -> None:
+    cards = CardStore(f"sqlite:///{tmp_path / 'cards.db'}")
+    store = cards.scoped("acme")
+    conn = store.create_connection(GitConnectionCreate())
+    store.create_repository(
+        conn.id, GitRepositoryCreate(project="acme/widgets", aifactory_project_id="p-vis")
+    )
+    store.create_repository(
+        conn.id, GitRepositoryCreate(project="other/widgets", aifactory_project_id="p-hid")
+    )
+
+    access = CardAccess(mode="grants", roles={"p-vis": "viewer"})
+    visible = projects.list_projects(store, access)
+    assert len(visible) == 1
+    assert visible[0]["id"] == "p-vis"
+    assert visible[0]["name"] == "widgets"
+    assert visible[0]["slug"] == "widgets"
+    own_id_slug = f"widgets-{projects.slugify('p-vis', 'project')[:8]}"
+    assert projects.resolve_project(store, own_id_slug, access) == {"project": visible[0]}
+
+    admin_list = projects.list_projects(store, CardAccess(mode="grants", org_admin=True))
+    assert admin_list == projects.list_projects(store)
+
+
+def test_hidden_registry_slug_is_not_reserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cards = CardStore(f"sqlite:///{tmp_path / 'cards.db'}")
+    store = cards.scoped("default")
+    conn = store.create_connection(GitConnectionCreate())
+    store.create_repository(
+        conn.id, GitRepositoryCreate(project="acme/widgets", aifactory_project_id="p-vis")
+    )
+    settings = Settings(
+        aifactory_grants="org-one:grants-sentinel-secret",
+        aifactory_grants_url="https://grants.test",
+        aifactory_registry="org-one:registry-key",
+    )
+    monkeypatch.setattr(registry, "_snapshots", {})
+    own_id_slug = f"widgets-{projects.slugify('p-vis', 'project')[:8]}"
+    # Two hidden slugs take the visible project's bare and id forms, so the admin
+    # listing gives it a counter slug that only the hidden collision explains.
+    snapshot = tuple(
+        registry.RegistryProject(
+            id=project_id,
+            slug=slug,
+            name="widgets",
+            team_id=None,
+            archived=False,
+            repositories=(),
+        )
+        for project_id, slug in (("p-hid", "widgets"), ("p-hid2", own_id_slug))
+    )
+    monkeypatch.setattr(registry, "fetch_registry", lambda *_args, **_kwargs: snapshot)
+
+    viewer_projects = projects.list_projects(
+        store, CardAccess(mode="grants", roles={"p-vis": "viewer"}), settings=settings
+    )
+    assert len(viewer_projects) == 1
+    assert viewer_projects[0]["id"] == "p-vis"
+    assert viewer_projects[0]["slug"] == "widgets"
+
+    admin_projects = projects.list_projects(
+        store, CardAccess(mode="grants", org_admin=True), settings=settings
+    )
+    manual_for_admin = next(p for p in admin_projects if p["id"] == "p-vis")
+    assert manual_for_admin["slug"] == f"{own_id_slug}-2"
+
+    # The narrowed promise: the viewer's own forms resolve, the collision-only one does not.
+    viewer = CardAccess(mode="grants", roles={"p-vis": "viewer"})
+    for ref in ("widgets", own_id_slug, "p-vis"):
+        assert projects.resolve_project(store, ref, viewer, settings=settings) == {
+            "project": viewer_projects[0]
+        }
+    assert projects.resolve_project(store, f"{own_id_slug}-2", viewer, settings=settings) == {
+        "error": "unknown"
+    }
+
+
+def test_synthetic_repo_id_link_shows_only_linked_row(tmp_path: Path) -> None:
+    cards = CardStore(f"sqlite:///{tmp_path / 'cards.db'}")
+    store = cards.scoped("acme")
+    conn = store.create_connection(GitConnectionCreate())
+    row_a = store.create_repository(conn.id, GitRepositoryCreate(project="other/unlinked"))
+    synthetic_id = f"repo:{row_a.id}"
+    row_b = store.create_repository(
+        conn.id, GitRepositoryCreate(project="acme/linked", aifactory_project_id=synthetic_id)
+    )
+
+    visible = projects.list_projects(
+        store, CardAccess(mode="grants", roles={synthetic_id: "viewer"})
+    )
+    assert len(visible) == 1
+    assert visible[0]["id"] == synthetic_id
+    assert visible[0]["repository_ids"] == [row_b.id]

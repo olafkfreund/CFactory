@@ -64,3 +64,18 @@ def test_clone_url_keeps_a_self_hosted_api_host():
 def test_clone_url_returns_none_rather_than_guessing():
     assert clone_url("github", "https://api.github.com", None) is None
     assert clone_url("gitlab", None, "g/p") is None
+
+
+def test_clone_url_keeps_gitlab_mount_path():
+    assert (
+        clone_url("gitlab", "https://gitlab.acme.dev/mount/api/v4", "g/p")
+        == "https://gitlab.acme.dev/mount/g/p.git"
+    )
+    assert (
+        clone_url("gitlab", "https://gitlab.acme.dev/mount", "g/p")
+        == "https://gitlab.acme.dev/mount/g/p.git"
+    )
+    assert (
+        clone_url("gitlab", "https://gitlab.acme.dev/a/b/api/v4", "g/p")
+        == "https://gitlab.acme.dev/a/b/g/p.git"
+    )

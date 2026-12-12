@@ -29,21 +29,25 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 from cfactory import auth, card_ops, config, github_sync, mcp
+from cfactory.access import CardAccess
 from cfactory.app import audit_dep, cards_store_dep, create_app
 from cfactory.audit import AuditStore
 from cfactory.card_ops import AuditContext
 from cfactory.cards import CardCreate, CardStore, CardUpdate
 from cfactory.config import Settings
+from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
 from cfactory.github_sync import (
     DescriptionNotSavedError,
     IssueRef,
     maybe_push_description,
     sync_card,
 )
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from cfactory.api_deps import action_transport_dep  # isort: skip
@@ -107,6 +111,8 @@ class FakeGitHub:
             # same transport and must not be mistaken for an issue.
             if request.method == "POST" and request.url.path.endswith("/issues"):
                 self.issue = {**self.issue, "body": json.loads(request.content).get("body")}
+            if request.method == "GET" and request.url.path.endswith("/issues"):
+                return httpx.Response(200, json=[])
             return httpx.Response(200, json=self.issue)
 
         return httpx.MockTransport(handler)
@@ -198,16 +204,23 @@ def test_a_new_issue_body_carries_the_description(cards, ctx, github):
     card = _make(cards, ctx, github, status="ready", description="## Why\n\nIt is slow.")
 
     body = json.loads(github.posts[0].content)["body"]
+    marker, body = body.split("\n", 1)
+    assert github_sync.issue_create_markers(marker)
     assert body.startswith(f"_Planned on the CFactory board as `{card.card_key}`._\n\n## Why")
     assert "It is slow." in body
     assert body.index("It is slow.") < body.index("- [ ] p99 < 100ms")
     assert card.description == body
+    updated = _update(cards, ctx, github, card, description="edited brief")
+    assert updated.description == "edited brief"
+    assert github.issue["body"] == marker + "\nedited brief"
 
 
 def test_a_new_issue_body_without_a_description_is_unchanged(cards, ctx, github):
     card = _make(cards, ctx, github, status="ready")
 
-    assert json.loads(github.posts[0].content)["body"] == (
+    marker, body = json.loads(github.posts[0].content)["body"].split("\n", 1)
+    assert github_sync.issue_create_markers(marker)
+    assert body == (
         f"_Planned on the CFactory board as `{card.card_key}`._\n"
         "\n## Acceptance Criteria\n\n- [ ] p99 < 100ms"
     )
@@ -379,12 +392,18 @@ def test_a_recovered_sync_clears_the_error(cards, ctx):
     broken = FakeGitHub(status_code=500)
     card = _make(cards, ctx, broken, status="ready")
     assert card.github_sync_error
+    cards.update(
+        card.card_key, {"issue_create_started_at": datetime.now(UTC) - timedelta(seconds=121)}
+    )
 
     healthy = FakeGitHub()
     result = card_ops.sync_card_github(cards, ctx, card.card_key, transport=healthy.transport())
 
     assert result["card"]["github_sync_error"] is None
     assert result["card"]["issue_ref"] == f"{_REPO}#42"
+    assert len(healthy.posts) == 1
+    assert [request.url.params["state"] for request in healthy.gets] == ["all"]
+    assert broken.posts[0].content != healthy.posts[0].content
 
 
 # ── both surfaces (RFC-0019 §3.3 — the parity law) ───────────────────────────
@@ -471,9 +490,7 @@ def test_push_of_the_body_the_host_already_has_writes_nothing(cards, ctx, github
     card = _linked(cards, ctx, github)
     github.issue |= {"body": "edited on the host"}
 
-    result = maybe_push_description(
-        cards, card, "edited on the host", transport=github.transport()
-    )
+    result = maybe_push_description(cards, card, "edited on the host", transport=github.transport())
 
     assert github.patches == []
     assert result == {"written": False, "description": "edited on the host"}
@@ -515,9 +532,7 @@ def test_a_failed_push_reports_a_reference_and_nothing_else(cards, ctx, github):
     assert cards.get(card.card_key).model_dump() == card.model_dump()
 
 
-def test_push_is_not_an_event_without_an_issue_or_with_sync_off(
-    cards, ctx, github, monkeypatch
-):
+def test_push_is_not_an_event_without_an_issue_or_with_sync_off(cards, ctx, github, monkeypatch):
     unlinked = _make(cards, ctx, github, status="backlog")
     assert maybe_push_description(cards, unlinked, "x", transport=github.transport()) is None
 
@@ -553,9 +568,7 @@ def _update(cards, ctx, github, card, **changes):
     )
 
 
-def test_updating_a_linked_cards_description_writes_the_issue(
-    cards, ctx, audit, github, intake
-):
+def test_updating_a_linked_cards_description_writes_the_issue(cards, ctx, audit, github, intake):
     card = _linked(cards, ctx, github)
     intake.clear()
 
@@ -590,9 +603,7 @@ def test_a_null_description_clears_the_issue_body(cards, ctx, github):
     assert updated.description is None
 
 
-def test_a_conflicting_description_refuses_the_whole_update(
-    cards, ctx, audit, github, intake
-):
+def test_a_conflicting_description_refuses_the_whole_update(cards, ctx, audit, github, intake):
     card = _linked(cards, ctx, github, status="ready", tier="medium")
     intake.clear()
     github.issue |= {"body": "edited on the host"}
@@ -683,9 +694,7 @@ def test_a_store_failure_after_the_write_leaves_the_host_ahead_and_a_sync_heals_
     assert cards.get(card.card_key).description == "new body"
 
 
-def test_creating_a_card_cannot_adopt_an_issue_and_bring_a_description(
-    cards, ctx, audit, github
-):
+def test_creating_a_card_cannot_adopt_an_issue_and_bring_a_description(cards, ctx, audit, github):
     with pytest.raises(DescriptionNotSavedError) as refused:
         _make(cards, ctx, github, issue_ref=f"{_REPO}#42", description="mine")
 
@@ -742,3 +751,67 @@ def test_rest_and_mcp_refuse_a_conflicting_description_the_same_way(client, card
     assert created.json()["detail"]["reason"] == "description_conflict"
     assert github.patches == []
     assert cards.get(card.card_key).description == "old body"
+
+
+def test_concurrent_card_change_does_not_repeat_description_push(cards, ctx, github, monkeypatch):
+    card = _linked(cards, ctx, github)
+    update = cards.update
+
+    def raced(key, fields, *, expected):
+        assert expected == card
+        update(key, {"priority": 7})
+        return update(key, fields, expected=expected)
+
+    monkeypatch.setattr(cards, "update", raced)
+    with pytest.raises(DescriptionNotSavedError) as refused:
+        _update(cards, ctx, github, card, description="new body")
+    assert refused.value.code == "description_conflict"
+    assert github.methods == ["GET", "PATCH"]
+    assert cards.get(card.card_key).description == "old body"
+
+
+@pytest.mark.parametrize(
+    ("access", "repository_project", "changes", "allowed"),
+    [
+        (CardAccess(mode="grants", roles={"A": "member"}), "B", {}, False),
+        (CardAccess(mode="grants", roles={"A": "member"}), "B", {"issue_ref": None}, False),
+        (CardAccess(mode="grants", roles={"A": "member"}), "A", {}, True),
+        (CardAccess(mode="tenant"), "B", {}, True),
+    ],
+    ids=["denied", "denied-before-link-conflict", "member", "legacy-tenant"],
+)
+def test_description_repository_authorization(  # noqa: PLR0913 — fixtures and authorization cases
+    cards, ctx, github, access, repository_project, changes, allowed
+):
+    connection = cards.create_connection(
+        GitConnectionCreate(provider="github", base_url="https://gh.test")
+    )
+    repository = cards.create_repository(
+        connection.id, GitRepositoryCreate(project=_REPO, aifactory_project_id=repository_project)
+    )
+    card = cards.create(
+        CardCreate(title="work", repository_id=repository.id, issue_ref=f"{_REPO}#42"),
+        project_id="A",
+    )
+
+    before = cards.get(card.card_key)
+
+    def write():
+        return card_ops.update_card(
+            cards,
+            ctx,
+            card.card_key,
+            CardUpdate(description="new brief", **changes),
+            access=access,
+            transport=github.transport(),
+        )
+
+    if allowed:
+        assert write().description == "new brief"
+        assert [r.url.path for r in github.patches] == [f"/repos/{_REPO}/issues/42"]
+    else:
+        with pytest.raises(HTTPException) as denied:
+            write()
+        assert denied.value.status_code in (403, 404)
+        assert github.methods == []
+        assert cards.get(card.card_key) == before

@@ -67,6 +67,8 @@ Revert the commit.
 
 - The PR body carries no `check_plan_evidence.py --pr-body` block: CFactory has no such script.
 - The changed code carries a one-line comment naming #649.
+- After the diff review (ca6b6bb): "github.com stays https" is decided on the lower-cased hostname (`github.com`, `api.github.com`, any port, any provider), not on the raw netloc as the spec's Design says; `http://github.com`, `http://GitHub.com`, `http://API.GITHUB.COM` and `http://api.github.com:80` gave `http://` clone URLs before. For a GitHub connection the clone host for those is `github.com`.
+- After the diff review (ca6b6bb): userinfo in the base URL is dropped from the clone URL.
 
 ## Evidence
 
@@ -75,7 +77,13 @@ Revert the commit.
 - 1: `PYTHONPATH=apps/backend pytest -q tests/test_tfactory_ingest_git_url.py tests/test_git_mixed_resolution.py tests/test_card_stage_actions.py` → 97 passed
 - 1: `python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package scripts` → ratchet PASSED: no changed file regressed; new violations: none.
 - 1: `ruff format --check apps/backend/cfactory/git_config.py tests/test_tfactory_ingest_git_url.py` → 2 files already formatted
+- 1: ca6b6bb
+- 1: after the diff review fixes and the merge of origin/dev, the same three files → 103 passed; ratchet PASSED
 - O1: `PYTHONPATH=apps/backend pytest -q tests/test_tfactory_ingest_git_url.py tests/test_git_mixed_resolution.py tests/test_card_stage_actions.py` → 97 passed, including test_clone_url_keeps_the_scheme_of_an_http_connection
 - O2: `PYTHONPATH=apps/backend pytest -q tests/test_tfactory_ingest_git_url.py tests/test_git_mixed_resolution.py tests/test_card_stage_actions.py` → 97 passed, including test_clone_url_for_github_com_is_always_https
 
 ## Review triage
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 TFactory sends its GITHUB_TOKEN through GIT_ASKPASS to any git_url host, over http too, so an http clone URL can carry it in clear => deferred: #1810
+- claude-diff r1 F2 the github.com-stays-https rule compares the raw netloc, so http://github.com, a mixed-case host or a port gives an http clone URL => fixed (ca6b6bb)
+- claude-diff r1 F3 userinfo in the base URL reaches the clone URL => fixed (ca6b6bb)

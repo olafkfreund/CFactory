@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 623
 author: olafkfreund
 ---
@@ -19,7 +19,7 @@ Narrowed on 2026-12-12. The first draft of this task also scoped the work-item r
 
 ## Proposed outcome
 
-- **O1.** In grants mode, the name and slug `list_projects` gives a person for each visible project are the same as they would be if the hidden projects did not exist, and an id-suffixed slug of a visible project still resolves.
+- **O1.** In grants mode, the name and slug `list_projects` gives a person for each visible project are the same as they would be if the hidden projects did not exist. A visible project still resolves by its id, by the slug the person sees, by `<name>-<id8>` for the name the person sees, and by a repository path.
 - **O2.** Tenant mode, org admins and service keys see exactly the names and slugs they see today.
 
 ## Affected users and systems

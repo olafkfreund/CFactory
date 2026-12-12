@@ -75,3 +75,7 @@ Revert the commit.
 - O2: `PYTHONPATH=apps/backend pytest -q tests/test_card_stage_actions.py` → 65 passed, including test_stop_audit_is_committed_with_the_reservation_and_completed_in_place
 
 ## Review triage
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 a 404 from a not-running service yields outcome stopped while the audit records ok=False status 404 (pre-existing) => rejected: the audit records the upstream's literal answer, and the stopped outcome is derived from it on purpose
+- claude-diff r1 F2 only the upstream_stop_unsupported path is tested => rejected: the other two paths reach the same expression with relay None
+- claude-diff r1 F3 files: omits the intent and spec files in the diff => rejected: workflow artifacts outside files:

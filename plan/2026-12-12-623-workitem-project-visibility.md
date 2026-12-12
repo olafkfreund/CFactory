@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 623
 spec: spec/2026-12-12-623-workitem-project-visibility.md
 coders:

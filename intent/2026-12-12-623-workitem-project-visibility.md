@@ -1,34 +1,36 @@
 ---
-status: approved
+status: draft
 issue: 623
 author: olafkfreund
 ---
 
-# Intent: work-item reads and project slugs respect project visibility
+# Intent: project names and slugs respect project visibility
 
 ## Problem
 
-Since #575, card, investigation and project routes enforce AIFactory project roles in grants mode (a tenant with `CFACTORY_AIFACTORY_GRANTS` and an OIDC issuer). The work-item reads are still tenant-wide for a signed-in person: `routes_workitems.py` (list, search, needs-you count, rollups, tokens, worker progress, cost routing, live progress snapshot, anomalies, item, timeline, process, evidence) and the copilot (`routes_copilot.py`, which answers from every work item). They expose titles, stages, costs and timelines of projects the person cannot see. Separately, `projects.py` computes project slugs over all projects before it filters by visibility, so a visible project's `-<id>` suffix reveals that a hidden project with the same name exists.
+Since #575, card, investigation and project routes enforce AIFactory project roles in grants mode (a tenant with `CFACTORY_AIFACTORY_GRANTS` and an OIDC issuer). `projects.py` `list_projects` still builds every project's name and slug before it filters by visibility:
 
-The git-config reads named in the issue already filter by `CardAccess.project_visible` on `dev`. Live pushes and WebSockets need a per-connection identity first and are split into #636.
+- `derive_projects` renames an AIFactory-linked project to its full repository path when a hidden project has the same short name;
+- `project_slugs` gives a visible project a `-<id>` suffix when a hidden project has the same name.
+
+Both tell a person that a project they cannot see exists, and roughly what it is called.
+
+Narrowed on 2026-12-12. The first draft of this task also scoped the work-item reads and the copilot. Its plan review showed that the card → work-item join is not a safe access boundary: a member can set a card's `correlation_key`. That needs an owner decision, posted on #623, so those reads stay out of this task. Live pushes and WebSockets are #636.
 
 ## Proposed outcome
 
-- **O1.** In grants mode, a person without at least viewer access to a work item's project gets no data about it from any REST work-item read: it is missing from lists, searches, counts, rollups, token totals, anomalies and the live progress snapshot, and the by-key reads answer 404 as for an unknown key.
-- **O2.** A work item maps to a project only through its card (`cards.correlation_key` → `cards.project_id`); one with no card, a card with no project, or cards in different projects is visible only to an org admin.
-- **O3.** The copilot answers a person only from the work items that person can see.
-- **O4.** A project's slug for a person is computed from the projects that person can see, and an id-suffixed slug still resolves.
-- **O5.** Tenant mode, org admins and service keys see exactly what they see today.
+- **O1.** In grants mode, the name and slug `list_projects` gives a person for each visible project are the same as they would be if the hidden projects did not exist, and an id-suffixed slug of a visible project still resolves.
+- **O2.** Tenant mode, org admins and service keys see exactly the names and slugs they see today.
 
 ## Affected users and systems
 
-CFactory backend REST API and the portal views that read it (board, search, rollups, copilot); RFactory reads through the same API.
+CFactory backend: `GET /api/projects`, project resolution (`resolve_project`, the `cfactory_list_projects` and `cfactory_resolve_project` MCP tools), and the portal views that show project names and slugs.
 
 ## Constraints
 
-- No schema change; no change to the MCP or WebSocket surfaces (#636).
-- Fail closed when the mapping is missing or ambiguous.
+- No schema change; no change to the work-item, copilot, MCP-tool or WebSocket code paths beyond what calls `list_projects`.
+- Fail closed: a project whose visibility cannot be decided stays hidden, as today.
 
 ## Open questions
 
-None.
+None. The work-item question is on #623 for the owner.

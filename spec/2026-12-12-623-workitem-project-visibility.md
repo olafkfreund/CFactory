@@ -1,40 +1,36 @@
 ---
-status: approved
+status: draft
 issue: 623
 intent: intent/2026-12-12-623-workitem-project-visibility.md
 ---
 
-# Spec: work-item reads and project slugs respect project visibility
+# Spec: project names and slugs respect project visibility
 
 ## Design
 
-1. **Which work items a person may see** (`apps/backend/cfactory/access.py`). New `visible_correlation_keys(cards: CardStore, access: CardAccess) -> frozenset[str] | None`. It returns `None` (no filter) when `access.mode == "tenant"` or `access.org_admin`. Otherwise it groups `cards.list()` by `correlation_key` (skipping cards without one) into sets of `project_id`. A key is visible only when its set holds exactly one project id, that id is not `None`, and `access.project_visible(id)` is true. Work items with no card are therefore hidden (O2). Ambiguous keys (a bare issue number on cards in two projects) are hidden too.
-2. **A filtered read view** (`apps/backend/cfactory/store.py`). New `typing.Protocol` `WorkItemReader` with `list() -> list[WorkItem]` and `get(correlation_key) -> WorkItem | None`, and a class `VisibleWorkItems(store, keys)` implementing it: `list()` keeps items whose `correlation_key` is in `keys`, and `get()` returns `None` for any other key. The read helpers that take a store, and only read it, are re-annotated from `WorkItemStore` to `WorkItemReader`:
-   - in `copilot/tools.py`: `summarize_timeline`, `rollups`, `token_totals`, `token_by_worker`, `worker_progress`, `cost_routing`, `rollups_summary_line`;
-   - in `copilot/anomalies.py`: `detect_anomalies`, `anomalies_summary_line`;
-   - in `copilot/service.py`: `build_board_snapshot`;
-   - in `task_process.py`: `build_process_detail`.
-   They already call only `list()` and `get()`.
-3. **Dependency** (`apps/backend/cfactory/access.py`). `visible_workitems_dep(store=Depends(store_dep), cards=Depends(cards_store_dep), access=Depends(card_access_dep)) -> WorkItemReader` returns the raw store when the keys are `None`, else `VisibleWorkItems(store, keys)`. Every handler in `routes_workitems.py` that takes `store_dep` takes this instead. By-key handlers keep their existing 404 for a `None` item, so a hidden key looks unknown. `GET /api/progress` takes the keys too (a small `visible_keys_dep`) and drops snapshot items whose `correlation_key` is not visible.
-4. **Copilot.** `Copilot.ask(question, store: WorkItemReader | None = None)` reads from `store or self._store`. `POST /api/copilot/ask` passes the visible reader, so `work_items_considered` counts only visible items (O3).
-5. **Slugs** (`apps/backend/cfactory/projects.py` `list_projects`). Filter by `access.project_visible(...)` first (the existing predicate), then run `project_slugs` over the visible list only. `matching_projects` already accepts the `<name>-<id8>` form for any listed project, so links made by an admin still resolve for a viewer (O4).
+In `apps/backend/cfactory/projects.py` `list_projects`, filter by visibility first, then compute names and slugs over what is left. The visibility rule does not change: a project is visible when `access.project_visible(pid)` is true, where `pid` is its AIFactory project id, or `None` for a manual repository with no AIFactory id.
+
+1. **Manual repositories:** keep a row only when `access.project_visible(row.aifactory_project_id)`, before `derive_projects`. This is the same rule as today, applied per repository instead of per derived project, because a derived project's id is its `aifactory_project_id` or `repo:<id>` (which maps to `None`). `derive_projects` then sees only visible repositories, so its collision rename cannot point at a hidden project.
+2. **Registry projects:** extend with `_registry_project_view(...)` only for snapshot projects where `access.project_visible(project.id)`.
+3. Run `project_slugs` over that list and return it with the slugs; the separate filter at the end goes away.
+
+`matching_projects` already accepts the `<name>-<id8>` form for any listed project, so a suffixed link made by an admin still resolves for a viewer. In tenant mode and for org admins `project_visible` is always true, so the result is the same list in the same order as today (O2).
 
 ## Alternatives rejected
 
-- Adding `project_id` to `WorkItemRow`: a schema change plus a backfill; the card already carries the project.
-- 403 on hidden by-key reads: it reveals that the key exists; 404 matches the card routes (#575).
-- Picking the oldest card for an ambiguous key (`get_by_correlation_key`): that is right for write-back, but wrong for an access decision.
+- **Keep computing over all projects and strip the suffix afterwards.** It needs a second collision pass, and that pass would still be ordered by hidden projects.
+- **Scope the work-item reads in the same PR.** The plan review found a trust problem in the card → work-item join (a member can write `correlation_key`), plus uncovered routes. That is an owner decision on #623.
 
 ## Risks
 
-- `cards.list()` runs once per request in grants mode. Card counts per tenant are small (hundreds). Tenant mode skips it.
-- Work items that never got a card are hidden from non-admins in grants mode. That is the fail-closed choice.
-- A slug can change for a viewer when a hidden colliding project appears or goes. The `-<id8>` form stays stable.
+- A viewer's slug can change when a hidden colliding project appears or goes away. The `-<id8>` form stays stable.
+- A repository whose project is hidden no longer adds itself to a visible project. This cannot happen today: repositories of one derived project share one `aifactory_project_id`, so they are either all visible or all hidden.
 
 ## Verification
 
-- O1: for each work-item route, a grants-mode person with no role on the item's project sees the same response as for a missing key; with viewer access they see the item.
-- O2: unit tests of `visible_correlation_keys`: no card, a card without a project, and two cards in two projects are hidden; org admin and tenant mode get `None`.
-- O3: the copilot test's runner records its context; a hidden item's title is absent and `work_items_considered` counts only visible items.
-- O4: a test with a visible and a hidden project of the same name: the visible one's slug has no suffix for the viewer, and its suffixed form still resolves.
-- O5: the existing work-item, copilot, projects and card-access tests pass unchanged.
+- O1: a grants-mode test with two manual repositories whose projects share a short name and different paths, one project visible:
+  - the visible project gets its bare short name and a bare slug;
+  - its `<name>-<id8>` form still resolves through `resolve_project`;
+  - the hidden project is absent.
+  The same check with a registry project as the hidden one.
+- O2: the existing `tests/test_projects.py` tests pass unchanged; an org-admin access object gives the same list as tenant mode.

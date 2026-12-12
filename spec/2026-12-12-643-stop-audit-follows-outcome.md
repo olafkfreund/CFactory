@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 643
 intent: intent/2026-12-12-643-stop-audit-follows-outcome.md
 ---

@@ -139,6 +139,7 @@ Revert the commit.
 - The tests use two helpers where the plan had one: `_pin(cards, card, settings)` builds the three reservation fields, and `_pending(cards, settings)` applies them to a new card. Test (c) reuses `_pin` for its mid-update write. `_pending` takes no extra card fields; no test needed them.
 - Test (b) compares the stored priority with the card's own value, not a literal.
 - The PR body carries no `check_plan_evidence.py --pr-body` block: CFactory has no such script.
+- Test (e) has a third case, `target-changed`, added after the diff review (3c0ccaa): the pin's host no longer matches, the lookup raises `GitConfigError`, and the edit is accepted and kept after an aged sync. With the catch narrowed to `LookupError` the case fails.
 
 ## Evidence
 
@@ -152,6 +153,7 @@ Revert the commit.
 - O3: `PYTHONPATH=apps/backend pytest -q tests/test_github_sync.py tests/test_status_writeback.py tests/test_cards_api.py tests/test_card_access.py tests/test_mcp_board_tools.py` → 226 passed, including test_an_issue_create_that_starts_mid_update_refuses_the_description
 - O4: `PYTHONPATH=apps/backend pytest -q tests/test_github_sync.py tests/test_status_writeback.py tests/test_cards_api.py tests/test_card_access.py tests/test_mcp_board_tools.py` → 226 passed, including test_other_edits_pass_during_an_unsettled_issue_create
 - O5: `PYTHONPATH=apps/backend pytest -q tests/test_github_sync.py tests/test_status_writeback.py tests/test_cards_api.py tests/test_card_access.py tests/test_mcp_board_tools.py` → 226 passed, including test_a_description_edit_is_kept_where_the_create_cannot_be_recovered[gitlab] and [sync-off]
+- 1: after the merge of origin/dev and the added case, the same five files → 227 passed
 
 ## Review triage
 - claude-plan r1: 3 findings
@@ -163,3 +165,7 @@ Revert the commit.
 - claude-plan r2 F2 the except clause could miss a lookup error => rejected: the known lookup errors are covered, and the trap keeps the catch narrow
 - claude-plan r2 F3 in grants mode a description edit on a pending card becomes a 403 where today it succeeds and is later overwritten => fixed (plan)
 - claude-plan r2 F4 test (e) must pass the github fake transport to sync_card so the no-request assertion means something => fixed (plan)
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 the changed or deleted target path has no test => fixed (3c0ccaa)
+- claude-diff r1 F2 the grants-mode 403 has no test => rejected: accepted side effect stated in D6
+- claude-diff r1 F3 files: omits intent and spec => rejected: workflow artifacts

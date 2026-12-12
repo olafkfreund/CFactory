@@ -63,8 +63,15 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- The PR body carries no `check_plan_evidence.py --pr-body` block: neither CFactory nor the hub's `main` has that script. The body follows the shape of the other CFactory PRs.
+- The ratchet gates `apps/backend` and `scripts` only, so the new test is not typed-checked by it. `ruff check` on the test file reports the same 5 findings as `dev` (4 unused fixture arguments and the import block), none from this change.
 
 ## Evidence
+
+- 1 red: `PYTHONPATH=apps/backend pytest -q tests/test_card_stage_actions.py -k test_an_unsent_stop_is_not_audited_as_succeeded` on the unchanged card_ops.py → 1 failed, `assert (0, True) == (0, False)`
+- 1: `PYTHONPATH=apps/backend pytest -q tests/test_card_stage_actions.py` → 65 passed
+- 1: `ruff format --check apps/backend/cfactory/card_ops.py tests/test_card_stage_actions.py` → 2 files already formatted
+- O1: `PYTHONPATH=apps/backend pytest -q tests/test_card_stage_actions.py` → 65 passed, including test_an_unsent_stop_is_not_audited_as_succeeded
+- O2: `PYTHONPATH=apps/backend pytest -q tests/test_card_stage_actions.py` → 65 passed, including test_stop_audit_is_committed_with_the_reservation_and_completed_in_place
 
 ## Review triage

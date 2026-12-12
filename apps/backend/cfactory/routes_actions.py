@@ -7,7 +7,7 @@ from __future__ import annotations
 import posixpath
 import re
 from http import HTTPStatus
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -28,7 +28,7 @@ router = APIRouter(tags=["actions"])
 
 def _pause_refusal(
     action: PreparedAction, transport: httpx.BaseTransport | None
-) -> dict[str, object] | None:
+) -> dict[str, Any] | None:
     if action.target_service != "aifactory":
         return None
     paths = [action.endpoint, *(step.endpoint for step in action.follow_ups)]
@@ -130,9 +130,12 @@ async def execute_prepared_action(
     single-user mode (no keys) it is open."""
     settings = get_settings()
     refusal = await run_in_threadpool(_pause_refusal, action, transport)
-    result = refusal or await run_in_threadpool(
-        execute_action, action, settings=settings, transport=transport
-    )
+    if refusal is not None:
+        result = refusal
+    else:
+        result = await run_in_threadpool(
+            execute_action, action, settings=settings, transport=transport
+        )
     # Remove also prunes the card from CFactory's own board, not just the
     # upstream factory. The upstream DELETE is best-effort: an orphaned/failed
     # task whose upstream is already gone (404) must STILL leave the cockpit, so

@@ -36,7 +36,7 @@ While a card's issue create is unsettled (`issue_create_attempt` set, no `issue_
   ) -> bool:
       """Whether a sync can still find the issue an unsettled create may have opened.
 
-      Mirrors the condition of ``_recover_pinned_issue``: keep the two in step.
+      Shares ``_recoverable`` with ``_recover_pinned_issue``.
       """
       if not card.issue_create_attempt or card.issue_ref:
           return False
@@ -47,8 +47,13 @@ While a card's issue create is unsettled (`issue_create_attempt` set, no `issue_
           )
       except (ValueError, LookupError):  # unreadable pin, changed or deleted target
           return False
+      return _recoverable(target)
+
+
+  def _recoverable(target: GitTarget) -> bool:
       return target.work_item_side.provider == "github" and sync_enabled(target)
   ```
+  `_recover_pinned_issue` replaces its own `target.work_item_side.provider != "github" or not sync_enabled(target)` with `not _recoverable(target)`, so the two cannot drift.
   One lookup of the pinned target, no host request. `ValueError` covers an unreadable pin and `GitConfigError`; `LookupError` covers `GitResourceNotFoundError`. `HTTPException` (the grants-mode target check) is not caught.
 - **D2.** New function in `apps/backend/cfactory/card_ops.py`, next to `_check_description_retarget`:
   ```python
@@ -67,7 +72,7 @@ While a card's issue create is unsettled (`issue_create_attempt` set, no `issue_
 - **D3.** `_push_description` (about line 709) calls it as its first statement, before the link-change check.
 - **D4.** In `update_card`'s fallback `prepare` (about line 543), inside the existing `if "description" in fields:` branch, call it on the locked card before the `issue_sync_on` check.
 - **D5.** The whole call is refused: the error is raised before `store.update` writes. REST (409 `{"reason", "message"}`) and MCP (`{"error", "reason"}`) already map `DescriptionNotSavedError`; no route or tool change.
-- **D6.** Not refused: a call without `description`, a call whose `description` equals the card's, any call after the create settled, and any call on a card whose create cannot be recovered (non-GitHub work-item host, sync off, pinned target changed or deleted). No audit entry for the refusal.
+- **D6.** Not refused: a call without `description`, a call whose `description` equals the card's, any call after the create settled, and any call on a card whose create cannot be recovered (non-GitHub work-item host, sync off, pinned target changed or deleted). No audit entry for the refusal. In grants mode the lookup runs the target check, so a person without access to the pinned target gets 403 for a description change on such a card, where today the edit succeeds and is later overwritten. That is accepted.
 - **D7.** `docs/guides/planning-board.md`, the description row of the table at about line 1184: add that an edit is also refused with `description_conflict` while the card's issue is being created on a GitHub target.
 - Not in scope: clearing attempts that can never settle (its own issue), a title edit in the same window (the title is host-owned), keeping the edit for a later push, any change to recovery.
 
@@ -92,7 +97,7 @@ While a card's issue create is unsettled (`issue_create_attempt` set, no `issue_
      - `gitlab`: `github_sync.get_settings` patched to `Settings(git_provider="gitlab", github_repo=_REPO, git_provider_token=<fake>)`, and `_pending` built with those settings;
      - `sync-off`: `_pending` built with the module's GitHub settings, then `github_sync.get_settings` patched to the same settings without a token (`Settings(github_repo=_REPO, github_api_url="https://gh.test")`).
 
-     In both: `_update(..., description="new brief")` returns `new brief`; then age `issue_create_started_at` by 121 s and run `github_sync.sync_card`: not ok, `github.methods == []`, the card still has its attempt, no `issue_ref`, and description `new brief`.
+     In both: `_update(..., description="new brief")` returns `new brief`; then age `issue_create_started_at` by 121 s and run `github_sync.sync_card(..., transport=github.transport())`: not ok, `github.methods == []`, the card still has its attempt, no `issue_ref`, and description `new brief`.
 
    Run the five and record the result (a, b, c fail; d and both cases of e pass). Then make the D1–D4 change and the D7 sentence in `docs/guides/planning-board.md`.
 
@@ -139,4 +144,9 @@ None yet.
 - claude-plan r1: 3 findings
 - claude-plan r1 F1 where recovery cannot run (GitLab, sync off, deleted repository or connection) the attempt never clears, so refusing on the attempt alone locks the description for good; the spec's Risks said otherwise => fixed (plan)
 - claude-plan r1 F2 test (b) must assert the MCP mapping => fixed (plan)
-- claude-plan r1 F3 (third finding, as summarised by the manager) => rejected: already stated in the spec
+- claude-plan r1 F3 a description sent with an adoption of the pending issue gets the being-created message, not the separate-calls one => rejected: stated in the spec
+- claude-plan r2: 4 findings
+- claude-plan r2 F1 extract one _recoverable(target) predicate that issue_create_recoverable and _recover_pinned_issue both call => fixed (plan)
+- claude-plan r2 F2 the except clause could miss a lookup error => rejected: the known lookup errors are covered, and the trap keeps the catch narrow
+- claude-plan r2 F3 in grants mode a description edit on a pending card becomes a 403 where today it succeeds and is later overwritten => fixed (plan)
+- claude-plan r2 F4 test (e) must pass the github fake transport to sync_card so the no-request assertion means something => fixed (plan)

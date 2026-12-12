@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 644
 intent: intent/2026-12-12-644-description-edit-pending-create.md
 ---
@@ -31,8 +31,17 @@ def issue_create_recoverable(
         )
     except (ValueError, LookupError):  # unreadable pin, changed or deleted target
         return False
+    return _recoverable(target)
+```
+
+with
+
+```python
+def _recoverable(target: GitTarget) -> bool:
     return target.work_item_side.provider == "github" and sync_enabled(target)
 ```
+
+The provider-and-sync test is one private predicate, `_recoverable(target)`, which `_recover_pinned_issue` also calls for its own guard, so the two cannot drift.
 
 It resolves the same pinned target the recovery resolves, once, and makes no host request. `ValueError` covers an unreadable pin and `GitConfigError` ("issue create target changed"); `LookupError` covers a deleted repository or connection (`GitResourceNotFoundError`). Those mean recovery cannot run, so the answer is no. An `HTTPException` from the grants-mode target check is not caught: it is an authorization answer, as in the sync itself.
 
@@ -74,7 +83,7 @@ The cheap comparison comes first, so a call that does not change the description
 
 - On a recoverable card an edit is refused for as long as the create is unsettled: the 120 s grace, then until a sync recovers the issue or re-sends the create. The message says what to do.
 - Where recovery cannot run, the attempt stays set and the card stays without an issue link. That is today's behaviour and is not changed here; description edits stay possible there.
-- The condition repeats the one in `_recover_pinned_issue`. If recovery later learns another host, this function must follow, or edits on that host are lost again; the function's docstring names the pairing.
+- In grants mode the lookup runs the target check, so a person without access to the pinned target gets 403 for a description change on such a card, where today the edit succeeds and is later overwritten. Accepted: the alternative is a silent loss.
 - A description and an adoption of the pending issue (`allow_issue_adoption`) in one call is refused with this message, not the "separate calls" one. Both ask for separate calls.
 - A title edit in the same window is still overwritten on recovery. The title is host-owned by design; out of scope.
 

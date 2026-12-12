@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 644
 intent: intent/2026-12-12-644-description-edit-pending-create.md
 ---

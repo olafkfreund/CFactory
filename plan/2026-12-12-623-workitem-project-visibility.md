@@ -79,6 +79,11 @@ None yet.
 
 ## Evidence
 
+- 1: `PYTHONPATH=apps/backend pytest tests/test_projects.py tests/test_card_access.py -q` → 67 passed; `PYTHONPATH=apps/backend pytest -q --ignore=tests/test_card_lifecycle_model.py` → 1781 passed, 1 skipped (that file needs factory_cli, absent from the local venv); `ruff check` and `ruff format --check` → clean
+- 1 red: `PYTHONPATH=apps/backend pytest tests/test_projects.py -q` (before the change) → 3 failed: assert 'acme/widgets' == 'widgets'; assert 'widgets-p-vis' == 'widgets'; assert [1, 2] == [2]
+- O1: `PYTHONPATH=apps/backend pytest tests/test_projects.py -q -k "hidden or synthetic"` → passed
+- O2: `PYTHONPATH=apps/backend pytest tests/test_projects.py tests/test_card_access.py -q` → 67 passed (existing tests unchanged; org-admin assertion in test_hidden_projects_do_not_shape_visible_names)
+
 ## Review triage
 
 - codex-plan r1: 11 findings (on the first, wider draft)

@@ -44,7 +44,9 @@ class AIFactoryAdapter(BaseHTTPAdapter):
         question = None
         if reason in ("needs_input", "approval_rejected"):
             try:
-                questions = self._get_json(f"/api/tasks/{task_id}/questions")
+                # Contract (Factory#3906): {task_id, review_reason, questions: [{id, ...}]}.
+                body = self._get_json(f"/api/tasks/{task_id}/questions")
+                questions = body.get("questions") if isinstance(body, dict) else None
                 if isinstance(questions, list):
                     pending = next(
                         (
@@ -59,7 +61,7 @@ class AIFactoryAdapter(BaseHTTPAdapter):
                         question = {
                             key: pending[key]
                             for key in (
-                                "qid",
+                                "id",
                                 "question",
                                 "choices",
                                 "needs_approval",
@@ -71,7 +73,9 @@ class AIFactoryAdapter(BaseHTTPAdapter):
                         }
             except AdapterError:
                 pass  # The pause reason still survives an unavailable question endpoint.
-        slug = first(row, "project_slug", "projectSlug", "project.slug")
+        # AIFactory's Task carries project_id only; its /p/<ref> route matches a
+        # project id before any slug (slugs there are browser-local).
+        slug = first(row, "project_slug", "projectSlug", "project.slug", "project_id", "projectId")
         return AdapterItem(
             correlation_key=str(first(row, "correlation_key", "correlationKey") or task_id),
             service=self.service,

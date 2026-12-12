@@ -131,7 +131,7 @@ describe("needsYou", () => {
       reviewReason: "needs_input",
       project_slug: "widgets",
       question: {
-        qid: "q1", question: "Which format?", choices: ["JSON", "CSV"],
+        id: "q1", question: "Which format?", choices: ["JSON", "CSV"],
         needs_approval: false, status: "open", asked_at: "2026-11-25T10:00:00Z",
         timeout_minutes: 30,
       },

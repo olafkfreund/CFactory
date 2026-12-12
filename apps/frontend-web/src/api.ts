@@ -322,7 +322,7 @@ export const ServiceStateSchema = z.object({
       reviewReason: z.string().optional(),
       question: z
         .object({
-          qid: z.string(),
+          id: z.string(),
           question: z.string(),
           choices: z.array(z.string()).nullable(),
           needs_approval: z.boolean(),
@@ -330,7 +330,9 @@ export const ServiceStateSchema = z.object({
           asked_at: z.string(),
           timeout_minutes: z.number(),
         })
-        .optional(),
+        .optional()
+        // Contract drift drops this one question, not the whole board parse.
+        .catch(undefined),
       project_slug: z.string().optional(),
     })
     .loose()

@@ -517,18 +517,33 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
     # #627: target lookups open their own connections; run them before the card lock,
     # fall back to the locked path if the card moved.
     attempt = dict(fields)
-    sync = _prepare_card_patch(store, current, attempt, access, allow_issue_adoption)
+    sync = _prepare_card_patch(store, ctx, current, attempt, access, allow_issue_adoption)
+    push = None
     if "description" in attempt:
-        attempt["description"] = _saved_description(store, ctx, current, attempt, transport)
+        push = _push_description(store, ctx, current, attempt, transport)
+        if push is not None:
+            attempt["description"] = push["description"]
     updated = store.update(card_key, attempt, expected=current)
     written = attempt
-    if updated is None and "description" in attempt:
-        raise DescriptionNotSavedError("description_conflict", "the card changed; reload and retry")
     if updated is None:
 
         def prepare(card: Card) -> None:
             nonlocal sync
-            sync = _prepare_card_patch(store, card, fields, access, allow_issue_adoption)
+            if push is not None:
+                message = (
+                    "the issue body was already written; reload the card and retry"
+                    if push["written"]
+                    else "the card changed; reload and retry"
+                )
+                raise DescriptionNotSavedError("description_conflict", message)
+            sync = _prepare_card_patch(store, ctx, card, fields, access, allow_issue_adoption)
+            if "description" in fields:
+                preview = card.model_copy(update=fields)
+                if issue_sync_on(store, preview, actor=ctx.actor, audit=ctx.audit):
+                    raise DescriptionNotSavedError(
+                        "description_conflict",
+                        "the card now tracks a synced issue; reload and retry",
+                    )
 
         updated = store.update(card_key, fields, prepare=prepare)
         written = fields
@@ -546,8 +561,9 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
     return result
 
 
-def _prepare_card_patch(
+def _prepare_card_patch(  # noqa: PLR0913 — patch authorization and audit context
     store: CardStore,
+    ctx: AuditContext,
     card: Card,
     fields: dict[str, Any],
     access: CardAccess,
@@ -562,7 +578,7 @@ def _prepare_card_patch(
     )
     if card.issue_ref and retargeting:
         if "description" in fields:
-            _check_description_retarget(store, card, fields)
+            _check_description_retarget(store, ctx, card, fields)
         raise TargetLockedError("target_locked")
     assigning = "project_id" in fields
     if assigning:
@@ -676,23 +692,25 @@ def _deliver_issue_state(
     return None, provider
 
 
-def _check_description_retarget(store: CardStore, card: Card, fields: dict[str, Any]) -> None:
+def _check_description_retarget(
+    store: CardStore, ctx: AuditContext, card: Card, fields: dict[str, Any]
+) -> None:
     preview = card.model_copy(update=fields)
-    if any(issue_sync_on(store, c) for c in (card, preview)):
+    if any(issue_sync_on(store, c, actor=ctx.actor, audit=ctx.audit) for c in (card, preview)):
         raise DescriptionNotSavedError(
             "description_conflict",
             "change the issue link and the description in separate calls",
         )
 
 
-def _saved_description(
+def _push_description(
     store: CardStore,
     ctx: AuditContext,
     card: Card,
     fields: dict[str, Any],
     transport: httpx.BaseTransport | None,
-) -> str | None:
-    """The description to store for an update that names one (CFactory#585).
+) -> dict[str, Any] | None:
+    """Return the provider result, or None for a local description (CFactory#585).
 
     On a card that tracks an issue the description IS the issue body, so it is
     written to the issue first and what the host saved is what gets stored.
@@ -704,8 +722,8 @@ def _saved_description(
         name in fields and fields[name] != getattr(card, name)
         for name in ("issue_ref", "repository_id")
     ):
-        _check_description_retarget(store, card, fields)
-        return description
+        _check_description_retarget(store, ctx, card, fields)
+        return None
     try:
         result = maybe_push_description(
             store,
@@ -718,12 +736,9 @@ def _saved_description(
     except DescriptionNotSavedError:
         _record_push(ctx, card.card_key, ok=False)
         raise
-    if result is None:
-        return description
-    if result["written"]:
+    if result is not None and result["written"]:
         _record_push(ctx, card.card_key, ok=True)
-    saved: str | None = result["description"]
-    return saved
+    return result
 
 
 def sync_card_github(

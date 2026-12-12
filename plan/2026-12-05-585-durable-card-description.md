@@ -211,11 +211,26 @@ Review verification
 - `PATH="$PWD/apps/backend/.venv/bin:$PATH" PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest tests/test_ratchet_foreign_errors.py -q` — Exit 0, 3 passed, including both failures from the full run.
 - `PYTHONPATH=apps/backend apps/backend/.venv/bin/python scripts/dump_api_contract.py --check` — Exit 0, API contract current.
 
+- Steps 8-9 (2026-12-12): `origin/dev` merged (merge commit 961a7c3). The description push runs after `_prepare_card_patch`, outside the card lock. A concurrent change after a push the host saw answers `description_conflict`, and the message says the body was already written. A change after no push (sync off or an unlinked card) uses dev's locked fallback. A concurrent delete raises `CardNotFoundError`.
+
 ## Evidence
+
+- 9 red: `PYTHONPATH=apps/backend <venv>/python -m pytest -q -p no:cacheprovider 'tests/test_github_sync.py::test_description_repository_authorization[denied-done]'` with an unchecked store → exit 1, `Failed: unchecked fixture lookup reached the provider boundary` (Codex run eac89392)
+- 9: same command with the checked lookup → 1 passed
+- 8: `pytest -q --ignore=tests/test_card_lifecycle_model.py` → 1820 passed, 1 skipped; `scripts/dump_api_contract.py --check` → up to date; ruff clean on the changed files
 
 - Step 4 red (tests written before the function), `PYTHONPATH=apps/backend apps/backend/.venv/bin/pytest tests/test_github_sync.py -q`:
   `ImportError: cannot import name 'DescriptionNotSavedError' from 'cfactory.github_sync'` → `1 error during collection`. Green after the function: `34 passed`.
 
 ## Review triage
 
-None yet.
+- codex r1: not obtained (the plan review ran before the triage format was used; its findings are in the plan revision commits)
+- codex r2: 1 finding
+- codex r2 F1 [blocker] issue-body writes are not bound to an authorized repository => fixed (plan step 9, merge commit 961a7c3)
+- claude-diff r1: 6 findings
+- claude-diff r1 F1 the step 9 regression test was already refused by dev's own lookup, so it did not test step 9 => fixed (grants `denied-done` case, red with an unchecked store)
+- claude-diff r1 F2 no red run recorded for step 9 => fixed (Evidence `9 red:`)
+- claude-diff r1 F3 sync-off and unlinked cards refused under concurrency against D8 => fixed (the locked fallback when no push happened)
+- claude-diff r1 F4 a concurrent delete answered conflict, and the conflict after a write did not say the body was saved => fixed (`CardNotFoundError`, clearer message)
+- claude-diff r1 F5 retarget lookups skipped actor and audit => fixed (`ctx` threaded to `issue_sync_on`)
+- claude-diff r1 F6 the plan's coders names agy for steps 8-9 but Codex did them => rejected: a handoff fallback goes in the PR, not the plan (agy failed with denied_actions)

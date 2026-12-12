@@ -753,32 +753,75 @@ def test_rest_and_mcp_refuse_a_conflicting_description_the_same_way(client, card
     assert cards.get(card.card_key).description == "old body"
 
 
-def test_concurrent_card_change_does_not_repeat_description_push(cards, ctx, github, monkeypatch):
+@pytest.mark.parametrize("written", [True, False], ids=["issue-written", "issue-read"])
+def test_concurrent_card_change_does_not_repeat_description_push(
+    cards, ctx, github, monkeypatch, written
+):
     card = _linked(cards, ctx, github)
     update = cards.update
 
-    def raced(key, fields, *, expected):
-        assert expected == card
-        update(key, {"priority": 7})
-        return update(key, fields, expected=expected)
+    if not written:
+        github.issue["body"] = "new body"
+
+    def raced(key, fields, **kwargs):
+        if "expected" in kwargs:
+            update(key, {"priority": 7})
+        return update(key, fields, **kwargs)
 
     monkeypatch.setattr(cards, "update", raced)
     with pytest.raises(DescriptionNotSavedError) as refused:
         _update(cards, ctx, github, card, description="new body")
     assert refused.value.code == "description_conflict"
-    assert github.methods == ["GET", "PATCH"]
+    assert ("already written" in refused.value.message) == written
+    assert "retry" in refused.value.message
+    assert github.methods == (["GET", "PATCH"] if written else ["GET"])
     assert cards.get(card.card_key).description == "old body"
+
+
+@pytest.mark.parametrize("linked", [True, False], ids=["sync-off", "unlinked"])
+def test_concurrent_local_description_update(cards, ctx, github, monkeypatch, linked):
+    if linked:
+        monkeypatch.setattr(github_sync, "get_settings", Settings)
+    card = _make(cards, ctx, github, issue_ref=f"{_REPO}#42" if linked else None)
+    update = cards.update
+
+    def raced(key, fields, **kwargs):
+        if "expected" in kwargs:
+            update(key, {"priority": 7})
+        return update(key, fields, **kwargs)
+
+    monkeypatch.setattr(cards, "update", raced)
+    updated = _update(cards, ctx, github, card, description="new brief")
+    assert updated.description == "new brief"
+    assert updated.priority == 7
+    assert github.methods == []
+
+
+def test_card_deleted_after_issue_write(cards, ctx, github, monkeypatch):
+    card = _linked(cards, ctx, github)
+    update = cards.update
+
+    def raced(key, fields, **kwargs):
+        if "expected" in kwargs:
+            assert cards.delete(key)
+        return update(key, fields, **kwargs)
+
+    monkeypatch.setattr(cards, "update", raced)
+    with pytest.raises(card_ops.CardNotFoundError):
+        _update(cards, ctx, github, card, description="new body")
+    assert github.methods == ["GET", "PATCH"]
 
 
 @pytest.mark.parametrize(
     ("access", "repository_project", "changes", "allowed"),
     [
         (CardAccess(mode="grants", roles={"A": "member"}), "B", {}, False),
+        (CardAccess(mode="grants", roles={"A": "member"}), "B", {"status": "done"}, False),
         (CardAccess(mode="grants", roles={"A": "member"}), "B", {"issue_ref": None}, False),
         (CardAccess(mode="grants", roles={"A": "member"}), "A", {}, True),
         (CardAccess(mode="tenant"), "B", {}, True),
     ],
-    ids=["denied", "denied-before-link-conflict", "member", "legacy-tenant"],
+    ids=["denied", "denied-done", "denied-before-link-conflict", "member", "legacy-tenant"],
 )
 def test_description_repository_authorization(  # noqa: PLR0913 — fixtures and authorization cases
     cards, ctx, github, access, repository_project, changes, allowed

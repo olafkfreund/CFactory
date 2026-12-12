@@ -93,7 +93,7 @@ Source: `apps/backend/cfactory/cards.py`.
 | `card_key` | string, max 128 | auto-assigned `FCT-<n>` | Omit it and the store assigns the next `FCT-<n>` **for this tenant** (highest existing numeric suffix + 1). Supply one that is already taken and you get a **loud 409** (`card already exists`), never a silent overwrite. Immutable after creation — `PATCH` ignores it. | Omit it. Let CFactory number the board. Supply one only when mirroring an id from an external tracker. |
 | `tenant_id` | string, max 64 | `default` | Never set by the caller — it is stamped from the resolved tenant. In single-tenant mode (the default) it is always `default`. See [Multi-Tenant Mode](multi-tenant.md). | Leave it to the server. |
 | `title` | string, 1–512 | **required** | Empty or missing is a **loud 422** from Pydantic validation. | One line of intent, the way you would title a GitHub issue. It becomes the `# heading` of the brief sent upstream. |
-| `description` | string, nullable | `null` | Free-form markdown body (RFC-0020 section 3.6). Where an imported issue's **body** lands. **Mirrored**: the host owns it exactly as it owns the title, so a local edit to a card that tracks an issue is overwritten on the next sync. | Use it for context and links. Do not put the acceptance criteria here and expect them to be verified — they are a separate, structured field, and import deliberately never parses one into the other. |
+| `description` | string, nullable | `null` | Free-form markdown body (RFC-0020 section 3.6). Where an imported issue's **body** lands. **Mirrored**: the host owns it exactly as it owns the title, so on a card that tracks an issue an edit made through `PATCH /api/cards/{key}` or `cfactory_update_card` is written to the issue, replacing its whole body, when the body is unchanged since the card last synced. If the body changed on the host the call is refused with `409` and reason `description_conflict` and nothing is stored: sync the card, then retry. | Use it for context and links. Do not put the acceptance criteria here and expect them to be verified — they are a separate, structured field, and import deliberately never parses one into the other. |
 | `acceptance_criteria` | list of strings | `[]` | Empty is legal and common for a rough backlog entry. It becomes an `## Acceptance Criteria` bullet list in the dispatched brief — **an empty list means the factory gets a title and nothing else to build against**. Silent, and it will show up as a vague build. | Fill it in before you set a tier. This is the only field that tells the factory what "done" means. |
 | `status` | `backlog` \| `ready` \| `in_progress` \| `blocked` \| `done` | `backlog` | Anything outside the five is a **loud 422**. There is no other status space. `ready` **with a tier** is the intake trigger. | `backlog` on create. Promote to `ready` only when the acceptance criteria are real. |
 | `priority` | integer | `0` | **Lower sorts first** — 0 is the top of the backlog, and negatives are legal if you want something above everything. No validation, no range: any int is accepted. Every card at the default `0` means the board falls back to oldest-first. | Leave `0` until ordering matters, then use gaps of 10 (`10`, `20`, `30`) so you can insert between them without renumbering. |
@@ -253,7 +253,7 @@ exactly as a human's PATCH would.
 | `cfactory_list_cards` | read | `status`, `milestone`, `assignee`, `tier` (all optional) | The backlog, highest priority first. Same filters as `GET /api/cards`. |
 | `cfactory_get_card` | read | `card_key` (required) | Full card including `correlation_key`. |
 | `cfactory_create_card` | write | `title` (required); `card_key`, `acceptance_criteria`, `status`, `priority`, `tier`, `assignee`, `milestone`, `correlation_key` | Omit `card_key` for the next `FCT-<n>`. Creating straight into `ready` with a tier dispatches immediately. |
-| `cfactory_update_card` | write | `card_key` (required) + `title`, `acceptance_criteria`, `tier`, `assignee`, `milestone` | Content edits only — the schema deliberately does not expose `status` or `priority`. |
+| `cfactory_update_card` | write | `card_key` (required) + `title`, `description`, `acceptance_criteria`, `tier`, `assignee`, `milestone` | Content edits only — the schema deliberately does not expose `status` or `priority`. |
 | `cfactory_move_card` | write | `card_key`, `status` (both required) | The board move. Moving to `ready` **with a tier** is the intake trigger. |
 | `cfactory_reprioritise_card` | write | `card_key`, `priority` (both required) | Reordering only. |
 | `cfactory_import_cards` | write | `project`, `full` (both optional) | Import the connected repository's **existing** issues as cards (RFC-0020 section 3.6). Idempotent; imported cards are **never `ready`**; pull requests are never imported; poll-based, not live. |
@@ -1001,6 +1001,85 @@ it now).
 
 ---
 
+## The card model: checking admission and board status exhaustively
+
+Two sets of rules in this guide (which stage action is refused and why, and
+which column a work item's state maps to) are also checked by a small finite
+model, `scripts/model_check_cfactory_card.py`. It runs on the Factory hub's
+model checker and calls the real `refuse_reason`, `pending_stages` and
+`card_status_for` in every state it can reach. The recorded result lives in
+`verify/ledger.tsv`.
+
+### What it covers
+
+The model covers sequences without stops. Stop handling is outside its scope.
+
+- 15 named starting cards: a plan, code, test sequence with and without a tier,
+  an intake project and a correlation key; a build-only card; a finished plan
+  with no build; and cards where two refusals apply at once.
+- In every reachable state, each stage is asked for admission. The answer must
+  be the first rule that applies, in this order: `no_tier`,
+  `stage_already_running`, `no_build_to_verify`, `no_intake_project`.
+- A sequence dispatches only its first queued stage, and only while no stage is
+  in flight or failed. An accepted dispatch leaves the card correlated.
+- The pending stages and the board column are compared with the expected value
+  in every state. Test wins over code, code over plan; a failed or stuck stage
+  is `blocked`; a finished plan is never `done`.
+- Every dispatched stage settles as done or failed.
+
+### What it assumes, and what it does not check
+
+The last point holds under one assumption, which every report repeats in its
+`fairness` field: each dispatched stage eventually receives a success, failure
+or stuck event. Nothing is assumed about when a queued stage is dispatched. The
+model cannot show that a remote factory delivers that event.
+
+Dispatch and upstream events are modelled inputs. The model does not run
+`_settle`, the card store, remote dispatch, retries or manual board moves; the
+integration tests cover those. A green result is for the declared model and the
+dependency versions named in the report.
+
+### Running it
+
+Use a trusted local checkout with the test requirements installed in a Python
+3.13 virtualenv, and put that virtualenv's `bin` first on `PATH`: the checker
+starts `python3 -I` from a snapshot of the commit, and that interpreter must see
+the pinned `factory-cli`. Commit your changes first; uncommitted covered files
+are refused.
+
+```bash
+pip install -r apps/backend/requirements.txt -r tests/requirements-test.txt
+python3 -I scripts/model_check_cfactory_card.py --check-engine   # pin only, explores nothing
+factory verify model-check scripts/models/cfactory-card-lifecycle.json
+```
+
+`model-check` prints the report and writes nothing. `exhaustive: true` with
+`progress: passed` means every state was visited. A run that stops at a limit
+(for example `--states 5`) reports `assurance: bounded` and
+`progress: undecided`, which is not a pass. The `model_check` MCP tool of
+`factory mcp` returns the same report.
+
+The runner refuses to explore (exit 2) when the installed `factory-cli` is not
+the commit in `scripts/models/cfactory-card-lifecycle.json`, when
+`model_checker.py` or `model_report.py` differ from the pinned SHA-256 values, or
+when a CFactory helper was imported from outside the checkout.
+
+### Updating the evidence
+
+A change to `card_intake.py`, `cards.py`, `models.py`, `status_taxonomy.py`,
+the vendored `factory_contracts` package, the runner, its descriptor or its pin
+makes the recorded result stale, and `Backend pytest` fails until it is
+refreshed. CI never runs the model; it only reads the ledger from Git.
+
+1. Commit the change.
+2. Run `factory verify run model-cfactory-card-lifecycle --note '<what you checked>'`.
+3. Commit `verify/ledger.tsv` and `verify/history.tsv`. History is append-only.
+
+`verify/red/model-cfactory-card-lifecycle.txt` is the control: the report from a
+disposable copy in which the missing-build guard was removed, where the model
+fails on its first test probe. If you change the row's rule, capture a new
+failing control before recording a green run.
+
 ## Discovery: how an agent finds all this before it has a token
 
 > **As an agent / MCP client**, I want to find out what a service can do
@@ -1101,7 +1180,8 @@ contract an agent actually discovers.
 | Point a second card at an issue another card already tracks | 409 / `another card already tracks issue ...` — one issue, one card, enforced by a unique index | Loud |
 | Import from a repo with more issues than `CFACTORY_IMPORT_MAX` | `truncated: true` in the result and in the board's import summary | Loud |
 | Expect an issue filed a moment ago to be on the board | It appears on the next poll cycle (default 5 min), not instantly — import is **not live** (no webhook receiver) | Documented, and the board's sync line shows how long ago it last read |
-| Edit a mirrored field (title, description, labels, tier, assignee, milestone) on the board | The next poll overwrites it from the issue — the repository is the record of truth (RFC-0003) | **Silent — and intended.** Edit the issue. See the sync guide's mirrored-field table |
+| Edit a mirrored field (title, labels, tier, assignee, milestone) on the board | The next poll overwrites it from the issue — the repository is the record of truth (RFC-0003) | **Silent — and intended.** Edit the issue. See the sync guide's mirrored-field table |
+| Edit `description` on a card whose issue body changed on the host since the last sync | The whole call is refused: `409` with reason `description_conflict` (REST) or `{"error", "reason"}` (MCP); nothing is stored and nothing is sent. Reason `description_not_saved` means the host did not accept the write | **Loud.** Sync the card, then retry |
 | Run more than one replica | Each repository is read by whichever replica claims its poll lease; the worst case is a duplicated read, never a duplicated card | Silent, and safe — the unique `(tenant_id, issue_ref)` index is the guarantee |
 | A provider outage during a poll | The board keeps serving reads with what it has; the failing repository backs off (1, 2, 4 … up to 8 cycles) and recovers on its own | `ok: false` plus the reason on a manual Sync now, and the sync line turns STALE after two cadences |
 | Promote to `ready` with **no tier** | Nothing. Card sits in `ready`. | **Silent — and intended.** It is a real triage state. |

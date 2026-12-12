@@ -34,6 +34,7 @@ from . import (
     routes_install,
     routes_investigations,
     routes_live_agents,
+    routes_projects,
     routes_services,
     routes_well_known,
     routes_workitems,
@@ -74,6 +75,7 @@ from .db import bootstrap_schema
 from .issue_import import poll_forever
 from .mcp import router as mcp_router
 from .progress import get_progress_hub, start_progress, stop_progress
+from .registry import refresh_registry_forever
 from .store import get_store
 from .upstream_ws import start_subscribers
 from .ws import get_manager
@@ -119,6 +121,8 @@ async def lifespan(_app: FastAPI):
         # Poll-based issue reconciliation (RFC-0020 §3.6). NOT live — see
         # cfactory.issue_import. Off unless CFACTORY_IMPORT_POLL is set.
         tasks.append(asyncio.create_task(poll_forever(get_cards_store(settings), settings)))
+    if settings.registry_tenants:
+        tasks.append(asyncio.create_task(refresh_registry_forever(settings, cards.apply_registry)))
     progress_tasks = start_progress(get_progress_hub(), get_manager(), settings)
     try:
         yield
@@ -200,6 +204,7 @@ def create_app() -> FastAPI:
     app.include_router(routes_actions.router)
     app.include_router(routes_cards.router)
     app.include_router(routes_git_config.router)
+    app.include_router(routes_projects.router)
     if get_settings().investigations != "off":
         app.include_router(routes_investigations.router)
     # The git-provider install callback (RFC-0020 §3.4 phase 4). Outside the

@@ -43,16 +43,25 @@
     "/api/cards/{card_key}/actions/code": [
       "post"
     ],
+    "/api/cards/{card_key}/actions/issue-state": [
+      "post"
+    ],
     "/api/cards/{card_key}/actions/plan": [
       "post"
     ],
     "/api/cards/{card_key}/actions/run": [
       "post"
     ],
+    "/api/cards/{card_key}/actions/stop": [
+      "post"
+    ],
     "/api/cards/{card_key}/actions/test": [
       "post"
     ],
     "/api/cards/{card_key}/comments": [
+      "get"
+    ],
+    "/api/cards/{card_key}/stages/{stage}/runs/{run_id}": [
       "get"
     ],
     "/api/cards/{card_key}/sync-github": [
@@ -112,6 +121,9 @@
     "/api/tasks/{correlation_key}/worker-progress": [
       "get"
     ],
+    "/api/tenants/{tenant}/cards/issue-state-pending": [
+      "get"
+    ],
     "/api/tenants/{tenant}/git-capabilities": [
       "get"
     ],
@@ -159,6 +171,12 @@
     ],
     "/api/tenants/{tenant}/git-repositories/{repository_id}:default": [
       "post"
+    ],
+    "/api/tenants/{tenant}/projects": [
+      "get"
+    ],
+    "/api/tenants/{tenant}/projects/resolve": [
+      "get"
     ],
     "/api/tokens": [
       "get"
@@ -526,6 +544,8 @@
                 "by_model": null,
                 "budget": null
               },
+              "runtime": [],
+              "source_sha": null,
               "worker": {
                 "worker_id": "w1",
                 "subtask_id": "s1",
@@ -600,6 +620,8 @@
                 "by_model": null,
                 "budget": null
               },
+              "runtime": [],
+              "source_sha": null,
               "worker": {
                 "worker_id": "w1",
                 "subtask_id": "s1",
@@ -657,6 +679,8 @@
                 "by_model": null,
                 "budget": null
               },
+              "runtime": [],
+              "source_sha": null,
               "worker": {
                 "worker_id": "w1",
                 "subtask_id": "s1",
@@ -976,6 +1000,8 @@
             "by_model": null,
             "budget": null
           },
+          "runtime": [],
+          "source_sha": null,
           "worker": {
             "worker_id": "w1",
             "subtask_id": "s1",
@@ -1050,6 +1076,8 @@
             "by_model": null,
             "budget": null
           },
+          "runtime": [],
+          "source_sha": null,
           "worker": {
             "worker_id": "w1",
             "subtask_id": "s1",
@@ -1107,6 +1135,8 @@
             "by_model": null,
             "budget": null
           },
+          "runtime": [],
+          "source_sha": null,
           "worker": {
             "worker_id": "w1",
             "subtask_id": "s1",

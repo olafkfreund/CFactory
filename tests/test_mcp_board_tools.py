@@ -62,6 +62,16 @@ MUTATIONS = [
     ("cfactory_code_card", {"card_key": "FCT-1"}),
     ("cfactory_test_card", {"card_key": "FCT-1"}),
     ("cfactory_run_card", {"card_key": "FCT-1"}),
+    (
+        "cfactory_stop_card_stage",
+        {
+            "repository_id": None,
+            "card_key": "FCT-1",
+            "stage": "code",
+            "run_id": "r-1",
+            "expected_revision": 1,
+        },
+    ),
     ("cfactory_delete_card", {"card_key": "FCT-1"}),
 ]
 
@@ -144,9 +154,7 @@ def payload(client, token, name, arguments=None):
 
 
 def rest(client, method, path, **kw):
-    return client.request(
-        method, path, headers={"Authorization": f"Bearer {WRITER}"}, **kw
-    )
+    return client.request(method, path, headers={"Authorization": f"Bearer {WRITER}"}, **kw)
 
 
 # ── scope enforcement on every write tool ────────────────────────────────────
@@ -170,7 +178,10 @@ def test_mutation_accepted_for_write_scoped_key(client, tool, args):
     # Seeded WITH a tier so the Phase 7 stage actions have a payload to build; the
     # card stays in `backlog`, so seeding still dispatches nothing.
     payload(
-        client, WRITER, "cfactory_create_card", {"card_key": "FCT-1", "title": "seed", "tier": "low"}
+        client,
+        WRITER,
+        "cfactory_create_card",
+        {"card_key": "FCT-1", "title": "seed", "tier": "low"},
     )
     result = payload(client, WRITER, tool, args)
     if tool == "cfactory_test_card":
@@ -306,6 +317,34 @@ def test_card_created_over_mcp_is_visible_over_rest(client):
     assert [c["card_key"] for c in listed["cards"]] == ["FCT-1"]
 
 
+def test_description_is_a_declared_field_and_round_trips_over_mcp(client):
+    """CFactory#585: an agent can set a card's brief through create and update.
+
+    This module runs with issue sync off, so the value is stored locally."""
+    listed = client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {WRITER}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    ).json()["result"]["tools"]
+    props = {t["name"]: t["inputSchema"]["properties"] for t in listed}
+    assert props["cfactory_create_card"]["description"]["type"] == ["string", "null"]
+    assert "description" in props["cfactory_update_card"]
+    assert "description" not in props["cfactory_move_card"]
+    assert "description" not in props["cfactory_reprioritise_card"]
+
+    created = payload(
+        client, WRITER, "cfactory_create_card", {"title": "briefed", "description": "## Why\n\nx"}
+    )
+    key = created["card_key"]
+    assert rest(client, "GET", f"/api/cards/{key}").json()["description"] == "## Why\n\nx"
+
+    payload(client, WRITER, "cfactory_update_card", {"card_key": key, "description": "second"})
+    assert rest(client, "GET", f"/api/cards/{key}").json()["description"] == "second"
+
+    payload(client, WRITER, "cfactory_update_card", {"card_key": key, "description": None})
+    assert rest(client, "GET", f"/api/cards/{key}").json()["description"] is None
+
+
 def test_card_created_over_rest_is_visible_and_mutable_over_mcp(client):
     rest(
         client,
@@ -346,7 +385,9 @@ def test_invalid_status_is_reported_not_applied(client):
 
     result = payload(client, WRITER, "cfactory_move_card", {"card_key": "FCT-1", "status": "wat"})
     assert result["error"] == "invalid arguments"
-    assert payload(client, WRITER, "cfactory_get_card", {"card_key": "FCT-1"})["status"] == "backlog"
+    assert (
+        payload(client, WRITER, "cfactory_get_card", {"card_key": "FCT-1"})["status"] == "backlog"
+    )
 
 
 def test_duplicate_card_key_is_reported(client):
@@ -381,7 +422,9 @@ def test_mcp_promotion_dispatches_through_the_same_door_as_a_patch(client, upstr
     _seed_pair(client, tier)
     assert upstream.calls == []  # planning a card does not dispatch it
 
-    via_mcp = payload(client, WRITER, "cfactory_move_card", {"card_key": "VIA-MCP", "status": "ready"})
+    via_mcp = payload(
+        client, WRITER, "cfactory_move_card", {"card_key": "VIA-MCP", "status": "ready"}
+    )
     via_rest = rest(client, "PATCH", "/api/cards/VIA-REST", json={"status": "ready"}).json()
 
     # One dispatch each, both through the tier's documented door.
@@ -410,17 +453,16 @@ def test_mcp_promotion_is_idempotent_exactly_as_a_patch_is(client, upstream):
     rest(client, "PATCH", "/api/cards/VIA-REST", json={"status": "ready"})
 
     assert len(upstream.calls) == 2, "a joined card was dispatched a second time"
-    assert payload(client, WRITER, "cfactory_get_card", {"card_key": "VIA-MCP"})[
-        "correlation_key"
-    ] == "task-7"
+    assert (
+        payload(client, WRITER, "cfactory_get_card", {"card_key": "VIA-MCP"})["correlation_key"]
+        == "task-7"
+    )
 
 
 def test_card_created_ready_over_mcp_dispatches_immediately(client, upstream):
     """The trigger is the card's STATE, not which verb produced it — so a create
     straight into ready dispatches, over MCP just as over POST."""
-    payload(
-        client, WRITER, "cfactory_create_card", {"status": "ready", "tier": "low", **PLAN}
-    )
+    payload(client, WRITER, "cfactory_create_card", {"status": "ready", "tier": "low", **PLAN})
     assert upstream.paths == [AIF_INTAKE]
 
 

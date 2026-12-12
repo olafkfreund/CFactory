@@ -9,9 +9,11 @@
 // planning axis (backlog → done). They are deliberately separate surfaces.
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  confirmIssueState,
   fetchCardSyncState,
   fetchCards,
   fetchGitConnections,
+  fetchPendingIssueStates,
   fetchSettings,
   importCards,
   patchCard,
@@ -25,6 +27,7 @@ import {
   type CardStatus,
   type CardTier,
   type GitConnections,
+  type PendingIssueState,
   type StageActionResult,
 } from "./api";
 
@@ -69,6 +72,10 @@ export function stageBlocker(card: Card, action: StageAction): string | null {
   if (!card.tier) return "set a tier first — it decides what gets sent";
   const runs = card.stage_runs;
   const live = CARD_STAGES.find((s) => runs[s]?.status === "dispatched");
+  const stopping = CARD_STAGES.find(
+    (s) => (action === "run" || s === action) && runs[s]?.status === "stopping",
+  );
+  if (stopping) return `${stopping} is being stopped`;
   if (action === "run") {
     if (live) return `${live} is already running`;
   } else {
@@ -362,6 +369,8 @@ export async function optimisticPatch(
 
 export type CardsState = {
   cards: Card[];
+  pendingIssues: ReadonlyMap<string, PendingIssueState>;
+  confirmPendingIssue: (intent: PendingIssueState) => Promise<void>;
   loading: boolean;
   error: string | null;
   /** A non-failure thing the human should know: a skipped stage, a warning. */
@@ -387,6 +396,10 @@ export type CardsState = {
  */
 export function useCards(filters: CardFilters, reloadSignal: number): CardsState {
   const [cards, setCards] = useState<Card[]>([]);
+  const [tenant, setTenant] = useState<string | null>(null);
+  const [pendingIssues, setPendingIssues] = useState(new Map<string, PendingIssueState>());
+  const [pendingTick, setPendingTick] = useState(0);
+  const [issueError, setIssueError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -417,6 +430,37 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
     };
   }, [filterKey, reloadSignal, tick]);
 
+  useEffect(() => {
+    let alive = true;
+    fetchSettings().then(
+      (settings) => {
+        if (alive) setTenant(settings.tenant);
+      },
+      () => {
+        if (alive) setTenant(null);
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [reloadSignal]);
+
+  useEffect(() => {
+    if (tenant === null) return;
+    let alive = true;
+    fetchPendingIssueStates(tenant).then(
+      (items) => {
+        if (alive) setPendingIssues(new Map(items.map((item) => [item.card_key, item])));
+      },
+      () => {
+        if (alive) setPendingIssues(new Map());
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [tenant, reloadSignal, tick, pendingTick]);
+
   // Staleness rides the same trigger as the card list, so "Sync now" refreshes the
   // line that told the human to press it. A failure here is deliberately NOT an
   // error banner: not knowing how fresh the board is must not look like the board
@@ -442,6 +486,8 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
         setError(null);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (patch.status !== undefined) setPendingTick((value) => value + 1);
       }
     },
     [cards],
@@ -469,6 +515,17 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
     setTick((t) => t + 1);
   }, []);
 
+  const confirmPendingIssue = useCallback(async (intent: PendingIssueState) => {
+    try {
+      const result = await confirmIssueState(intent.card_key, intent.wanted);
+      setIssueError(result.ok ? null : (result.error ?? "Issue state confirmation failed"));
+    } catch (e) {
+      setIssueError(e instanceof Error ? e.message : String(e));
+    } finally {
+      reload();
+    }
+  }, [reload]);
+
   // Like `runStage` and unlike `mutate`, this is not optimistic: how many issues
   // a repository has is not knowable in advance, so the board is re-read from
   // the server once the import reports what it did. A backend that answers
@@ -492,8 +549,10 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
 
   return {
     cards,
+    pendingIssues,
+    confirmPendingIssue,
     loading,
-    error,
+    error: error ?? issueError,
     notice,
     mutate,
     runStage,

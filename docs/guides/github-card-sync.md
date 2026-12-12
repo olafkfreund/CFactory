@@ -16,6 +16,7 @@ rather than a merge algorithm:
 | Field | Owner | On conflict |
 |---|---|---|
 | `title` | GitHub | **GitHub wins** — the issue's title overwrites the card's. |
+| `description` (the issue body) | GitHub | **GitHub wins** — mirrored down. A board edit is pushed only as an explicit, checked update: it replaces the issue body when that body is unchanged since the card last synced, and is refused (`description_conflict`) otherwise. |
 | `labels` | GitHub | **GitHub wins** — mirrored down, never pushed up. |
 | `issue_state` (open/closed) | GitHub | **GitHub wins** — mirrored down. |
 | `status` (board column) | shared at the `done` end | Closed issue → card `done`. Reopened issue while the card says `done` → card `in_progress`. Any other column on an open issue is the board's own. |
@@ -69,6 +70,33 @@ If a deployment genuinely wants board-owned assignment or milestones, the change
 to remove those fields from `MIRRORED_FIELDS` and from `_mapping` in
 `apps/backend/cfactory/issue_import.py` — a deliberate, reviewable decision to move
 the boundary, not something to discover by finding your edits gone.
+
+## Closing and reopening the issue from the board (CFactory#574)
+
+The board never writes an issue's state on its own. Moving a card **into**
+`done` records that its issue should be closed; moving it **out of** `done`
+records that it should be reopened. Nothing is sent to the git host yet: the
+card shows a **Close issue on <provider>?** / **Reopen issue?** button (Backlog
+and Kanban). Only that click, by a person with member access to the card's
+project, closes or reopens the issue (`POST /api/cards/{key}/actions/issue-state`),
+and it is recorded in the audit trail. MCP can list pending changes
+(`cfactory_list_pending_issue_states`) but cannot confirm them. Moving the card
+again before confirming replaces the pending change; a late confirmation of an
+older change never clears a newer one. While a change is pending, sync does
+not pull the issue's state over the card's column. A failed call keeps the
+change pending and shows the error on the card; click again to retry. Azure
+DevOps and Jira do not support this yet and say so on the card.
+
+### When opening an issue loses its answer
+
+Opening an issue records an attempt id on the card (and in the issue body)
+before calling the host. If the host's answer is lost, the next sync, at
+least two minutes later, looks for the issue carrying that id: one match is
+adopted; a complete search with none opens it again. When the search cannot
+be complete (a capped listing, a host without the search) or finds more
+than one, the card says **possible duplicate: check the issue tracker** and
+opens nothing. Resolve it by setting the card's `issue_ref` to the right
+issue. Until then the card's repository cannot be changed (`409 target_locked`).
 
 ## Enabling it
 

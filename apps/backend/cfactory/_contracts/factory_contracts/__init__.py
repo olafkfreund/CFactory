@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 __all__ = [
     "CompletionEvent",
     "CorrelationBlock",
+    "RuntimeEntry",
     "Usage",
     "add_usage",
     "is_active",
@@ -68,6 +70,29 @@ class CorrelationBlock(BaseModel):
         return str(value) if isinstance(value, int) and not isinstance(value, bool) else value
 
 
+class _RuntimeRole(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["planning", "plan_review", "coding", "code_review", "verification"]
+
+
+_RUNTIME_PROVIDER = re.compile(r"^[A-Za-z0-9_-]{1,32}(?![\s\S])")
+_RUNTIME_MODEL = re.compile(r"^[A-Za-z0-9_.:-]{1,128}(?![\s\S])")
+
+
+class _ExecutedRuntime(_RuntimeRole):
+    status: Literal["executed"]
+    provider: Annotated[str, StringConstraints(pattern=_RUNTIME_PROVIDER)]
+    model: Annotated[str, StringConstraints(pattern=_RUNTIME_MODEL)]
+
+
+class _UnrunRuntime(_RuntimeRole):
+    status: Literal["unrun"]
+
+
+RuntimeEntry = Annotated[_ExecutedRuntime | _UnrunRuntime, Field(discriminator="status")]
+
+
 class CompletionEvent(BaseModel):
     """RFC-0001 completion-event envelope.
 
@@ -86,10 +111,18 @@ class CompletionEvent(BaseModel):
     phase: str = Field(description="Pipeline phase the status belongs to.")
     updated_at: str = Field(description="ISO-8601 UTC timestamp of the terminal transition.")
     usage: Usage | None = None
+    runtime: list[RuntimeEntry] = Field(default_factory=list, max_length=32)
     correlation: CorrelationBlock | None = None
     schema_version: str | None = Field(
         default=None, description="Absent implies v1; present only on a breaking change."
     )
+
+    @field_validator("runtime", mode="before")
+    @classmethod
+    def _runtime_array(cls, value: object) -> object:
+        if not isinstance(value, list):
+            raise ValueError("runtime must be an array")
+        return value
 
 
 # --- Token-usage rollup helpers (Factory#160) --------------------------------

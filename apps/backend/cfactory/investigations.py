@@ -18,11 +18,13 @@ from uuid import uuid4
 import httpx
 from sqlalchemy.orm import Session
 
+from .access import TENANT_ACCESS, CardAccess
 from .card_ops import AuditContext
 from .cards import Card, CardRow, CardStore
 from .config import DEFAULT_TENANT, Settings
 from .git_connections import GitRepositoryRow, GitResourceNotFoundError
 from .git_providers import EmptyRepository, HttpGitHubProvider, build_provider, run_sync
+from .grants import Role
 
 REQUEST_MAX = 2000
 TITLE_PREFIX = "Investigate: "
@@ -90,6 +92,8 @@ def _provider(
     target = store.git_target_for(settings, repository_id=row.id, actor=ctx.actor, audit=ctx.audit)
     if target.repository_id != row.id:  # never reach a different repository's credential
         raise InvestigationError(404, "no_repository")
+    if target.project != row.project or target.aifactory_project_id != row.aifactory_project_id:
+        raise InvestigationError(409, "repository_changed")
     try:
         provider = build_provider(target, row.project, transport=transport)
     except ValueError:
@@ -141,11 +145,16 @@ def create_card(  # noqa: PLR0913 — the plan's signature
     request: str,
     repository_id: int,
     transport: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None,
+    *,
+    access: CardAccess = TENANT_ACCESS,
 ) -> Card:
     """Create an investigation card bound to an explicit repository."""
     if _SECRET.search(request):
         raise InvestigationError(422, "request_contains_secret")
     row = _repository(store, repository_id, fallback=False)
+    if not access.project_visible(row.aifactory_project_id):
+        raise InvestigationError(404, "no_repository")  # hidden = unknown repository
+    access.require_project(row.aifactory_project_id, "member")
     _head(store, settings, row, ctx, transport)  # same refusals as context
     cut = len(request) > TITLE_REQUEST_MAX
     title = f"{TITLE_PREFIX}{request[:TITLE_REQUEST_MAX]}{'…' if cut else ''}"
@@ -303,6 +312,8 @@ def dispatch(  # noqa: PLR0913, PLR0912, PLR0915 — the ordered ten-step protoc
     test_command: str | None,
     limits: dict[str, Any] | None = None,
     transport: httpx.BaseTransport | None = None,
+    *,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, str]:
     if settings.investigations != "on":
         raise InvestigationError(503, "investigations_draining")
@@ -327,14 +338,18 @@ def dispatch(  # noqa: PLR0913, PLR0912, PLR0915 — the ordered ten-step protoc
         or card.tenant_id != DEFAULT_TENANT
         or card.deleted_at is not None
         or not card.is_investigation
+        or not access.can(card, "viewer")
     ):
         raise InvestigationError(409, "not_investigation_card")
+    access.require_project(card.project_id, "member")
     if request != card.description:
         raise InvestigationError(409, "request_changed")
     if _live((card.stage_runs or {}).get("investigate", {})):
         raise InvestigationError(409, "run_live")
     record = (card.stage_runs or {}).get("investigate", {})
     repo = _binding_repository(store, record)
+    if access.mode == "grants" and repo.aifactory_project_id != card.project_id:
+        raise InvestigationError(403, "repository_project_changed")
     if (repo.investigate_test_command or None) != test_command:
         raise InvestigationError(409, "test_command_changed")
     provider = _provider(store, settings, repo, ctx, transport)
@@ -350,6 +365,8 @@ def dispatch(  # noqa: PLR0913, PLR0912, PLR0915 — the ordered ten-step protoc
     attempt = str(uuid4())
     with store.locked_investigation(key, DEFAULT_TENANT) as (session, row):
         locked_row = _card_for_dispatch(row, request)
+        if locked_row.project_id != card.project_id and access.mode == "grants":
+            raise InvestigationError(409, "not_investigation_card")
         record = _record(locked_row)
         repo = _binding_repository(store, record, session)
         if (repo.investigate_test_command or None) != test_command:
@@ -429,10 +446,23 @@ def dispatch(  # noqa: PLR0913, PLR0912, PLR0915 — the ordered ten-step protoc
     return {"run_id": str(run_id)}
 
 
-def _owned(store: CardStore, key: str, run_id: str | None = None) -> dict[str, Any]:
+def _owned(
+    store: CardStore,
+    key: str,
+    run_id: str | None = None,
+    *,
+    access: CardAccess,
+    role: Role = "viewer",
+) -> dict[str, Any]:
     card = store.scoped(DEFAULT_TENANT).get(key, include_deleted=True)
-    if card is None or card.tenant_id != DEFAULT_TENANT or not card.is_investigation:
+    if (
+        card is None
+        or card.tenant_id != DEFAULT_TENANT
+        or not card.is_investigation
+        or not access.can(card, "viewer")
+    ):
         raise InvestigationError(404, "investigation_not_found")
+    access.require_project(card.project_id, role)
     record = (card.stage_runs or {}).get("investigate", {})
     if run_id is not None and _detail(record).get("run_id") != run_id:
         raise InvestigationError(404, "investigation_not_found")
@@ -442,13 +472,20 @@ def _owned(store: CardStore, key: str, run_id: str | None = None) -> dict[str, A
     return result
 
 
-def _owned_run_id(store: CardStore, key: str, run_id: str) -> str:
+def _owned_run_id(
+    store: CardStore,
+    key: str,
+    run_id: str,
+    *,
+    access: CardAccess,
+    role: Role = "viewer",
+) -> str:
     """The run id as stored on the card, after ownership is proven.
 
     Upstream URLs are built from this stored value, never from the caller's path
     parameter, so nothing the caller supplies reaches AIFactory's URL.
     """
-    stored = _detail(_owned(store, key, run_id)).get("run_id")
+    stored = _detail(_owned(store, key, run_id, access=access, role=role)).get("run_id")
     if not isinstance(stored, str) or not stored:
         raise InvestigationError(404, "investigation_not_found")
     return stored
@@ -473,18 +510,20 @@ def _state(store: CardStore, key: str, run_id: str, body: dict[str, Any]) -> Non
         store.write_investigation(session, row, record)
 
 
-def recover(store: CardStore, key: str) -> dict[str, Any]:
-    return _owned(store, key)
+def recover(store: CardStore, key: str, *, access: CardAccess = TENANT_ACCESS) -> dict[str, Any]:
+    return _owned(store, key, access=access)
 
 
-def get_run(
+def get_run(  # noqa: PLR0913 — independent authorization and operation inputs
     store: CardStore,
     settings: Settings,
     key: str,
     run_id: str,
     transport: httpx.BaseTransport | None = None,
+    *,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, Any]:
-    run_id = _owned_run_id(store, key, run_id)
+    run_id = _owned_run_id(store, key, run_id, access=access)
     status, body = _aifactory(
         settings, "GET", f"/api/investigations/{quote(run_id, safe='')}", transport=transport
     )
@@ -503,8 +542,10 @@ def logs(  # noqa: PLR0913 — relay query and transport
     after: int = 0,
     limit: int = 100,
     transport: httpx.BaseTransport | None = None,
+    *,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, Any]:
-    run_id = _owned_run_id(store, key, run_id)
+    run_id = _owned_run_id(store, key, run_id, access=access)
     if after < 0 or not 1 <= limit <= 500:  # noqa: PLR2004 — AIFactory's page limit
         raise InvestigationError(422, "invalid_cursor")
     status, body = _aifactory(
@@ -524,10 +565,12 @@ def lease(  # noqa: PLR0913 — shared REST/MCP operation
     key: str,
     run_id: str,
     transport: httpx.BaseTransport | None = None,
+    *,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, Any]:
     audit_status = 404
     try:
-        run_id = _owned_run_id(store, key, run_id)
+        run_id = _owned_run_id(store, key, run_id, access=access, role="member")
         status, body = _aifactory(
             settings,
             "POST",
@@ -561,10 +604,12 @@ def stop(  # noqa: PLR0913 — shared REST/MCP operation
     key: str,
     run_id: str,
     transport: httpx.BaseTransport | None = None,
+    *,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, Any]:
     audit_status = 404
     try:
-        run_id = _owned_run_id(store, key, run_id)
+        run_id = _owned_run_id(store, key, run_id, access=access, role="member")
         status, body = _aifactory(
             settings,
             "POST",

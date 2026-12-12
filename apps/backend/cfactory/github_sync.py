@@ -299,6 +299,35 @@ def issue_sync_on(
     )
 
 
+def _recoverable(target: GitTarget) -> bool:
+    """Whether an unsettled issue create on *target* can be found again by a sync."""
+    return target.work_item_side.provider == "github" and sync_enabled(target)
+
+
+def issue_create_recoverable(
+    store: CardStore,
+    card: Card,
+    *,
+    settings: Settings | None = None,
+    actor: str = SYSTEM_ACTOR,
+    audit: AuditStore | None = None,
+) -> bool:
+    """Whether a sync can still find the issue an unsettled create may have opened.
+
+    Shares ``_recoverable`` with ``_recover_pinned_issue`` (CFactory#644).
+    """
+    if not card.issue_create_attempt or card.issue_ref:
+        return False
+    try:
+        pinned = IssueCreateTarget.model_validate_json(card.issue_create_target or "")
+        target = store.git_target_for_issue_create(
+            card, pinned, settings or get_settings(), actor=actor, audit=audit
+        )
+    except (ValueError, LookupError):  # unreadable pin, changed or deleted target
+        return False
+    return _recoverable(target)
+
+
 def maybe_push_description(  # noqa: PLR0913 — the same keyword-only seams as ``sync_card``.
     store: CardStore,
     card: Card,
@@ -489,7 +518,7 @@ def _sync_existing_issue(
 def _recover_pinned_issue(
     target: GitTarget, project: str, attempt: str, transport: httpx.BaseTransport | None
 ) -> IssueData | None:
-    if target.work_item_side.provider != "github" or not sync_enabled(target):
+    if not _recoverable(target):
         raise ValueError("The provider cannot list all issues for recovery")
     provider = _provider(project, target, transport)
     if not isinstance(provider, HttpGitHubProvider):

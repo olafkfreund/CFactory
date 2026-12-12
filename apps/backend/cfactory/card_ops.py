@@ -58,6 +58,7 @@ from .github_sync import (
     DescriptionNotSavedError as DescriptionNotSavedError,  # noqa: PLC0414 — explicit re-export
     IssueRef,
     apply_issue_state,
+    issue_create_recoverable,
     issue_sync_on,
     maybe_push_description,
     maybe_sync,
@@ -541,6 +542,7 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
                 raise DescriptionNotSavedError("description_conflict", message)
             sync = _prepare_card_patch(store, ctx, card, fields, access, allow_issue_adoption)
             if "description" in fields:
+                _refuse_description_during_issue_create(store, ctx, card, fields)
                 preview = card.model_copy(update=fields)
                 if issue_sync_on(store, preview, actor=ctx.actor, audit=ctx.audit):
                     raise DescriptionNotSavedError(
@@ -706,6 +708,19 @@ def _check_description_retarget(
         )
 
 
+def _refuse_description_during_issue_create(
+    store: CardStore, ctx: AuditContext, card: Card, fields: dict[str, Any]
+) -> None:
+    """A sync that recovers the pending issue mirrors its body over the card (CFactory#644)."""
+    if fields["description"] != card.description and issue_create_recoverable(
+        store, card, actor=ctx.actor, audit=ctx.audit
+    ):
+        raise DescriptionNotSavedError(
+            "description_conflict",
+            "an issue is being created for this card; sync the card and retry",
+        )
+
+
 def _push_description(
     store: CardStore,
     ctx: AuditContext,
@@ -720,6 +735,7 @@ def _push_description(
     Raises :class:`DescriptionNotSavedError` before anything is stored when the
     write is refused or fails, or when the same call also changes the link.
     """
+    _refuse_description_during_issue_create(store, ctx, card, fields)
     description: str | None = fields["description"]
     if any(
         name in fields and fields[name] != getattr(card, name)

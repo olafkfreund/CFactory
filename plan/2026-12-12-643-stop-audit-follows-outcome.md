@@ -80,3 +80,7 @@ Revert the commit.
 - O2: `PYTHONPATH=apps/backend pytest -q tests/test_card_stage_actions.py` → 67 passed, including test_an_unconfirmed_stop_is_audited_as_failed and test_an_unsent_stop_is_not_audited_as_succeeded
 
 ## Review triage
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 files: omits the intent and spec files => rejected: workflow artifacts outside files:
+- claude-diff r1 F2 ok=True is also recorded when a STOPPING attempt finishes on its own => rejected: by design, ok says whether the stop took effect, and it is always the same run
+- claude-diff r1 F3 the second test asserts status_code >= 500 and not the exact reason => rejected: it guards against widening ok, which it does

@@ -65,8 +65,17 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- The PR body carries no `check_plan_evidence.py --pr-body` block: CFactory has no such script.
+- The changed code carries a one-line comment naming #649.
 
 ## Evidence
+
+- 1 red: `PYTHONPATH=apps/backend pytest -q tests/test_tfactory_ingest_git_url.py -k "http_connection or always_https"` before the change → 3 failed, 1 passed (the three http cases fail; the github.com case passes)
+- 1: 62f0a11
+- 1: `PYTHONPATH=apps/backend pytest -q tests/test_tfactory_ingest_git_url.py tests/test_git_mixed_resolution.py tests/test_card_stage_actions.py` → 97 passed
+- 1: `python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package scripts` → ratchet PASSED: no changed file regressed; new violations: none.
+- 1: `ruff format --check apps/backend/cfactory/git_config.py tests/test_tfactory_ingest_git_url.py` → 2 files already formatted
+- O1: `PYTHONPATH=apps/backend pytest -q tests/test_tfactory_ingest_git_url.py tests/test_git_mixed_resolution.py tests/test_card_stage_actions.py` → 97 passed, including test_clone_url_keeps_the_scheme_of_an_http_connection
+- O2: `PYTHONPATH=apps/backend pytest -q tests/test_tfactory_ingest_git_url.py tests/test_git_mixed_resolution.py tests/test_card_stage_actions.py` → 97 passed, including test_clone_url_for_github_com_is_always_https
 
 ## Review triage

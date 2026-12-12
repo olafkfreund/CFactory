@@ -136,9 +136,22 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- The tests use two helpers where the plan had one: `_pin(cards, card, settings)` builds the three reservation fields, and `_pending(cards, settings)` applies them to a new card. Test (c) reuses `_pin` for its mid-update write. `_pending` takes no extra card fields; no test needed them.
+- Test (b) compares the stored priority with the card's own value, not a literal.
+- The PR body carries no `check_plan_evidence.py --pr-body` block: CFactory has no such script.
 
 ## Evidence
+
+- 1 red: `PYTHONPATH=apps/backend pytest -q tests/test_github_sync.py -k "unsettled or during_an_issue_create or mid_update or cannot_be_recovered"` before the change → 3 failed, 3 passed (tests a, b, c fail: `DID NOT RAISE DescriptionNotSavedError`, `assert 200 == 409`; d and both cases of e pass)
+- 1: e1e1d96
+- 1: `PYTHONPATH=apps/backend pytest -q tests/test_github_sync.py tests/test_status_writeback.py tests/test_cards_api.py tests/test_card_access.py tests/test_mcp_board_tools.py` → 226 passed
+- 1: `python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package scripts` → ratchet PASSED: no changed file regressed; new violations: none.
+- 1: `ruff format --check apps/backend/cfactory/card_ops.py apps/backend/cfactory/github_sync.py tests/test_github_sync.py` → 3 files already formatted
+- O1: `PYTHONPATH=apps/backend pytest -q tests/test_github_sync.py tests/test_status_writeback.py tests/test_cards_api.py tests/test_card_access.py tests/test_mcp_board_tools.py` → 226 passed, including test_a_description_edit_during_an_unsettled_issue_create_is_refused
+- O2: `PYTHONPATH=apps/backend pytest -q tests/test_github_sync.py tests/test_status_writeback.py tests/test_cards_api.py tests/test_card_access.py tests/test_mcp_board_tools.py` → 226 passed, including test_rest_and_mcp_refuse_a_description_edit_during_an_issue_create
+- O3: `PYTHONPATH=apps/backend pytest -q tests/test_github_sync.py tests/test_status_writeback.py tests/test_cards_api.py tests/test_card_access.py tests/test_mcp_board_tools.py` → 226 passed, including test_an_issue_create_that_starts_mid_update_refuses_the_description
+- O4: `PYTHONPATH=apps/backend pytest -q tests/test_github_sync.py tests/test_status_writeback.py tests/test_cards_api.py tests/test_card_access.py tests/test_mcp_board_tools.py` → 226 passed, including test_other_edits_pass_during_an_unsettled_issue_create
+- O5: `PYTHONPATH=apps/backend pytest -q tests/test_github_sync.py tests/test_status_writeback.py tests/test_cards_api.py tests/test_card_access.py tests/test_mcp_board_tools.py` → 226 passed, including test_a_description_edit_is_kept_where_the_create_cannot_be_recovered[gitlab] and [sync-off]
 
 ## Review triage
 - claude-plan r1: 3 findings

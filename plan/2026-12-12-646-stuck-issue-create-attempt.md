@@ -3,10 +3,10 @@ status: draft
 issue: 646
 spec: spec/2026-12-12-646-stuck-issue-create-attempt.md
 tiers:
-  1: "standard — about 20 lines of new logic in the card patch path with regression tests for REST and for the MCP refusal"
+  1: "heavy — the duplicate-issue guard: decides when a pending attempt is cleared or re-pinned, and runs under project grants"
   2: "light — two documentation sentences and one schema description, checked by the suite and the ratchet"
 reviewers:
-  - claude (plan) # batch 2026-12-12d: the manager session reviews the plan; step 1 is not light
+  - claude (plan) # batch 2026-12-12d: the manager session reviews the plan; step 1 is heavy
   - claude (diff) # batch 2026-12-12d: the manager session reviews the diff
 files:
   - intent/2026-12-12-646-stuck-issue-create-attempt.md
@@ -15,42 +15,60 @@ files:
   - apps/backend/cfactory/mcp.py
   - apps/backend/cfactory/card_ops.py
   - tests/test_status_writeback.py
+  - tests/test_card_access.py
   - docs/guides/github-card-sync.md
 dependencies: []
 ---
 
-# Plan: a card with a stuck issue-create attempt can always be released
+# Plan: a card whose pinned issue target was deleted can be released
 
-CFactory, branch `fix/646-stuck-issue-create-attempt` off `origin/dev`, worktree `cf646`. The team lead for this issue implements both steps in one session (they are sequential), so there is no `coders:` entry. The PR targets `dev` and says `Refs #646`: MCP adoption is deferred to an owner decision, so the issue stays open.
+CFactory, branch `fix/646-stuck-issue-create-attempt` off `origin/dev`, worktree `cf646`. The team lead for this issue implements both steps in one session (they are sequential), so there is no `coders:` entry. The PR targets `dev` and says `Refs #646`: MCP writes on a locked card wait for an owner decision, so the issue stays open.
 
 ## Decisions carried from the spec
 
 - **Problem.** A lost answer leaves `issue_create_attempt` set. Recovery never runs for GitLab, with sync off, or with the pinned target deleted, so the card stays `target_locked`. REST `PATCH issue_ref` adopts; MCP is refused on purpose; with the pinned target deleted even REST is refused, so nothing can release the card.
-- **Option 1 (expiry) is rejected.** With sync off, expiry lets a later sync post a second issue although a recovery at that time would have found the first. On GitLab it turns a lost answer into a certain duplicate. It also needs a bound and a clock. Nothing in this plan clears an attempt without an explicit write.
-- **D1 Adoption is unchanged.** REST adopts under today's rule; MCP `cfactory_update_card` stays refused with `target_locked`, whether the pinned target exists or not. `mcp.py`'s handler is not changed.
-- **D2 Release when the pinned target is gone.** In `_prepare_card_patch` (`apps/backend/cfactory/card_ops.py`, about line 590), before the adoption branch: for `card.issue_create_attempt and retargeting and allow_issue_adoption` (REST only), call a new read-only helper `_pinned_target_gone(store, card) -> bool`. It returns True when `IssueCreateTarget.model_validate_json(card.issue_create_target or "")` fails, or when `store.scoped(card.tenant_id).git_target_for_issue_create(card, pinned)` raises `GitResourceNotFoundError`; any other outcome, including `GitConfigError`, is False. When True: `fields.update(issue_create_attempt=None, issue_create_target=None, issue_create_started_at=None, github_sync_error=None)` and the write continues through the existing ordinary-retarget branch (`elif retargeting:` with its project access check). The later `not card.issue_create_attempt` test (about line 609) treats a released card as having no attempt. Without `allow_issue_adoption` (MCP) nothing changes: the write is `target_locked`.
-- **D3 Still refused.** While the pinned target exists: another `repository_id`, or an issue outside the pinned project, is `target_locked`. A pinned target that exists but no longer matches (`GitConfigError`) is `target_locked`.
-- **D4.** Recovery needs the pinned repository or connection row; once deleted it never resolves, so a release cannot hide an issue a later recovery would have found.
-- **D5 Docs.** The guide section "When opening an issue loses its answer" and the MCP `issue_ref` description, both saying that MCP cannot change `issue_ref` or `repository_id` while an attempt is pending.
-- **Not done:** expiry, MCP adoption, MCP release, a new MCP tool, release on `GitConfigError`, a UI change, a schema change.
+- **Option 1 (expiry) is rejected.** With sync off, expiry lets a later sync post a second issue although a recovery at that time would have found the first. On GitLab it turns a lost answer into a certain duplicate. Nothing in this plan clears an attempt without an explicit write.
+- **D1 Adoption is unchanged.** MCP stays refused with `target_locked`, whether the pinned target exists or not. The MCP handler is not changed.
+- **D2 When the new path applies.** All of: `card.issue_create_attempt` is set; `allow_issue_adoption` is true (REST only); `"repository_id" in fields` and it differs from `card.repository_id`; the pinned target is gone. A write that changes only `issue_ref` keeps today's path (`_adopt_pending_issue`), so with a deleted pin it is still `target_locked`.
+- **D3 "Gone".** `IssueCreateTarget.model_validate_json(card.issue_create_target or "")` fails, or `store.scoped(card.tenant_id).git_target_for_issue_create(card, pinned)` raises `GitResourceNotFoundError` (deleted repository row, or deleted connection row for a pin with `repository_id` null). A target that resolves and `GitConfigError` are not gone: `target_locked`, as today. Other errors propagate, including the grants check's `HTTPException` 403.
+- **D4 Release or re-pin.** Resolve the destination with the checked store: `destination = store.git_target_for_card(preview)`; `project = destination.work_item_side.project`; `new_pin = IssueCreateTarget.from_target(destination, project)` when `project` is set.
+  - **Re-pin** when the write does not set `issue_ref`, the old pin parsed, and `new_pin.project == pinned.project and new_pin.host_fingerprint == pinned.host_fingerprint`: `fields["issue_create_target"] = new_pin.model_dump_json()`; the attempt id and `issue_create_started_at` stay.
+  - **Release** otherwise: `fields.update(issue_create_attempt=None, issue_create_target=None, issue_create_started_at=None, github_sync_error=None)`.
+  - Then the write continues through the existing ordinary-retarget branch (`elif retargeting:` with `access.require_project(destination, "member")`).
+- **D5 A local `pending`.** `pending = bool(card.issue_create_attempt) and not moved`, where `moved` is true after a release or a re-pin in this call. Use `pending` in place of `card.issue_create_attempt` at the adoption branch (about line 590) and at the grants target check (about line 609), so a moved card takes the ordinary branch and `store.git_target_for_card(preview)` runs for the new target.
+- **D6.** Recovery needs the deleted row by id, so it can never run again for the old pin. Same project and host: the attempt is kept and re-pinned, recovery finds the marker. Another project or host: the first issue is not in the tracker the card now uses.
+- **D7 Known stuck case, not fixed.** A pinned target that exists but no longer matches (`GitConfigError`), for example after the work-item connection of a mixed-connection repository was deleted, stays `target_locked`. The manager files a follow-up.
+- **D8 Docs.** The guide section and the MCP `issue_ref` description.
+- **Not done:** expiry, MCP adoption, MCP release, a new MCP tool, treating `GitConfigError` as gone, a UI change, a schema change.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 When the pinned target no longer exists, an explicit issue_ref or repository_id change over REST releases the attempt | test_rest_retarget_releases_attempt_when_pinned_repository_is_deleted in tests/test_status_writeback.py; red before the step 1 code | pre-merge |
-| O2 Nothing clears an attempt on its own and other refusals stay | test_attempt_survives_sync_when_recovery_is_impossible, the target_locked assertions, test_mcp_retarget_stays_locked_when_pinned_repository_is_deleted and the unchanged test_rest_patch_adopts_pending_issue_and_clears_attempt in tests/test_status_writeback.py | pre-merge |
+| O1 When the pinned repository or connection no longer exists, a REST change of repository_id frees the card: cleared, or re-pinned for the same project and host | tests (a) to (d) in tests/test_status_writeback.py and (j) in tests/test_card_access.py; red before the step 1 code | pre-merge |
+| O2 Nothing clears an attempt on its own, MCP writes on a locked card stay refused, and other refusals stay | tests (e) to (i) in tests/test_status_writeback.py, (k) in tests/test_card_access.py and the unchanged test_rest_patch_adopts_pending_issue_and_clears_attempt | pre-merge |
 | O3 The guide and the MCP schema say what releases a stuck card on each surface | docs/guides/github-card-sync.md and the issue_ref description in apps/backend/cfactory/mcp.py, read in the diff review | pre-merge |
 
 ## Steps
 
-1. **Release when the pinned target is gone (D2, D3).** Tests first, in `tests/test_status_writeback.py`:
-   - `test_rest_retarget_releases_attempt_when_pinned_repository_is_deleted`, parametrized over the field sent (`repository_id` alone; `issue_ref` in the second repository's project together with its `repository_id`): two repositories on one GitHub connection; a card on the first; a 504 sync leaves the attempt; before the delete the REST `PATCH` is `target_locked`; `store.delete_repository(first.id)`; the same `PATCH` now answers 200, the card has the second `repository_id`, and `_create_attempt` is `(None, None, None)`.
-   - `test_mcp_retarget_stays_locked_when_pinned_repository_is_deleted`: the same setup and delete; `tools/call cfactory_update_card` with the second `repository_id` answers `target_locked` and `_create_attempt` is unchanged. Green before and after.
-   - `test_attempt_survives_sync_when_recovery_is_impossible`, parametrized over `gitlab` and `sync-off`: after a lost answer and past the recovery grace (set `issue_create_started_at` back as the existing recovery tests do), three `sync_card` calls leave `_create_attempt` unchanged and send no further POST. Green before and after.
-   - `test_rest_patch_adopts_pending_issue_and_clears_attempt` is not touched and must stay green: MCP adoption is still refused.
-   - A pinned target that exists but no longer matches (edit the repository's `project`): a retargeting write is still `target_locked`.
-   - Run and record the red result (the REST release test fails with `409 target_locked` in both cases), then add `_pinned_target_gone` and the release branch.
+1. **Release or re-pin when the pinned target is gone (D2 to D5).** Tests first. Common setup, as in `test_rest_patch_adopts_pending_issue_and_clears_attempt`: a GitHub connection, repositories as named, a card on the first, and a sync answered with 504 that leaves the attempt set (`_create_attempt(store, card)` all truthy).
+
+   In `tests/test_status_writeback.py`:
+   - (a) `test_rest_retarget_releases_attempt_when_pinned_repository_is_deleted`: repositories `acme/one` and `acme/two`; delete the first; `PATCH {"repository_id": two.id}` answers 200, the card has `two.id`, `_create_attempt` is `(None, None, None)` and `github_sync_error` is null.
+   - (b) `test_rest_retarget_repins_attempt_for_the_same_project`: repository `acme/one`; delete it; create it again on the same connection (a new id); `PATCH {"repository_id": new.id}` answers 200; the attempt id and `issue_create_started_at` are unchanged; the stored target parses to `repository_id == new.id`, `project == "acme/one"`. Then set `issue_create_started_at` back past the recovery grace (as the existing recovery tests do) and `sync_card` with a transport that lists one issue carrying the attempt marker: the card adopts it and the transport saw no POST.
+   - (c) `test_rest_retarget_releases_attempt_when_pinned_connection_is_deleted`: an environment-pinned card (`repository_id` null, pin with `connection_id` set, built the way the existing environment-target tests do); delete the connection; `PATCH {"repository_id": other.id}` releases.
+   - (d) `test_rest_retarget_with_issue_ref_releases_and_adopts`: after the delete, `PATCH {"repository_id": two.id, "issue_ref": "acme/two#5"}` answers 200, sets both, and clears the attempt.
+   - (e) `test_issue_ref_alone_stays_locked_when_pinned_repository_is_deleted`: after the delete, `PATCH {"issue_ref": "acme/two#5"}` is `409 target_locked` and the attempt is unchanged.
+   - (f) Before the delete, `PATCH {"repository_id": two.id}` is `409 target_locked` (an assertion at the start of (a)).
+   - (g) `test_retarget_stays_locked_when_pinned_target_changed`: edit the pinned repository's `project`; `PATCH {"repository_id": two.id}` is `409 target_locked`.
+   - (h) `test_mcp_retarget_stays_locked_when_pinned_repository_is_deleted`: after the delete, `tools/call cfactory_update_card` with `repository_id` answers `target_locked`; the attempt is unchanged.
+   - (i) `test_attempt_survives_sync_when_recovery_is_impossible`, parametrized over `gitlab` and `sync-off`: past the grace, three `sync_card` calls leave `_create_attempt` unchanged and send no further POST.
+
+   In `tests/test_card_access.py`, with the module's grants fixtures:
+   - (j) `test_grants_release_needs_membership_of_the_destination_project`: two repositories bound to two projects; the pinned one deleted; a member of the card's project and of the destination project gets 200 and a released card; a member of the card's project only gets 403 and the attempt is unchanged.
+   - (k) `test_grants_retarget_on_existing_pinned_target_is_not_released`: the pinned target exists; a `PATCH` with another `repository_id` is refused (409 `target_locked`, or 403 when the grants check on the pinned target refuses the caller) and the attempt is unchanged. Assert the exact status the code gives for each caller.
+
+   Run the new tests and record the red result: (a), (b), (c), (d) and the 200 case of (j) fail with `409 target_locked`; (e) to (i), (k) and the 403 case of (j) pass before and after. Then implement D2 to D5 in `_prepare_card_patch`, with the parse-and-lookup in one private helper next to `_adopt_pending_issue`.
 
    → verify by:
    ```bash
@@ -60,7 +78,7 @@ CFactory, branch `fix/646-stuck-issue-create-attempt` off `origin/dev`, worktree
    ```
    Deps: none
 
-2. **Docs (D5).** `docs/guides/github-card-sync.md` (about lines 97 to 99): after "Resolve it by setting the card's `issue_ref` to the right issue", say this works over the REST `PATCH` only (the MCP tools answer `target_locked`), and add: when the card's repository or connection has been deleted, setting `repository_id` or `issue_ref` over the REST `PATCH` releases the card. In `mcp.py`, add one sentence to the `issue_ref` description in `_CARD_FIELDS`: while an issue-create attempt is pending, this tool cannot change `issue_ref` or `repository_id` (`target_locked`); use the REST `PATCH`.
+2. **Docs (D8).** `docs/guides/github-card-sync.md` (about lines 97 to 99): after "Resolve it by setting the card's `issue_ref` to the right issue", say this works over the REST `PATCH` only (the MCP tools answer `target_locked`), and add: when the card's repository or connection has been deleted, a REST `PATCH` that sets `repository_id` frees the card; a move to the same project keeps the pending attempt, and the next sync looks for the issue again. In `mcp.py`, add one sentence to the `issue_ref` description in `_CARD_FIELDS`: while an issue-create attempt is pending, this tool cannot change `issue_ref` or `repository_id` (`target_locked`); use the REST `PATCH`.
 
    → verify by:
    ```bash
@@ -72,19 +90,21 @@ CFactory, branch `fix/646-stuck-issue-create-attempt` off `origin/dev`, worktree
    Deps: 1
 
 Traps (all steps):
-- **Overlap with #644 (team tf1788):** it changes `card_ops.py` in the same area (`update_card` and `_prepare_card_patch`, the description refusal). Keep the D2 edit to the adoption branch and one new helper. If #644 merges first, merge `origin/dev` into this branch and re-run step 1's checks; expect a textual conflict near line 590.
-- `_prepare_card_patch` runs twice per write since #627 (once before the card lock, once under it), so `_pinned_target_gone` must only read.
-- `update_card` returns early when `issue_create_attempt` is among the written fields (about line 557), so a release or adoption does not sync in the same write. Keep that; assert the stored fields, not a sync result.
-- Deleting a repository does not touch cards: the card keeps the stale `repository_id`, which is why the lock cannot be left today.
-- Under grants access the store is the checked one (`_checked_git`); `git_target_for_issue_create` raises not-found before its access check. `tests/test_card_access.py` must stay green.
-- `GitConfigError` is a `ValueError`; parse the pinned target in its own `try` so a changed target is not taken for an unreadable one.
+- **#644 (PR #647, team tf1788)** changes `card_ops.py` in the same area and adds `issue_create_recoverable` in `github_sync.py`, which parses the pin and calls `git_target_for_issue_create`. If it has merged when step 1 starts, rebase onto `origin/dev` first (nothing is pushed yet) and build the "gone" check on its parse-and-lookup instead of a second copy: it catches `(ValueError, LookupError)` together, so the gone check needs the two apart. If it merges later, merge `origin/dev` into this branch, remove the duplicate parse, and re-run step 1's checks.
+- `_prepare_card_patch` runs twice per write since #627 (before the card lock, and under it), so the gone check and the destination lookup must only read.
+- `card` in `_prepare_card_patch` is the stored card: it still shows the attempt after `fields` clears it. Use the local `pending` (D5), not `card.issue_create_attempt`, after the move.
+- `update_card` returns early when `issue_create_attempt` is among the written fields (about line 557), so a release does not sync in the same write. A re-pin writes only `issue_create_target`, so the sync hook runs: within the recovery grace it answers "issue creation in progress", which is correct. Assert stored fields in (a) to (d).
+- `GitConfigError` is a `ValueError` and `GitResourceNotFoundError` is a `LookupError`; parse the pin in its own `try` so a changed target is not taken for an unreadable pin.
+- Deleting a repository does not touch cards: the card keeps the stale `repository_id`.
+- A release or re-pin needs `repository_id` in the body; `issue_ref` alone is refused by design (test (e)).
 - Run pytest from the worktree root with `PYTHONPATH=apps/backend`; the worktree has no venv, so use the main clone's.
 - New test functions need `-> None` and typed arguments (mypy strict in the ratchet).
 - Commit with `--no-verify`.
 
 ## Not in this task
 
-- **Open owner question: may an MCP client write to a card locked by a pending attempt?** That covers adopting an issue by setting `issue_ref` and releasing a card whose pinned target was deleted. MCP is refused on purpose (#574, PR #629, with a test). The change would be one argument in `_tool_update_card`. The manager has put it on the owner list and on #646. Until it is answered, every stuck card is released over REST only.
+- **Open owner question: may an MCP client write to a card locked by a pending attempt?** That covers adopting an issue by setting `issue_ref` and releasing a card whose pinned target was deleted. MCP is refused on purpose (#574, PR #629, with a test). The manager has put it on the owner list and on #646. Until it is answered, every stuck card is released over REST only.
+- **Known stuck case (D7):** a pinned target that exists but no longer matches. Follow-up issue filed by the manager.
 
 ## Post-merge
 
@@ -92,7 +112,7 @@ None.
 
 ## Tests
 
-Step 2's two commands: the whole suite passes and the ratchet says PASSED. Red run: step 1's REST release test fails with `409 target_locked` before the code change.
+Step 2's two commands: the whole suite passes and the ratchet says PASSED. Red run: step 1's tests (a), (b), (c), (d) and the 200 case of (j) fail with `409 target_locked` before the code change.
 
 ## Rollback
 
@@ -105,3 +125,12 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- claude-plan r1: 7 findings
+- claude-plan r1 F1 releasing onto a re-added repository can duplicate the issue, because recovery searches the pinned project on the host => fixed (spec D4: re-pin when project and host fingerprint match, release otherwise; tests (a) and (b))
+- claude-plan r1 F2 card is the stored card, so the adoption branch and the grants check still see the attempt => fixed (D5: a local pending used at both places)
+- claude-plan r1 F3 missing tests for grants mode, a deleted connection pin, and issue_ref alone with a stale repository_id => fixed (tests (j), (c), (e); issue_ref alone is defined as refused)
+- claude-plan r1 F4 a pinned target that exists but changed stays stuck, so "can always be released" is false => fixed (spec D7 names the known stuck case, titles changed, follow-up filed by the manager; detection not widened)
+- claude-plan r1 F5 the wording on other errors => fixed (D3: other errors propagate; test (k) asserts the grants refusal on an existing pinned target)
+- claude-plan r1 F6 overlap with #644 (PR #647) => fixed (Trap: build on its parse-and-lookup, rebase if it merged first)
+- claude-plan r1 F7 step 1's tier => fixed (heavy: duplicate-issue guard)

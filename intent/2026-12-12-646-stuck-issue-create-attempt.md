@@ -1,10 +1,10 @@
 ---
-status: approved
+status: draft
 issue: 646
 author: olafkfreund
 ---
 
-# Intent: a card with a stuck issue-create attempt can always be released
+# Intent: a card whose pinned issue target was deleted can be released
 
 ## Problem
 
@@ -23,7 +23,7 @@ Found in the plan review for #644.
 
 ## Proposed outcome
 
-- **O1.** When the pinned target no longer exists, an explicit change of the card's `issue_ref` or `repository_id` over REST releases the attempt and applies as an ordinary retarget.
+- **O1.** When the pinned repository or connection no longer exists, an explicit change of the card's `repository_id` over REST frees the card: it moves to the new repository, and the attempt is cleared, or kept and pinned to the new repository when that is the same project on the same host, so a later recovery still finds the first issue.
 - **O2.** Nothing clears an attempt on its own: without an explicit write the card stays locked, every MCP write on a locked card is still refused, and every write that is refused today for another reason (another repository, an issue outside the pinned project) is still refused while the pinned target exists.
 - **O3.** The guide and the MCP schema say what releases a stuck card on each surface.
 
@@ -34,6 +34,10 @@ CFactory backend: the card patch path (`card_ops.py`), the MCP `cfactory_update_
 ## Not in this task
 
 Whether an MCP client may write to a card whose issue link is locked by a pending attempt: adopt an issue by setting `issue_ref`, or release the card after its repository was deleted. MCP is refused on purpose today (#574, with a test). Allowing it is an open question for the owner, tracked on #646; until it is answered, adoption and release stay REST-only.
+
+## Known stuck case left open
+
+A pinned target that still exists but no longer matches (for example the work-item connection of a mixed-connection repository was deleted) stays locked. It is filed as a follow-up.
 
 ## Constraints
 

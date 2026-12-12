@@ -898,7 +898,7 @@ def test_other_edits_pass_during_an_unsettled_issue_create(
     assert github.posts == []
 
 
-@pytest.mark.parametrize("case", ["gitlab", "sync-off"])
+@pytest.mark.parametrize("case", ["gitlab", "sync-off", "target-changed"])
 def test_a_description_edit_is_kept_where_the_create_cannot_be_recovered(  # noqa: PLR0913 — fixtures
     cards: CardStore,
     ctx: AuditContext,
@@ -915,9 +915,14 @@ def test_a_description_edit_is_kept_where_the_create_cannot_be_recovered(  # noq
             git_provider_token=_TEST_TOKEN,
         )
         card = _pending(cards, now)
-    else:
+    elif case == "sync-off":
         card = _pending(cards, settings)
         now = Settings(github_repo=_REPO, github_api_url="https://gh.test")
+    else:  # the pinned host no longer matches: the lookup raises GitConfigError
+        card = _pending(cards, settings)
+        now = Settings(
+            github_token=_TEST_TOKEN, github_repo=_REPO, github_api_url="https://moved.test"
+        )
     monkeypatch.setattr(github_sync, "get_settings", lambda: now)
 
     updated = _update(cards, ctx, github, card, description="new brief")

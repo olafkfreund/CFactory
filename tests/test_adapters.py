@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import httpx
 import pytest
 
@@ -120,6 +123,58 @@ def test_aifactory_normalizes_and_extracts_issue_key():
     assert it.task_id == "t1"
     assert it.status == "coding"
     assert it.phase == "code"
+
+
+def test_aifactory_carries_question_and_reason_to_state():
+    # The frozen AIFactory contract (Factory#3906), copied verbatim from AIFactory's
+    # tests/fixtures/questions_api.json.
+    contract = json.loads(
+        (Path(__file__).parent / "fixtures" / "aifactory_questions_api.json").read_text()
+    )
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        if request.url.path.endswith("/questions"):
+            return httpx.Response(200, json=contract["list"]["response"]["body"])
+        # Shaped like AIFactory's Task model (routes/task_models.py): it carries
+        # project_id and no slug.
+        return httpx.Response(
+            200,
+            json={
+                "tasks": [
+                    {
+                        "id": "p1:042-export-csv",
+                        "spec_id": "042-export-csv",
+                        "project_id": "p1",
+                        "status": "human_review",
+                        "review_reason": "needs_input",
+                    }
+                ]
+            },
+        )
+
+    item = AIFactoryAdapter("http://x", transport=httpx.MockTransport(handler)).list_items()[0]
+    state = item.to_state()
+    assert paths == ["/api/tasks", "/api/tasks/p1:042-export-csv/questions"]
+    assert state.extra["reviewReason"] == "needs_input"
+    question = state.extra["question"]
+    assert question["id"] == "q-3f9a1c7e20b4"
+    assert question["question"].startswith("The plan says dates are UTC")
+    assert question["choices"] == ["UTC", "Local time"]
+    assert "answer" not in question
+    assert state.extra["project_slug"] == "p1"
+
+
+def test_question_arriving_without_status_change_updates_snapshot(store):
+    adapter = AIFactoryAdapter("http://x", transport=_transport({"tasks": []}))
+    first = adapter._normalize({"id": "t1", "status": "human_review"})
+    store.upsert_snapshot("t1", Service.AIFACTORY, first.to_state())
+    paused = adapter._normalize(
+        {"id": "t1", "status": "human_review", "reviewReason": "approval_rejected"}
+    )
+    store.upsert_snapshot("t1", Service.AIFACTORY, paused.to_state())
+    assert store.get("t1").aifactory.extra["reviewReason"] == "approval_rejected"
 
 
 def test_pfactory_accepts_bare_list_and_board_state():

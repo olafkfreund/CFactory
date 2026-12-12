@@ -213,6 +213,36 @@ describe("ServiceStateSchema routing in extra (RFC-0014 #124)", () => {
   });
 });
 
+describe("ServiceStateSchema question in extra (Factory#3906)", () => {
+  const base = { task_id: "p1:042", status: "human_review", phase: null };
+  const question = {
+    id: "q-3f9a1c7e20b4",
+    question: "Which one is right?",
+    choices: ["UTC", "Local time"],
+    needs_approval: false,
+    status: "open",
+    asked_at: "2026-11-26T10:00:00Z",
+    timeout_minutes: 30,
+  };
+
+  it("keeps a question in the contract shape", () => {
+    const parsed = ServiceStateSchema.parse({
+      ...base,
+      extra: { reviewReason: "needs_input", question },
+    });
+    expect(parsed.extra?.question?.id).toBe("q-3f9a1c7e20b4");
+  });
+
+  it("drops a malformed question and keeps the rest of the state", () => {
+    const parsed = ServiceStateSchema.parse({
+      ...base,
+      extra: { reviewReason: "needs_input", question: { qid: "q1", question: 7 } },
+    });
+    expect(parsed.extra?.question).toBeUndefined();
+    expect(parsed.extra?.reviewReason).toBe("needs_input");
+  });
+});
+
 describe("FeedMessageSchema (WS boundary)", () => {
   it("parses a progress frame via the discriminated union", () => {
     const parsed = FeedMessageSchema.parse({

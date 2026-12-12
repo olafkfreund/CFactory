@@ -234,3 +234,6 @@ Review verification
 - claude-diff r1 F4 a concurrent delete answered conflict, and the conflict after a write did not say the body was saved => fixed (`CardNotFoundError`, clearer message)
 - claude-diff r1 F5 retarget lookups skipped actor and audit => fixed (`ctx` threaded to `issue_sync_on`)
 - claude-diff r1 F6 the plan's coders names agy for steps 8-9 but Codex did them => rejected: a handoff fallback goes in the PR, not the plan (agy failed with denied_actions)
+- claude-diff r2: 2 findings
+- claude-diff r2 F1 the locked fallback can run an `issue_sync_on` lookup under the card lock, and does so in tenant mode too => rejected: only on the concurrent-change fallback, which #627's plan exempts; dev's fallback already looks up there
+- claude-diff r2 F2 the fallback refusal "the card now tracks a synced issue" has no test => rejected: it uses the same `issue_sync_on` predicate as the tested pre-push path; a concurrent link test adds little

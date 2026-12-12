@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 646
 spec: spec/2026-12-12-646-stuck-issue-create-attempt.md
 tiers:

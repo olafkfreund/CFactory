@@ -195,12 +195,6 @@ def test_hidden_projects_do_not_shape_visible_names(tmp_path: Path) -> None:
     admin_list = projects.list_projects(store, CardAccess(mode="grants", org_admin=True))
     assert admin_list == projects.list_projects(store)
 
-    counter_slugs = [p["slug"] for p in admin_list if p["slug"].endswith("-2")]
-    if counter_slugs:
-        assert projects.resolve_project(store, counter_slugs[0], access) == {"error": "unknown"}
-    else:
-        assert projects.resolve_project(store, own_id_slug, access) == {"project": visible[0]}
-
 
 def test_hidden_registry_slug_is_not_reserved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -217,15 +211,19 @@ def test_hidden_registry_slug_is_not_reserved(
         aifactory_registry="org-one:registry-key",
     )
     monkeypatch.setattr(registry, "_snapshots", {})
-    snapshot = (
+    own_id_slug = f"widgets-{projects.slugify('p-vis', 'project')[:8]}"
+    # Two hidden slugs take the visible project's bare and id forms, so the admin
+    # listing gives it a counter slug that only the hidden collision explains.
+    snapshot = tuple(
         registry.RegistryProject(
-            id="p-hid",
-            slug="widgets",
+            id=project_id,
+            slug=slug,
             name="widgets",
             team_id=None,
             archived=False,
             repositories=(),
-        ),
+        )
+        for project_id, slug in (("p-hid", "widgets"), ("p-hid2", own_id_slug))
     )
     monkeypatch.setattr(registry, "fetch_registry", lambda *_args, **_kwargs: snapshot)
 
@@ -240,8 +238,17 @@ def test_hidden_registry_slug_is_not_reserved(
         store, CardAccess(mode="grants", org_admin=True), settings=settings
     )
     manual_for_admin = next(p for p in admin_projects if p["id"] == "p-vis")
-    assert manual_for_admin["slug"] != "widgets"
-    assert manual_for_admin["slug"].startswith("widgets-")
+    assert manual_for_admin["slug"] == f"{own_id_slug}-2"
+
+    # The narrowed promise: the viewer's own forms resolve, the collision-only one does not.
+    viewer = CardAccess(mode="grants", roles={"p-vis": "viewer"})
+    for ref in ("widgets", own_id_slug, "p-vis"):
+        assert projects.resolve_project(store, ref, viewer, settings=settings) == {
+            "project": viewer_projects[0]
+        }
+    assert projects.resolve_project(store, f"{own_id_slug}-2", viewer, settings=settings) == {
+        "error": "unknown"
+    }
 
 
 def test_synthetic_repo_id_link_shows_only_linked_row(tmp_path: Path) -> None:

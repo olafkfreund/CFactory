@@ -81,7 +81,7 @@ None yet.
 
 - 1: `PYTHONPATH=apps/backend pytest tests/test_projects.py tests/test_card_access.py -q` → 67 passed; `PYTHONPATH=apps/backend pytest -q --ignore=tests/test_card_lifecycle_model.py` → 1781 passed, 1 skipped (that file needs factory_cli, absent from the local venv); `ruff check` and `ruff format --check` → clean
 - 1 red: `PYTHONPATH=apps/backend pytest tests/test_projects.py -q` (before the change) → 3 failed: assert 'acme/widgets' == 'widgets'; assert 'widgets-p-vis' == 'widgets'; assert [1, 2] == [2]
-- O1: `PYTHONPATH=apps/backend pytest tests/test_projects.py -q -k "hidden or synthetic"` → passed
+- O1: `PYTHONPATH=apps/backend pytest tests/test_projects.py -q` → 6 passed (hidden-name, hidden-registry with the forced counter slug, synthetic repo id)
 - O2: `PYTHONPATH=apps/backend pytest tests/test_projects.py tests/test_card_access.py -q` → 67 passed (existing tests unchanged; org-admin assertion in test_hidden_projects_do_not_shape_visible_names)
 
 ## Review triage
@@ -103,3 +103,5 @@ None yet.
 - codex-plan r2 F2 the registry case could be skipped; no helper in test_projects.py => fixed (required test_hidden_registry_slug_is_not_reserved using the test_card_access.py setup)
 - codex-plan r2 F3 a linked id can equal a synthetic repo:<id>, so the per-row filter is not exactly equivalent => fixed (spec records the safer exception; test_synthetic_repo_id_link_shows_only_linked_row)
 
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 the counter-slug assertion was conditional and never ran (the fixture gave no -2 slug) => fixed (test_hidden_registry_slug_is_not_reserved: two hidden registry slugs force widgets-p-vis-2 for the admin; the viewer resolves widgets, widgets-p-vis and p-vis, and gets unknown for the -2 form, unconditionally)

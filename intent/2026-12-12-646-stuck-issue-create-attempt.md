@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 646
 author: olafkfreund
 ---
@@ -23,8 +23,8 @@ Found in the plan review for #644.
 
 ## Proposed outcome
 
-- **O1.** When the pinned target no longer exists, an explicit change of the card's `issue_ref` or `repository_id` (REST or MCP) releases the attempt and applies as an ordinary retarget.
-- **O2.** Nothing clears an attempt on its own: without an explicit write the card stays locked, and every write that is refused today for another reason (another repository, an issue outside the pinned project) is still refused while the pinned target exists.
+- **O1.** When the pinned target no longer exists, an explicit change of the card's `issue_ref` or `repository_id` over REST releases the attempt and applies as an ordinary retarget.
+- **O2.** Nothing clears an attempt on its own: without an explicit write the card stays locked, every MCP write on a locked card is still refused, and every write that is refused today for another reason (another repository, an issue outside the pinned project) is still refused while the pinned target exists.
 - **O3.** The guide and the MCP schema say what releases a stuck card on each surface.
 
 ## Affected users and systems
@@ -33,7 +33,7 @@ CFactory backend: the card patch path (`card_ops.py`), the MCP `cfactory_update_
 
 ## Not in this task
 
-Whether an MCP client may adopt a pending issue by setting `issue_ref`. MCP is refused on purpose today (#574, with a test). Allowing it is an open question for the owner, tracked on #646; until it is answered, adoption stays REST-only.
+Whether an MCP client may write to a card whose issue link is locked by a pending attempt: adopt an issue by setting `issue_ref`, or release the card after its repository was deleted. MCP is refused on purpose today (#574, with a test). Allowing it is an open question for the owner, tracked on #646; until it is answered, adoption and release stay REST-only.
 
 ## Constraints
 

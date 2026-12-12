@@ -24,7 +24,7 @@ In grants mode, `list_projects` must name and slug the projects a person can see
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 Visible names and slugs ignore hidden projects; the suffixed slug resolves | test_hidden_projects_do_not_shape_visible_names | pre-merge |
+| O1 Visible names and slugs ignore hidden projects; id, own slug, own name-id8 and paths resolve | test_hidden_projects_do_not_shape_visible_names, test_hidden_registry_slug_is_not_reserved, test_synthetic_repo_id_link_shows_only_linked_row | pre-merge |
 | O2 Tenant mode, org admins and service keys unchanged | existing tests/test_projects.py plus the org-admin assertion | pre-merge |
 
 ## Steps
@@ -41,7 +41,12 @@ In grants mode, `list_projects` must name and slug the projects a person can see
      - `list_projects(store, access)` has exactly one project, named `widgets` with slug `widgets`;
      - `resolve_project(store, f"widgets-{slugify('p-vis','project')[:8]}", access)` returns it.
    - Same case with `CardAccess(mode="grants", org_admin=True)`: the list equals `list_projects(store)`, which is tenant mode (O2).
-   - Registry case: if the file already has a helper or monkeypatch for `registry_projects`, add a hidden registry project named `widgets` and assert the visible manual project still gets the bare slug. If no such helper exists, skip this case and say so in your report.
+   - In the same test, the narrowed promise: take a counter-form slug (`…-2`) from the admin listing, if the fixture produces one, and assert `resolve_project` returns `{"error": "unknown"}` for the viewer. If the fixture cannot produce a counter form, assert instead that the viewer's own `<name>-<id8>` resolves.
+   - `test_hidden_registry_slug_is_not_reserved` (required). Use the bound-settings and registry snapshot setup from `tests/test_card_access.py:825-843`: `_settings(aifactory_registry=...)`, monkeypatch `registry._snapshots` to `{}`, and `registry.fetch_registry` to return a snapshot. The snapshot holds a hidden `RegistryProject(id="p-hid", slug="widgets", name="widgets", ...)` plus one visible manual repository whose project short name is `widgets`.
+     - For `CardAccess(mode="grants", roles={"p-vis": "viewer"})`, `list_projects(store, access, settings=settings)` holds only the manual project, with slug `widgets`.
+     - For an org admin, the manual project's slug is suffixed (the collision is still visible to admins).
+     - Copy the helpers you need (`_settings`, the `board` fixture pieces) or import them; do not change test_card_access.py.
+   - `test_synthetic_repo_id_link_shows_only_linked_row`: row A has no AIFactory id (synthetic id `repo:<A.id>`); row B is linked to `aifactory_project_id=f"repo:{A.id}"`. For `CardAccess(mode="grants", roles={f"repo:{A.id}": "viewer"})`, the listed project's `repository_ids` are `[B.id]` only. If `GitRepositoryCreate` refuses that id, say so and drop this test.
 
    Verify, from the worktree root:
    ```
@@ -88,3 +93,8 @@ None yet.
 - codex-plan r1 F9 task_process helper annotations => rejected: work-item scope removed
 - codex-plan r1 F10 200-vs-404 contracts for /process and /worker-progress => rejected: work-item scope removed
 - codex-plan r1 F11 copilot HTTP test => rejected: work-item scope removed
+- codex-plan r2: 3 findings
+- codex-plan r2 F1 [blocker] the test builds the suffixed slug from the viewer's name, so it never proves an admin-issued link still resolves, and some admin forms do not => fixed (intent O1 and spec narrowed: id, own slug, own name-id8 and paths resolve; collision-only forms intentionally do not, since resolving them would reveal the hidden collision; test asserts both)
+- codex-plan r2 F2 the registry case could be skipped; no helper in test_projects.py => fixed (required test_hidden_registry_slug_is_not_reserved using the test_card_access.py setup)
+- codex-plan r2 F3 a linked id can equal a synthetic repo:<id>, so the per-row filter is not exactly equivalent => fixed (spec records the safer exception; test_synthetic_repo_id_link_shows_only_linked_row)
+

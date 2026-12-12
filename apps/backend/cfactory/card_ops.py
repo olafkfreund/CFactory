@@ -916,7 +916,8 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
         ctx.audit.finish_stop(
             pending_audit_id,
             status_code=int(relay.get("status_code", 0)) if relay else 0,
-            ok=bool(relay and relay.get("ok")),
+            # #643: ok follows the outcome; the status code stays the upstream's answer.
+            ok=bool(relay and relay.get("ok")) or result["outcome"] == "stopped",
         )
     return {
         "repository_id": repository_id,

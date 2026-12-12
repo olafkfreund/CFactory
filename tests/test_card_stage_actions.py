@@ -998,6 +998,32 @@ def test_not_running_does_not_confirm_a_test_stop(client, cards, upstream):
     assert _entry(cards, key, "test")["status"] == "stopping"
 
 
+def test_a_stop_confirmed_by_not_running_is_audited_as_succeeded(
+    client: TestClient, cards: CardStore, audit: AuditStore, upstream: Upstream
+) -> None:
+    """The stage is stopped, so the trail says so and keeps the upstream's 404 (#643)."""
+    upstream.overrides[STOP_PATH] = (404, {"detail": "Task is not running"})
+    key, entry = _coded(client, cards)
+
+    assert stop(client, key, entry)["outcome"] == "stopped"
+
+    (recorded,) = (row for row in audit.list() if row.kind == "stop_card_stage")
+    assert (recorded.status_code, recorded.ok) == (404, True)
+    assert audit.verify() == []
+
+
+def test_an_unconfirmed_stop_is_audited_as_failed(
+    client: TestClient, cards: CardStore, audit: AuditStore, upstream: Upstream
+) -> None:
+    upstream.fail_at(STOP_PATH)
+    key, entry = _coded(client, cards)
+
+    assert stop(client, key, entry)["outcome"] == "stop_accepted"
+
+    (recorded,) = (row for row in audit.list() if row.kind == "stop_card_stage")
+    assert recorded.status_code >= 500 and recorded.ok is False
+
+
 def test_a_run_with_no_upstream_id_is_reserved_without_a_request(client, cards, upstream):
     upstream.overrides[CODE_DOOR] = (200, {"spec_id": "003-x", "correlation_key": "o/r#42"})
     key, entry = _coded(client, cards)

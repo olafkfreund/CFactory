@@ -105,3 +105,4 @@ None yet.
 
 - codex-diff r1: 1 finding
 - codex-diff r1 F1 the counter-slug assertion was conditional and never ran (the fixture gave no -2 slug) => fixed (test_hidden_registry_slug_is_not_reserved: two hidden registry slugs force widgets-p-vis-2 for the admin; the viewer resolves widgets, widgets-p-vis and p-vis, and gets unknown for the -2 form, unconditionally)
+- codex-diff r2: 0 findings (READY; it confirmed that accepting admin-only forms makes the test fail)

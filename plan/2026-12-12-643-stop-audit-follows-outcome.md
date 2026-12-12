@@ -66,8 +66,17 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- The PR body carries no `check_plan_evidence.py --pr-body` block: CFactory has no such script. The body follows the shape of the other CFactory PRs.
+- The changed line carries a one-line comment naming #643.
 
 ## Evidence
+
+- 1 red: `PYTHONPATH=apps/backend pytest -q tests/test_card_stage_actions.py -k "audited_as_succeeded or audited_as_failed"` on the unchanged card_ops.py → 1 failed, 2 passed, `assert (404, False) == (404, True)`
+- 1: b1cfbc9
+- 1: `PYTHONPATH=apps/backend pytest -q tests/test_card_stage_actions.py` → 67 passed
+- 1: `python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package scripts` → ratchet PASSED: no changed file regressed; new violations: none.
+- 1: `ruff format apps/backend/cfactory/card_ops.py tests/test_card_stage_actions.py` → 2 files left unchanged
+- O1: `PYTHONPATH=apps/backend pytest -q tests/test_card_stage_actions.py` → 67 passed, including test_a_stop_confirmed_by_not_running_is_audited_as_succeeded
+- O2: `PYTHONPATH=apps/backend pytest -q tests/test_card_stage_actions.py` → 67 passed, including test_an_unconfirmed_stop_is_audited_as_failed and test_an_unsent_stop_is_not_audited_as_succeeded
 
 ## Review triage

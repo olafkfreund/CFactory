@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 649
 intent: intent/2026-12-12-649-clone-url-http-scheme.md
 ---

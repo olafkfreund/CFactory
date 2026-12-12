@@ -197,6 +197,7 @@ def list_projects(
         repository_view(row).model_dump(mode="json")
         for row in repositories
         if row.aifactory_project_id not in registry_ids
+        and access.project_visible(row.aifactory_project_id)
     ]
     projects = derive_projects(manual)
     if bound:
@@ -204,16 +205,13 @@ def list_projects(
             project["registry"] = False
         hosts = connection_index(store.connections())
         rows = repository_index(repositories)
-        projects.extend(_registry_project_view(project, hosts, rows) for project in snapshot)
+        projects.extend(
+            _registry_project_view(project, hosts, rows)
+            for project in snapshot
+            if access.project_visible(project.id)
+        )
     slugs = project_slugs(projects)
-    project_ids = registry_ids | {
-        repo["aifactory_project_id"] for repo in manual if repo["aifactory_project_id"]
-    }
-    return [
-        {**project, "slug": slugs[project["id"]]}
-        for project in projects
-        if access.project_visible(project["id"] if project["id"] in project_ids else None)
-    ]
+    return [{**project, "slug": slugs[project["id"]]} for project in projects]
 
 
 def resolve_project(

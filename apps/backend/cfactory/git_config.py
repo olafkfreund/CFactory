@@ -398,15 +398,16 @@ def clone_url(provider: str | None, base_url: str | None, project: str | None) -
         return None
     kind = (provider or GITHUB).strip().lower()
     parsed = urlsplit((base_url or "").strip())
-    netloc = parsed.netloc
+    netloc = parsed.netloc.rpartition("@")[2]  # a clone URL never carries userinfo
+    public_github = (parsed.hostname or "").lower() in {"github.com", "api.github.com"}
     if kind == GITHUB:
-        host = netloc if netloc and netloc != "api.github.com" else "github.com"
+        host = netloc if netloc and not public_github else "github.com"
     elif netloc:
         host = netloc
     else:
         return None
-    # http only for the stored host itself: github.com is always https (#649).
-    scheme = "http" if parsed.scheme == "http" and host == netloc else "https"
+    # http only for a self-hosted http connection: github.com is always https (#649).
+    scheme = "http" if parsed.scheme == "http" and netloc and not public_github else "https"
     if kind == GITLAB:
         mount = urlsplit(gitlab_web_root(base_url)).path.strip("/")
         return f"{scheme}://{host}/{mount + '/' if mount else ''}{project.strip('/')}.git"

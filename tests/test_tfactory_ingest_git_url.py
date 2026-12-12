@@ -97,5 +97,24 @@ def test_clone_url_keeps_the_scheme_of_an_http_connection(
     assert clone_url(provider, base_url, "g/p") == expected
 
 
-def test_clone_url_for_github_com_is_always_https() -> None:
-    assert clone_url("github", "http://api.github.com", "g/p") == "https://github.com/g/p.git"
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://api.github.com",
+        "http://github.com",
+        "http://GitHub.com",
+        "http://API.GITHUB.COM",
+        "http://api.github.com:80",
+    ],
+)
+def test_clone_url_for_github_com_is_always_https(base_url: str) -> None:
+    assert clone_url("github", base_url, "g/p") == "https://github.com/g/p.git"
+
+
+def test_clone_url_for_github_com_is_https_for_any_provider() -> None:
+    assert (clone_url("gitlab", "http://GitHub.com", "g/p") or "").startswith("https://")
+
+
+def test_clone_url_drops_userinfo_from_the_base_url() -> None:
+    url = clone_url("gitlab", "http://user:secret@gitlab.internal:8080", "g/p")
+    assert url == "http://gitlab.internal:8080/g/p.git"

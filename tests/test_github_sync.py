@@ -803,7 +803,8 @@ def test_card_deleted_after_issue_write(cards, ctx, github, monkeypatch):
 
     def raced(key, fields, **kwargs):
         if "expected" in kwargs:
-            assert cards.delete(key)
+            deleted = cards.delete(key)
+            assert deleted
         return update(key, fields, **kwargs)
 
     monkeypatch.setattr(cards, "update", raced)
@@ -850,7 +851,8 @@ def test_description_repository_authorization(  # noqa: PLR0913 — fixtures and
         )
 
     if allowed:
-        assert write().description == "new brief"
+        written = write()
+        assert written.description == "new brief"
         assert [r.url.path for r in github.patches] == [f"/repos/{_REPO}/issues/42"]
     else:
         with pytest.raises(HTTPException) as denied:

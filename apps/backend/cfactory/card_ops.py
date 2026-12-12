@@ -468,9 +468,12 @@ def create_card(  # noqa: PLR0913 — independent authorization and operation in
     store = _checked_git(store, access)
     if data.issue_ref or data.status == "ready":
         # Only the fields used by target resolution are needed before insertion.
-        preview = Card.model_construct(
-            repository_id=data.repository_id, issue_ref=data.issue_ref, project_id=project_id
-        )
+        target_fields: dict[str, Any] = {
+            "repository_id": data.repository_id,
+            "issue_ref": data.issue_ref,
+            "project_id": project_id,
+        }
+        preview = Card.model_construct(**target_fields)
         if access.mode == "grants":
             store.git_target_for_card(preview)
         if data.description and issue_sync_on(store, preview, actor=ctx.actor, audit=ctx.audit):

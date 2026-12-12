@@ -8,6 +8,7 @@ card-driven test dispatch died on
 
 from __future__ import annotations
 
+import pytest
 from cfactory.card_intake import prepare_stage
 from cfactory.git_config import clone_url
 from cfactory.models import Stage
@@ -79,3 +80,22 @@ def test_clone_url_keeps_gitlab_mount_path():
         clone_url("gitlab", "https://gitlab.acme.dev/a/b/api/v4", "g/p")
         == "https://gitlab.acme.dev/a/b/g/p.git"
     )
+
+
+@pytest.mark.parametrize(
+    ("provider", "base_url", "expected"),
+    [
+        ("gitlab", "http://gitlab.internal:8080", "http://gitlab.internal:8080/g/p.git"),
+        ("gitlab", "http://gitlab.internal/gitlab/api/v4", "http://gitlab.internal/gitlab/g/p.git"),
+        ("github", "http://ghe.internal/api/v3", "http://ghe.internal/g/p.git"),
+    ],
+)
+def test_clone_url_keeps_the_scheme_of_an_http_connection(
+    provider: str, base_url: str, expected: str
+) -> None:
+    """A host that serves plain http only cannot be cloned over https (#649)."""
+    assert clone_url(provider, base_url, "g/p") == expected
+
+
+def test_clone_url_for_github_com_is_always_https() -> None:
+    assert clone_url("github", "http://api.github.com", "g/p") == "https://github.com/g/p.git"

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 640
 spec: spec/2026-12-12-640-stop-audit-unsent.md
 tiers:

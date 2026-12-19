@@ -8,6 +8,7 @@ import json
 import httpx
 import pytest
 from cfactory import auth, config, mcp
+from cfactory.access import CardAccess, card_access_dep
 from cfactory.api_deps import action_transport_dep
 from cfactory.app import audit_dep, cards_store_dep, create_app
 from cfactory.audit import AuditStore
@@ -376,11 +377,17 @@ def test_provider_malformed_success_is_http_error(body, endpoint):
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if endpoint == "repo" or (endpoint == "commit" and "/commits/" in path) or (endpoint == "compare" and "/compare/" in path):
+        if (
+            endpoint == "repo"
+            or (endpoint == "commit" and "/commits/" in path)
+            or (endpoint == "compare" and "/compare/" in path)
+        ):
             return httpx.Response(200, text=body)
         return httpx.Response(200, json={"default_branch": "main"})
 
-    provider = HttpGitHubProvider("a/b", "t", "https://api.github.com", httpx.MockTransport(handler))
+    provider = HttpGitHubProvider(
+        "a/b", "t", "https://api.github.com", httpx.MockTransport(handler)
+    )
     with pytest.raises(httpx.HTTPError):
         if endpoint == "compare":
             asyncio.run(provider.is_reachable_from_default("a/b", "main", _SHA))
@@ -395,3 +402,50 @@ def test_malformed_provider_response_maps_to_502(client, repo_id):
     response = client.get(f"/api/investigations/context?repository_id={repo_id}")
     assert response.status_code == 502
     assert response.json()["detail"] == {"reason": "provider_unavailable"}
+
+
+def _second_repo(store, repo_id, *, project_id="proj-2", project="acme/other") -> int:
+    conn_id = store.repository(repo_id).connection_id
+    kw = {"aifactory_project_id": project_id} if project_id else {}
+    return store.create_repository(conn_id, GitRepositoryCreate(project=project, **kw)).id
+
+
+def _as(client, **access) -> None:
+    client.app.dependency_overrides[card_access_dep] = lambda: CardAccess(mode="grants", **access)
+
+
+def test_context_hides_a_repository_of_a_hidden_project(client, store, gh, repo_id):
+    other = _second_repo(store, repo_id)
+    _as(client, roles={"proj-1": "viewer"})
+    response = client.get(f"/api/investigations/context?repository_id={other}")
+    assert response.status_code == 404
+    assert response.json()["detail"]["reason"] == "no_repository"
+    assert gh.requests == []
+
+
+def test_context_hides_a_hidden_default(client, gh, repo_id):  # noqa: ARG001
+    _as(client, roles={"proj-2": "viewer"})
+    response = client.get("/api/investigations/context")
+    assert response.status_code == 404
+    assert response.json()["detail"]["reason"] == "no_repository"
+    assert gh.requests == []
+
+
+def test_context_hides_a_repository_without_a_project(client, store, gh, repo_id):
+    bare = _second_repo(store, repo_id, project_id=None, project="acme/bare")
+    _as(client, roles={"proj-1": "viewer"})
+    response = client.get(f"/api/investigations/context?repository_id={bare}")
+    assert response.status_code == 404
+    assert gh.requests == []
+
+
+def test_context_visible_project_and_org_admin(client, store, repo_id):
+    other = _second_repo(store, repo_id)
+    _as(client, roles={"proj-1": "viewer"})
+    response = client.get(f"/api/investigations/context?repository_id={repo_id}")
+    assert response.status_code == 200
+    assert response.json()["repo"] == "acme/widgets"
+    _as(client, org_admin=True)
+    response = client.get(f"/api/investigations/context?repository_id={other}")
+    assert response.status_code == 200
+    assert response.json()["repo"] == "acme/other"

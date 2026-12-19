@@ -119,15 +119,19 @@ def _head(
         raise InvestigationError(502, "provider_unavailable") from None
 
 
-def context(
+def context(  # noqa: PLR0913 — the plan's signature
     store: CardStore,
     settings: Settings,
     repository_id: int | None,
     ctx: AuditContext,
     transport: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None,
+    *,
+    access: CardAccess = TENANT_ACCESS,
 ) -> dict[str, Any]:
     """What an investigation of this repository would run against right now."""
     row = _repository(store, repository_id, fallback=True)
+    if not access.project_visible(row.aifactory_project_id):
+        raise InvestigationError(404, "no_repository")  # hidden = unknown, before any provider call
     branch, sha = _head(store, settings, row, ctx, transport)
     return {
         "repository_id": row.id,

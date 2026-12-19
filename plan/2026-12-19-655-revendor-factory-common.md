@@ -103,7 +103,10 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1 red: the behaviour check on the old copy failed with AssertionError on the first assertion (HTTPS://bob:hunter2pass@h/x not redacted).
+- O1: identity check printed nothing; 7 .py files; .hub-sha holds a1a7707a.
+- O2: behaviour check prints ok.
+- O3: 15 passed, 1 skipped.
 
 ## Review triage
 

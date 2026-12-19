@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 642
 intent: intent/2026-12-19-642-registry-unlink-departed-repos.md
 ---

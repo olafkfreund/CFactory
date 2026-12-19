@@ -6,10 +6,11 @@ from __future__ import annotations
 import httpx
 import pytest
 from cfactory import registry, routes_projects
+from cfactory.access import CardAccess
 from cfactory.app import cards_store_dep, create_app
 from cfactory.cards import CardStore
 from cfactory.config import Settings
-from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
+from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate, GitRepositoryUpdate
 from cfactory.models import Service, ServiceState
 from cfactory.projects import list_projects, resolve_project
 from cfactory.registry import RegistryProject, RegistryRepository
@@ -411,3 +412,64 @@ def test_registry_repository_stays_listed_when_its_project_leaves_the_snapshot(s
     assert removed["repository_ids"] == [repo.id]
     assert resolve_project(store, removed["slug"], settings=settings) == {"project": removed}
     assert store.repository(repo.id).source == "registry"
+
+
+def _viewer_sees(project_id, linked_to):
+    access = CardAccess(mode="grants", roles={project_id: "viewer"})
+    return access.project_visible(linked_to)
+
+
+def test_registry_repository_that_leaves_an_active_project_is_unlinked(store):
+    store.create_connection(GitConnectionCreate(provider="github"))
+    store.apply_registry([_project("p", _repo("acme/a"), _repo("acme/b"))])
+    store.apply_registry([_project("p", _repo("acme/a"))])
+    rows = {r.project: r for r in store.repositories()}
+    assert rows["acme/b"].source == "registry"
+    assert rows["acme/b"].aifactory_project_id is None
+    assert not _viewer_sees("p", rows["acme/b"].aifactory_project_id)
+    assert rows["acme/a"].aifactory_project_id == "p"
+
+
+def test_registry_repository_moved_to_another_project_is_relinked(store):
+    store.create_connection(GitConnectionCreate(provider="github"))
+    store.apply_registry([_project("p", _repo("acme/a"))])
+    (first,) = store.repositories()
+    store.apply_registry([_project("p"), _project("q", _repo("acme/a"))])
+    (moved,) = store.repositories()
+    assert moved.id == first.id
+    assert moved.aifactory_project_id == "q"
+    assert _viewer_sees("q", moved.aifactory_project_id)
+    assert not _viewer_sees("p", moved.aifactory_project_id)
+
+
+def test_manual_and_archived_project_rows_keep_their_link(store):
+    gh = store.create_connection(GitConnectionCreate(provider="github"))
+    store.create_repository(
+        gh.id, GitRepositoryCreate(project="acme/manual", aifactory_project_id="p")
+    )
+    store.apply_registry([_project("old", _repo("acme/reg"))])
+    store.apply_registry([_project("p"), _project("old", archived=True)])
+    rows = {r.project: r for r in store.repositories()}
+    assert rows["acme/manual"].aifactory_project_id == "p"
+    assert rows["acme/reg"].aifactory_project_id == "old"
+
+
+def test_listed_repository_that_does_not_match_now_is_unlinked_then_relinked(store):
+    store.create_connection(GitConnectionCreate(provider="github"))
+    store.apply_registry([_project("p", _repo("acme/a"))])
+    store.apply_registry([_project("p", _repo("acme/a", status="conflict"))])
+    (row,) = store.repositories()
+    assert row.aifactory_project_id is None
+    store.apply_registry([_project("p", _repo("acme/a"))])
+    (row,) = store.repositories()
+    assert row.aifactory_project_id == "p"
+
+
+def test_admin_repoint_of_a_registry_row_survives_refresh(store):
+    store.create_connection(GitConnectionCreate(provider="github"))
+    store.apply_registry([_project("p", _repo("acme/a")), _project("q")])
+    (row,) = store.repositories()
+    store.update_repository(row.id, GitRepositoryUpdate(aifactory_project_id="q"))
+    store.apply_registry([_project("p", _repo("acme/a")), _project("q")])
+    (row,) = store.repositories()
+    assert (row.source, row.aifactory_project_id) == ("manual", "q")

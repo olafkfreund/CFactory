@@ -81,7 +81,18 @@ Revert the PR. Rows already unlinked are relinked by the old code on the next re
 
 ## Deviations
 
-None yet.
+From plan review (step 1):
+
+- `update_repository` (`apps/backend/cfactory/cards.py`) sets `source = "manual"` when
+  `aifactory_project_id` changes, so an admin's re-point is not reverted by the next refresh.
+  Test: `test_admin_repoint_of_a_registry_row_survives_refresh`.
+- Risk accepted: fail closed also hides a registry row when its project lists it but it does
+  not match now, including a persistent `ambiguous` (second root connection on one host). The
+  admin removes the extra connection; the row relinks on the next refresh. Test:
+  `test_listed_repository_that_does_not_match_now_is_unlinked_then_relinked`.
+- Tests run with `PYTHONPATH=apps/backend <main clone>/apps/backend/.venv/bin/pytest` (the
+  worktree has no venv).
+- `updated_at` is not bumped on unlink (matches `_link_project`).
 
 ## Evidence
 

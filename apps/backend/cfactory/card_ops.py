@@ -589,7 +589,16 @@ def _prepare_card_patch(  # noqa: PLR0913 — patch authorization and audit cont
     if assigning:
         access.require_org_admin()
     preview = card.model_copy(update=fields)
-    if card.issue_create_attempt and retargeting:
+    # #646: over REST, a move to another repository frees a card whose pinned
+    # target was deleted. `card` is the stored card, so it keeps showing the attempt.
+    moved = bool(
+        card.issue_create_attempt
+        and allow_issue_adoption
+        and fields.get("repository_id") not in (None, card.repository_id)
+        and _pinned_target_gone(store, card)
+    )
+    pending = bool(card.issue_create_attempt) and not moved
+    if pending and retargeting:
         if not allow_issue_adoption or preview.repository_id != card.repository_id:
             raise TargetLockedError("target_locked")
         _adopt_pending_issue(store, preview, fields)
@@ -599,6 +608,8 @@ def _prepare_card_patch(  # noqa: PLR0913 — patch authorization and audit cont
         access.require_project(destination, "member")
         fields.setdefault("project_id", destination)
         preview = preview.model_copy(update={"project_id": fields["project_id"]})
+        if moved:
+            _release_or_repin(store, card, preview, fields)
     if preview.issue_ref and (card.status == "done") != (preview.status == "done"):
         if access.mode == "grants" and retargeting:
             store.git_target_for_card(preview)
@@ -608,18 +619,95 @@ def _prepare_card_patch(  # noqa: PLR0913 — patch authorization and audit cont
     # An org-admin assignment changes access without retargeting the issue.
     assignment_only = assigning and not retargeting and not fields.keys() & {"status", "tier"}
     sync = not assignment_only and bool(preview.issue_ref or preview.status == "ready")
-    if access.mode == "grants" and (retargeting or sync) and not card.issue_create_attempt:
+    if access.mode == "grants" and (retargeting or sync) and not pending:
         store.git_target_for_card(preview)
     return sync
+
+
+class _UnreadablePinError(ValueError):
+    """The card's stored issue-create target does not parse."""
+
+
+def _pinned_issue_target(store: CardStore, card: Card) -> tuple[IssueCreateTarget, GitTarget]:
+    """The card's pinned issue-create target and what it resolves to now.
+
+    Raises ``_UnreadablePinError`` for a pin that does not parse; the lookup's
+    own errors pass through (deleted row, changed target, a grants refusal).
+    """
+    try:
+        pinned = IssueCreateTarget.model_validate_json(card.issue_create_target or "")
+    except ValueError:
+        raise _UnreadablePinError("unreadable issue create target") from None
+    return pinned, store.scoped(card.tenant_id).git_target_for_issue_create(card, pinned)
+
+
+def _pinned_target_gone(store: CardStore, card: Card) -> bool:
+    """Whether the pinned repository or connection was deleted, so recovery can never run."""
+    try:
+        _pinned_issue_target(store, card)
+    except (_UnreadablePinError, GitResourceNotFoundError):
+        return True
+    except ValueError:  # the target exists but changed: it can be changed back (#648)
+        return False
+    return False
+
+
+def _same_tracker_pin(pinned: IssueCreateTarget, target: GitTarget) -> IssueCreateTarget | None:
+    """The pin for ``target`` when it is the pinned work-item project on the same host."""
+    project = target.work_item_side.project
+    if project is None:
+        return None
+    new_pin = IssueCreateTarget.from_target(target, project)
+    same = (new_pin.project.casefold(), new_pin.host_fingerprint) == (
+        pinned.project.casefold(),
+        pinned.host_fingerprint,
+    )
+    return new_pin if same else None
+
+
+def _release_or_repin(store: CardStore, card: Card, preview: Card, fields: dict[str, Any]) -> None:
+    """Free a card whose pinned target is gone, as part of its move to ``preview``.
+
+    Same work-item project on the same host: keep the attempt and pin it to the
+    new row, so the next recovery still finds the first issue instead of posting
+    a second one. Anything else, or a write that names the issue: the attempt is
+    cleared. A destination that cannot be resolved refuses the write: clearing
+    the attempt then could let the next sync post a duplicate.
+    """
+    try:
+        target = store.git_target_for_card(preview)
+    except (ValueError, LookupError):
+        raise TargetLockedError("target_locked") from None
+    new_pin = None
+    if preview.issue_ref is None:
+        try:
+            pinned = IssueCreateTarget.model_validate_json(card.issue_create_target or "")
+        except ValueError:
+            pinned = None
+        new_pin = _same_tracker_pin(pinned, target) if pinned else None
+    if new_pin is None:
+        fields.update(
+            issue_create_attempt=None,
+            issue_create_target=None,
+            issue_create_started_at=None,
+            github_sync_error=None,
+        )
+        return
+    if "description" in fields and fields["description"] != card.description:
+        # The coming recovery mirrors the issue body over the card (#644).
+        raise DescriptionNotSavedError(
+            "description_conflict",
+            "an issue is being created for this card; sync the card and retry",
+        )
+    fields["issue_create_target"] = new_pin.model_dump_json()
 
 
 def _adopt_pending_issue(store: CardStore, card: Card, fields: dict[str, Any]) -> None:
     ref = IssueRef.parse(card.issue_ref)
     try:
-        pinned = IssueCreateTarget.model_validate_json(card.issue_create_target or "")
+        pinned, _target = _pinned_issue_target(store, card)
         if ref is None or ref.project != pinned.project:
             raise TargetLockedError("target_locked")
-        store.scoped(card.tenant_id).git_target_for_issue_create(card, pinned)
     except (ValueError, GitResourceNotFoundError):
         raise TargetLockedError("target_locked") from None
     if pinned.repository_id is not None:

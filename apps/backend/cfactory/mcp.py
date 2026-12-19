@@ -225,7 +225,9 @@ _CARD_FIELDS: dict[str, Any] = {
         "description": (
             "Adopt an EXISTING GitHub issue, as 'owner/repo#123' (RFC-0019 §3.5). Set "
             "this instead of letting the card open its own issue. Once set, GitHub's "
-            "title, labels and open/closed state win over the card's on every sync."
+            "title, labels and open/closed state win over the card's on every sync. "
+            "While an issue-create attempt is pending, this tool cannot change issue_ref "
+            "or repository_id (target_locked); use the REST PATCH."
         ),
     },
     "repository_id": {

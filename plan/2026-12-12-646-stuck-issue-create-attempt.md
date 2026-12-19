@@ -34,6 +34,7 @@ CFactory, branch `fix/646-stuck-issue-create-attempt` off `origin/dev`, worktree
 - **D4 Release or re-pin.** Resolve the destination with the checked store: `destination = store.git_target_for_card(preview)`; `project = destination.work_item_side.project`; `new_pin = IssueCreateTarget.from_target(destination, project)` when `project` is set.
   - **Re-pin** when the write does not set `issue_ref`, the old pin parsed, and `new_pin.project.casefold() == pinned.project.casefold() and new_pin.host_fingerprint == pinned.host_fingerprint`: `fields["issue_create_target"] = new_pin.model_dump_json()`; the attempt id and `issue_create_started_at` stay. If `"description" in fields` and it differs from `card.description`, raise `DescriptionNotSavedError("description_conflict", "an issue is being created for this card; sync the card and retry")` instead: the coming recovery mirrors the issue body over the card (#644).
   - **Release** otherwise: `fields.update(issue_create_attempt=None, issue_create_target=None, issue_create_started_at=None, github_sync_error=None)`.
+  - **Unresolvable destination.** If `store.git_target_for_card(preview)` raises (`GitConfigError`, a credential error, `GitResourceNotFoundError` for an unknown id), refuse with `target_locked` and change nothing: clearing the attempt then could let the next sync post a second issue. The lookup runs before any field is changed.
   - Then the write continues through the existing ordinary-retarget branch (`elif retargeting:` with `access.require_project(destination, "member")`).
 - **D5 A local `pending`.** `pending = bool(card.issue_create_attempt) and not moved`, where `moved` is true after a release or a re-pin in this call. Use `pending` in place of `card.issue_create_attempt` at the adoption branch (about line 590) and at the grants target check (about line 609), so a moved card takes the ordinary branch and `store.git_target_for_card(preview)` runs for the new target.
 - **D6.** Recovery needs the deleted row by id, so it can never run again for the old pin. Same project and host: the attempt is kept and re-pinned, recovery finds the marker. Another project or host: the first issue is not in the tracker the card now uses. `validate_base_url` strips blanks and a trailing slash when a connection is saved, so those spellings give one fingerprint; the host's letter case is not normalised, so the same host in another case releases and could duplicate. Known and accepted.
@@ -65,6 +66,7 @@ CFactory, branch `fix/646-stuck-issue-create-attempt` off `origin/dev`, worktree
    - (i) `test_attempt_survives_sync_when_recovery_is_impossible`, parametrized over `gitlab` and `sync-off`: past the grace, three `sync_card` calls leave `_create_attempt` unchanged and send no further POST.
 
    - (l) `test_repository_id_null_stays_locked_when_pinned_repository_is_deleted`: after the delete, `PATCH {"repository_id": null}` is `409 target_locked` and the attempt is unchanged.
+   - (n) `test_release_refuses_when_the_destination_cannot_be_resolved`: after the delete, `PATCH {"repository_id": 9999}` is `409 target_locked` and the attempt is unchanged.
    - (m) `test_repin_refuses_a_description_change`: the setup of (b); `PATCH {"repository_id": new.id, "description": "edited"}` is `409` with `{"reason": "description_conflict", ...}`; the card's repository, description and attempt are unchanged. The same `PATCH` without `description` then re-pins.
 
    In `tests/test_card_access.py`, with the module's grants fixtures:
@@ -75,7 +77,7 @@ CFactory, branch `fix/646-stuck-issue-create-attempt` off `origin/dev`, worktree
 
    → verify by:
    ```bash
-   cd /tmp/claude-1000/s/923992629301/scratchpad/wt/cf646 || exit 1
+   cd /tmp/claude-1000/s/284146946909/scratchpad/teams/cf646/CFactory || exit 1
    V=/mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin
    env -u PYTHONPATH PYTHONPATH=apps/backend $V/python -m pytest -q -p no:cacheprovider tests/test_status_writeback.py tests/test_cards_api.py tests/test_card_access.py tests/test_mcp.py
    ```
@@ -85,7 +87,7 @@ CFactory, branch `fix/646-stuck-issue-create-attempt` off `origin/dev`, worktree
 
    → verify by:
    ```bash
-   cd /tmp/claude-1000/s/923992629301/scratchpad/wt/cf646 || exit 1
+   cd /tmp/claude-1000/s/284146946909/scratchpad/teams/cf646/CFactory || exit 1
    V=/mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin
    env -u PYTHONPATH PYTHONPATH=apps/backend $V/python -m pytest -q -p no:cacheprovider tests/
    PATH=$V:$PATH env -u PYTHONPATH $V/python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package scripts
@@ -123,7 +125,9 @@ Revert the merge commit. No schema or data change.
 
 ## Deviations
 
-None yet.
+- Test (i) was built as `test_attempt_survives_sync_when_sync_is_turned_off` only; the GitLab case is not added (recovery is never attempted for GitLab by design and the card path under test is the same). Tests (e) and (l) are one parametrized test, `test_write_without_a_new_repository_stays_locked_when_pinned_repository_is_deleted`.
+- D4 gained the unresolvable-destination rule and test (n) after plan review (finding 2). The code does the destination lookup first in `_release_or_repin`; `_same_tracker_pin` now takes the parsed pin and the resolved target.
+- The verification paths name the real worktree.
 
 ## Evidence
 

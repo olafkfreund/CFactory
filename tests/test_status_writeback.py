@@ -792,6 +792,16 @@ def test_write_without_a_new_repository_stays_locked_when_pinned_repository_is_d
     assert _create_attempt(store, card) == before
 
 
+def test_release_refuses_when_the_destination_cannot_be_resolved(board: Board) -> None:
+    store = board.store
+    card, _connection_id, first = _lost_create(board, "NODEST")
+    before = _create_attempt(store, card)
+    store.delete_repository(first)
+
+    assert _locked(_patch(board, "NODEST", {"repository_id": 9999}))
+    assert _create_attempt(store, card) == before
+
+
 def test_retarget_stays_locked_when_pinned_target_changed(board: Board) -> None:
     store = board.store
     card, connection_id, first = _lost_create(board, "CHANGED")

@@ -650,13 +650,8 @@ def _pinned_target_gone(store: CardStore, card: Card) -> bool:
     return False
 
 
-def _same_tracker_pin(store: CardStore, card: Card, preview: Card) -> IssueCreateTarget | None:
-    """The pin for ``preview``'s target when it is the pinned work-item project on the same host."""
-    try:
-        pinned = IssueCreateTarget.model_validate_json(card.issue_create_target or "")
-        target = store.git_target_for_card(preview)
-    except (ValueError, LookupError):
-        return None
+def _same_tracker_pin(pinned: IssueCreateTarget, target: GitTarget) -> IssueCreateTarget | None:
+    """The pin for ``target`` when it is the pinned work-item project on the same host."""
     project = target.work_item_side.project
     if project is None:
         return None
@@ -674,9 +669,20 @@ def _release_or_repin(store: CardStore, card: Card, preview: Card, fields: dict[
     Same work-item project on the same host: keep the attempt and pin it to the
     new row, so the next recovery still finds the first issue instead of posting
     a second one. Anything else, or a write that names the issue: the attempt is
-    cleared.
+    cleared. A destination that cannot be resolved refuses the write: clearing
+    the attempt then could let the next sync post a duplicate.
     """
-    new_pin = _same_tracker_pin(store, card, preview) if preview.issue_ref is None else None
+    try:
+        target = store.git_target_for_card(preview)
+    except (ValueError, LookupError):
+        raise TargetLockedError("target_locked") from None
+    new_pin = None
+    if preview.issue_ref is None:
+        try:
+            pinned = IssueCreateTarget.model_validate_json(card.issue_create_target or "")
+        except ValueError:
+            pinned = None
+        new_pin = _same_tracker_pin(pinned, target) if pinned else None
     if new_pin is None:
         fields.update(
             issue_create_attempt=None,

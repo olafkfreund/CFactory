@@ -893,7 +893,7 @@ def test_grants_mode_locks_tracked_issue_target(board, patch):
     assert env.other_requests == []
 
 
-def _lost_issue_create(env: _Board, repository: str, project_id: str):
+def _lost_issue_create(env: _Board, repository: str, project_id: str) -> Card:
     """A card whose issue create lost its answer, pinned to *repository* (#646)."""
     card = env.store.create(
         CardCreate(title="lost", repository_id=env.repos[repository]), project_id=project_id
@@ -906,7 +906,9 @@ def _lost_issue_create(env: _Board, repository: str, project_id: str):
 
 
 @pytest.mark.parametrize(("destination", "status"), [("alternate", 200), ("visible", 403)])
-def test_grants_release_needs_membership_of_the_destination_project(board, destination, status):
+def test_grants_release_needs_membership_of_the_destination_project(
+    board: Any, destination: str, status: int
+) -> None:
     env = board("release")
     card = _lost_issue_create(env, "editable", "editable")
     env.store.delete_repository(env.repos["editable"])
@@ -926,7 +928,9 @@ def test_grants_release_needs_membership_of_the_destination_project(board, desti
 
 
 @pytest.mark.parametrize(("pinned", "status"), [("editable", 409), ("private", 403)])
-def test_grants_retarget_on_existing_pinned_target_is_not_released(board, pinned, status):
+def test_grants_retarget_on_existing_pinned_target_is_not_released(
+    board: Any, pinned: str, status: int
+) -> None:
     """A caller who may not see the pinned target gets 403, not target_locked (#646)."""
     env = board("pinned")
     card = _lost_issue_create(env, pinned, "editable")

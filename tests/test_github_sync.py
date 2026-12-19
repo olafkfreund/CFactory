@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -38,7 +39,7 @@ from cfactory.access import CardAccess
 from cfactory.app import audit_dep, cards_store_dep, create_app
 from cfactory.audit import AuditStore
 from cfactory.card_ops import AuditContext
-from cfactory.cards import CardCreate, CardStore, CardUpdate
+from cfactory.cards import Card, CardCreate, CardStore, CardUpdate, IssueCreateTarget
 from cfactory.config import Settings
 from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
 from cfactory.github_sync import (
@@ -751,6 +752,190 @@ def test_rest_and_mcp_refuse_a_conflicting_description_the_same_way(client, card
     assert created.json()["detail"]["reason"] == "description_conflict"
     assert github.patches == []
     assert cards.get(card.card_key).description == "old body"
+
+
+# ── a description edit while the issue create is unsettled (#644) ────────────
+
+
+def _pin(cards: CardStore, card: Card, settings: Settings) -> dict[str, object]:
+    """The fields a reservation writes: an unsettled create pinned to the card's target."""
+    target = cards.git_target_for_card(card, settings)
+    project = target.work_item_side.project
+    assert project
+    return {
+        "issue_create_attempt": str(uuid4()),
+        "issue_create_target": IssueCreateTarget.from_target(target, project).model_dump_json(),
+        "issue_create_started_at": datetime.now(UTC),
+    }
+
+
+def _pending(cards: CardStore, settings: Settings) -> Card:
+    card = cards.create(CardCreate(title="Widget throughput", description="old brief"))
+    pending = cards.update(card.card_key, _pin(cards, card, settings))
+    assert pending is not None
+    return pending
+
+
+def _age_create(cards: CardStore, card: Card) -> None:
+    started_at = datetime.now(UTC) - timedelta(seconds=121)
+    assert cards.update(card.card_key, {"issue_create_started_at": started_at}) is not None
+
+
+def _stored(cards: CardStore, card: Card) -> Card:
+    stored = cards.get(card.card_key)
+    assert stored is not None
+    return stored
+
+
+def test_a_description_edit_during_an_unsettled_issue_create_is_refused(
+    cards: CardStore, ctx: AuditContext
+) -> None:
+    """The issue exists with the old text and a sync will mirror it, so the edit is refused."""
+    card = cards.create(CardCreate(title="Widget throughput", description="old brief"))
+    body = ""
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal body
+        methods.append(request.method)
+        if request.method == "POST":
+            body = json.loads(request.content)["body"]
+            raise httpx.ReadError("response lost", request=request)  # the issue WAS created
+        if request.method == "GET" and request.url.path.endswith("/issues"):
+            found = [{"number": 17, "title": "Widget throughput", "body": body, "state": "open"}]
+            return httpx.Response(200, json=found if body else [])
+        return httpx.Response(500)
+
+    transport = httpx.MockTransport(handler)
+    assert not github_sync.sync_card(cards, card, transport=transport)["ok"]
+    pending = _stored(cards, card)
+    assert pending.issue_create_attempt and pending.issue_ref is None
+    methods.clear()
+
+    with pytest.raises(DescriptionNotSavedError) as refused:
+        card_ops.update_card(
+            cards, ctx, card.card_key, CardUpdate(description="new brief"), transport=transport
+        )
+
+    assert refused.value.code == "description_conflict"
+    assert "being created" in refused.value.message
+    assert methods == []
+    assert _stored(cards, card).description == "old brief"
+
+    _age_create(cards, card)
+    assert github_sync.sync_card(cards, _stored(cards, card), transport=transport)["ok"]
+    recovered = _stored(cards, card)
+    assert recovered.issue_ref == f"{_REPO}#17"
+    assert "old brief" in (recovered.description or "")
+
+
+def test_rest_and_mcp_refuse_a_description_edit_during_an_issue_create(
+    client: TestClient, cards: CardStore, github: FakeGitHub, settings: Settings
+) -> None:
+    card = _pending(cards, settings)
+
+    rest = client.patch(
+        f"/api/cards/{card.card_key}", json={"description": "new brief", "priority": 3}
+    )
+    mcp_answer = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "cfactory_update_card",
+                "arguments": {"card_key": card.card_key, "description": "new brief"},
+            },
+        },
+    ).json()
+
+    assert rest.status_code == 409
+    detail = rest.json()["detail"]
+    assert detail["reason"] == "description_conflict"
+    assert detail["message"]
+    assert json.loads(mcp_answer["result"]["content"][0]["text"]) == {
+        "error": detail["message"],
+        "reason": "description_conflict",
+    }
+    assert github.methods == []
+    stored = _stored(cards, card)
+    assert (stored.description, stored.priority) == ("old brief", card.priority)
+
+
+def test_an_issue_create_that_starts_mid_update_refuses_the_description(
+    cards: CardStore,
+    ctx: AuditContext,
+    github: FakeGitHub,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    card = cards.create(CardCreate(title="Widget throughput", description="old brief"))
+    update = cards.update
+
+    def raced(key: str, fields: dict[str, object], **kwargs: object) -> Card | None:
+        if "expected" in kwargs:
+            update(key, _pin(cards, card, settings))
+        return update(key, fields, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cards, "update", raced)
+    with pytest.raises(DescriptionNotSavedError) as refused:
+        _update(cards, ctx, github, card, description="new brief")
+
+    assert refused.value.code == "description_conflict"
+    assert "being created" in refused.value.message
+    assert _stored(cards, card).description == "old brief"
+
+
+def test_other_edits_pass_during_an_unsettled_issue_create(
+    cards: CardStore, ctx: AuditContext, github: FakeGitHub, settings: Settings
+) -> None:
+    card = _pending(cards, settings)
+
+    updated = _update(cards, ctx, github, card, description="old brief", priority=3)
+
+    assert (updated.description, updated.priority) == ("old brief", 3)
+    assert github.posts == []
+
+
+@pytest.mark.parametrize("case", ["gitlab", "sync-off", "target-changed"])
+def test_a_description_edit_is_kept_where_the_create_cannot_be_recovered(  # noqa: PLR0913 — fixtures
+    cards: CardStore,
+    ctx: AuditContext,
+    github: FakeGitHub,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Nothing recovers such a create, so nothing overwrites the edit and none is refused."""
+    if case == "gitlab":
+        now = Settings(
+            git_provider="gitlab",
+            github_repo=_REPO,
+            git_provider_token=_TEST_TOKEN,
+        )
+        card = _pending(cards, now)
+    elif case == "sync-off":
+        card = _pending(cards, settings)
+        now = Settings(github_repo=_REPO, github_api_url="https://gh.test")
+    else:  # the pinned host no longer matches: the lookup raises GitConfigError
+        card = _pending(cards, settings)
+        now = Settings(
+            github_token=_TEST_TOKEN, github_repo=_REPO, github_api_url="https://moved.test"
+        )
+    monkeypatch.setattr(github_sync, "get_settings", lambda: now)
+
+    updated = _update(cards, ctx, github, card, description="new brief")
+    assert updated.description == "new brief"
+
+    _age_create(cards, card)
+    result = github_sync.sync_card(cards, _stored(cards, card), transport=github.transport())
+
+    assert not result["ok"]
+    assert github.methods == []
+    kept = _stored(cards, card)
+    assert kept.issue_create_attempt == card.issue_create_attempt
+    assert (kept.issue_ref, kept.description) == (None, "new brief")
 
 
 @pytest.mark.parametrize("written", [True, False], ids=["issue-written", "issue-read"])

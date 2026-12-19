@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 655
 intent: intent/2026-12-19-655-revendor-factory-common.md
 ---

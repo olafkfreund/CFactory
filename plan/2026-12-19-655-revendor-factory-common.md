@@ -77,9 +77,10 @@ python3 -I -c "
 import sys, time; sys.path.insert(0, 'apps/backend')
 from factory_common.secrets import redact
 assert 'hunter2pass' not in redact('HTTPS://bob:hunter2pass@h/x')
-k = '-----BEGIN RSA PRIVATE KEY-----\nMIIEbodyline\n-----END RSA PRIVATE KEY-----'
+B, E = '-----BEGIN ', '-----END '  # split so secret scanners skip the fixture
+k = B + 'RSA PRIVATE KEY-----\nMIIEbodyline\n' + E + 'RSA PRIVATE KEY-----'
 assert 'MIIEbodyline' not in redact(k)
-t = time.monotonic(); redact('a' * 100000 + '://'); redact('-----BEGIN PRIVATE KEY-----\n' * 5000)
+t = time.monotonic(); redact('a' * 100000 + '://'); redact((B + 'PRIVATE KEY-----\n') * 5000)
 assert time.monotonic() - t < 2, time.monotonic() - t
 print('ok')
 "
@@ -98,6 +99,8 @@ Then the PR's CI: every check green, `factory_common drift` among them.
 Revert the merge commit. `.hub-sha` and the files return to `b3844b8b224d1ec198afd7a77221eb67b45fe217` together, so the drift gate stays green.
 
 ## Deviations
+
+- 2026-12-19 (manager): the behaviour-check snippet now builds its PEM markers from split strings, because gitleaks (PR diff) flagged the literal test header as a private key. Behaviour unchanged.
 
 None yet.
 

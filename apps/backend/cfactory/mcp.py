@@ -1407,6 +1407,7 @@ _PROJECT_CATALOG_TOOLS = {
     "cfactory_list_git_repositories",
     "cfactory_list_projects",
     "cfactory_resolve_project",
+    "cfactory_investigation_context",
 }
 _ORG_ADMIN_TOOLS: frozenset[str] = frozenset(
     {
@@ -1722,7 +1723,9 @@ def _tool_investigation(name: str, args: dict[str, Any], ctx: ToolContext) -> An
         repository_id = args.get("repository_id")
         if repository_id is not None and (type(repository_id) is not int):
             raise investigations.InvestigationError(422, "invalid_repository_id")
-        return investigations.context(ctx.cards, settings, repository_id, ctx.audit, ctx.transport)
+        return investigations.context(
+            ctx.cards, settings, repository_id, ctx.audit, ctx.transport, access=ctx.access
+        )
     if name == "cfactory_create_investigation_card":
         try:
             body = CreateInvestigationCard.model_validate(args)

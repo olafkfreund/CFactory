@@ -52,6 +52,8 @@ with `status` active:
   `connect_required: true`.
 - Never deletes or edits other fields. Archived, renamed or moved projects
   keep their rows and cards; renamed slugs follow the registry.
+  Amended by `spec/2026-12-19-642-registry-unlink-departed-repos.md`: a registry-made
+  row of a still-active project that stops listing it is unlinked.
 - New column `git_repository.import_enabled` (default true for existing rows,
   false for reconciler-created rows); issue import (`issue_import.py:749-776`)
   polls only enabled rows, so auto-added repos cause no import storm. Admins

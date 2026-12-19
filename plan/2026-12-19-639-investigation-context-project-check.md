@@ -10,6 +10,8 @@ reviewers:
 files:
   - apps/backend/cfactory/investigations.py
   - apps/backend/cfactory/routes_investigations.py
+  - apps/backend/cfactory/mcp.py
+  - tests/test_investigations_mcp.py
   - tests/test_investigations_context.py
   - plan/2026-12-19-639-investigation-context-project-check.md
 dependencies: []
@@ -33,7 +35,7 @@ Approved decisions (spec D1-D5), all that is needed to implement:
   and passes `access=access`. `viewer` is enough; no `require_project`.
 - A repository without `aifactory_project_id` is hidden from a grants-mode non-admin, as in
   `create_card`.
-- The MCP tool (`mcp.py:1723`) is not changed. No other caller of `context` exists.
+- The MCP tool (`mcp.py:1723`) passes `access=ctx.access` (deviation D1, below). No other caller of `context` exists.
 - Claude implements (no `coders:`); the manager does the one step.
 
 ## Done when
@@ -42,7 +44,8 @@ Approved decisions (spec D1-D5), all that is needed to implement:
 |---|---|---|
 | O1 In grants mode the context route answers 404 no_repository for a hidden repository, by id or through the tenant default, with no provider request | test_context_hides_a_repository_of_a_hidden_project and test_context_hides_a_hidden_default in tests/test_investigations_context.py, red before the fix | pre-merge |
 | O2 A grants-mode caller with a role on the project, and an org admin, get the same 200 answer as today | test_context_visible_project_and_org_admin in tests/test_investigations_context.py | pre-merge |
-| O3 Tenant mode and the MCP tool are unchanged | existing tests in tests/test_investigations_context.py and tests/test_investigations_mcp.py pass unchanged | pre-merge |
+| O3 Tenant mode is unchanged; an MCP grants-mode caller gets the same 404 (D1) | existing tests pass unchanged; test_context_hides_a_repository_of_a_hidden_project in tests/test_investigations_mcp.py | pre-merge |
+| O4 A repository without `aifactory_project_id` is hidden from a grants non-admin | test_context_hides_a_repository_without_a_project | pre-merge |
 
 ## Steps
 
@@ -75,7 +78,6 @@ Approved decisions (spec D1-D5), all that is needed to implement:
    flags an `assert` whose expression has a side effect: assign the response first, then assert.
    The mypy ratchet rejects `Card.model_construct(kw=...)` (use `**dict`). Keep the check before
    `_head`: `_head` reads the credential and calls the provider. Do not add `require_project`.
-   Do not touch `mcp.py`.
    Skills: none
 
 ## Post-merge
@@ -94,7 +96,14 @@ Revert the merge commit. No data, schema or config changes.
 
 ## Deviations
 
-None yet.
+- D1 (plan review, HIGH): MCP builds a grants-mode `CardAccess` for catalog tools, so leaving
+  `cfactory_investigation_context` on `TENANT_ACCESS` would leak the same data on a second surface.
+  Added the tool to `_PROJECT_CATALOG_TOOLS` and passed `access=ctx.access` at `mcp.py` (spec D5
+  overridden: MCP is not key-only for this tool). Added one MCP test.
+- D2 (behaviour change): with `oidc_issuer` set, a COCKPIT-scope key with no verified ID token now
+  gets 401 on `/api/investigations/context`, as on the other access-gated routes (`access.py:68-74`).
+- Follow-up, not done here: `cfactory_create_investigation_card` over MCP also passes no `access`
+  (predates this change).
 
 ## Evidence
 

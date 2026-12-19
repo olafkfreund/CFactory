@@ -96,7 +96,14 @@ adopted; a complete search with none opens it again. When the search cannot
 be complete (a capped listing, a host without the search) or finds more
 than one, the card says **possible duplicate: check the issue tracker** and
 opens nothing. Resolve it by setting the card's `issue_ref` to the right
-issue. Until then the card's repository cannot be changed (`409 target_locked`).
+issue. This works over the REST `PATCH` only; the MCP tools answer
+`target_locked`. Until then the card's repository cannot be changed
+(`409 target_locked`).
+
+If the card's repository or connection has been deleted, a REST `PATCH` that
+sets `repository_id` to another repository frees the card. A move to the same
+project on the same host keeps the pending attempt, and the next sync looks
+for the issue again; any other move clears it.
 
 ## Enabling it
 

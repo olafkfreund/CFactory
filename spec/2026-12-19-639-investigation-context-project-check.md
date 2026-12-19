@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 639
 intent: intent/2026-12-19-639-investigation-context-project-check.md
 ---

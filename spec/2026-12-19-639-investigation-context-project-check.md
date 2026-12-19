@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 639
 intent: intent/2026-12-19-639-investigation-context-project-check.md
 ---
@@ -38,9 +38,10 @@ intent: intent/2026-12-19-639-investigation-context-project-check.md
 
 ## Risks
 
-- A cockpit view that calls the route without a `repository_id`, for a person who cannot see the
-  tenant default repository's project, now gets 404 `no_repository` where it got 200. That is the
-  intended result; the UI already handles this reason when no default exists.
+- A caller that omits `repository_id`, for a person who cannot see the tenant default
+  repository's project, now gets 404 `no_repository` where it got 200. That is the intended
+  result, and the same answer as a tenant with no default. No file under `apps/` other than the
+  backend calls this route (grep for `investigations/context`), so no UI path changes.
 - `card_access_dep` adds a grants lookup to the route in grants mode (503 when the authorization
   service is down), as on every other investigation route.
 

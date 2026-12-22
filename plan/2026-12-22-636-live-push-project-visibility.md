@@ -266,8 +266,8 @@ merge without step 3. Each heavy step starts with its failing test.
    later writes; a manually added row the registry moves from project A to B
    maps to neither; an event committing during `distrust_all` and `retenant`
    keeps both writers; a completion committing before `prune_dead` takes its
-   lock survives; another service's stage committing during
-   `prune_duplicate_stages` keeps the row with both writers (the re-keyed
+   lock survives; another service's stage committed before
+   `prune_duplicate_stages` takes its lock keeps the row with both writers (the re-keyed
    task's own orphan is still discarded, D16); a no-op poll records a writer and leaves `updated_at`; two
    concurrent writers both survive; `_ensure` guard on a pre-change SQLite
    table. `alembic upgrade head` and `downgrade -1` on a temp database.
@@ -472,9 +472,10 @@ most 6 pytest workers. All must pass:
 ## Rollback
 
 Turn grants mode off first: old code has no work-item filter. Then revert the
-merge commit, but keep its three schema pieces: the migration file
+merge commit, but keep its four schema pieces: the migration file
 `e1a6c3f0b636_work_items_repo_reports.py`, the `repo_reports` column on
-`WorkItemRow`, and the two head pins. Without the migration file the old image
+`WorkItemRow`, its column guard (a restored unversioned database is only
+stamped), and the two head pins. Without the migration file the old image
 cannot resolve the database's revision and fails at startup. Old code ignores
 the column; do not run `downgrade`, which loses the recorded reports. Run
 `pytest tests/test_schema_bootstrap.py` on the rollback branch before it is
@@ -525,3 +526,10 @@ None yet: nothing is implemented.
 - codex r4 F3 [blocker] the completion-survival test cannot hold for re-key pruning => fixed (8a7ae3b9ce)
 - codex r4 F4 [blocker] two tests pin the old alembic head and were not listed => fixed (8a7ae3b9ce)
 - codex r4 F5 the PostgreSQL lock boundary was not stated => fixed (8a7ae3b9ce)
+- codex r5: 2 findings
+- codex r5 F1 the partial revert dropped the column guard => fixed (R5HASH)
+- codex r5 F2 the re-key test did not fix the commit order => fixed (R5HASH)
+
+Codex r5 verdict: READY, no blocking finding (read-only, on a6692b7; its
+two non-blocking notes are folded above). The plan stays draft: its approval
+is the owner's to give.

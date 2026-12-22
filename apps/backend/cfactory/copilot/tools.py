@@ -50,7 +50,7 @@ def summarize_timeline(store: WorkItemStore, correlation_key: str) -> dict | Non
     return summarize_item(wi)
 
 
-def summarize_item(wi: WorkItem) -> dict:
+def summarize_item(wi: WorkItem) -> dict[str, Any]:
     timeline = sorted(
         ((stamp, event) for event in wi.timeline if (stamp := event.updated_at) is not None),
         key=lambda entry: entry[0],

@@ -404,3 +404,14 @@ None yet.
 None yet: nothing is implemented.
 
 ## Review triage
+
+- codex r1: 9 findings
+- codex r1 F1 [blocker] a queued payload or a stale progress record could be authorized by a replacement row => fixed (b5ead360d2)
+- codex r1 F2 [blocker] an untrusted event could use a trusted writer's id => fixed (b5ead360d2)
+- codex r1 F3 [blocker] the unscoped store would judge another tenant's rows with the default tenant's grants => fixed (b5ead360d2)
+- codex r1 F4 [blocker] the socket READ-key check was not stated as kept => fixed (b5ead360d2)
+- codex r1 F5 [blocker] the local delete after execute was unconditional => fixed (b5ead360d2)
+- codex r1 F6 the console decision cache would stack on the grants cache => fixed (b5ead360d2)
+- codex r1 F7 import cycle through api_deps and eager repository reads => fixed (b5ead360d2)
+- codex r1 F8 /api/refresh counts disclose hidden activity => fixed (b5ead360d2)
+- codex r1 F9 the O5 check measured issue state, not isolation => fixed (b5ead360d2)

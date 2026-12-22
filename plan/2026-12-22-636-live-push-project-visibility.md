@@ -19,6 +19,7 @@ files:
   - apps/backend/cfactory/models.py
   - apps/backend/cfactory/upstream_ws.py
   - apps/backend/cfactory/routes_events.py
+  - tests/test_event_ingest_idempotency.py
   - apps/backend/cfactory/app.py
   - apps/backend/cfactory/config.py
   - apps/backend/cfactory/progress.py
@@ -109,10 +110,12 @@ they receive today.
   today; a lost update to a JSON column would drop a writer with no repository
   and open the item.
 - **D3. The poll records every listed task on an existing row, not only the
-  ones it hydrates, and updates the progress hub after the store.** A task
-  that lost the row to a newer one still sends progress under the key.
-- **D4. The live-agents list needs the agent's own writer recorded too**, as
-  the console does: the row carries that task's title.
+  ones it hydrates.** A task that lost the row to a newer one still sends
+  progress under the key.
+- **D4. A live-agents entry and a progress record are shown only when their
+  own writer is recorded on the visible row**, as the console requires. The
+  hub and the agent list outlive a deleted or re-keyed row; the key alone
+  would show another project's task to the members of its replacement.
 - **D5. In grants mode a non-admin `execute` must equal a fresh proposal**
   (target, method, endpoint, payload, follow-ups). Today the endpoint in the
   request body is run with the service token, so checking the key alone would
@@ -122,6 +125,27 @@ they receive today.
   so no tenant-mode caller gets a new 401, 403 or 503.
 - **D7. A path that matches connected rows with different or missing project
   ids has no project.**
+- **D8. An untrusted event (accepted in warn mode, or with the keystore
+  dev-open) also records the writer `unauthenticated`, with no repository.**
+  No real writer id lacks `:`, so the row stays admin-only for good. Without
+  it, such an event could use an authenticated writer's id and put content
+  into a visible item. Consequence: a factory that posts events without a key
+  hides its own items, so check the unauthenticated-event warning count before
+  grants mode is enabled.
+- **D9. `retenant` also records the writer `retenant`, with no repository.**
+  Otherwise old reports would be matched against the new tenant's repository
+  table. Moved rows are admin-only.
+- **D10. For a grants non-admin, `/api/refresh` polls as before and answers
+  `{"refreshed": {}}`.** The per-factory counts describe hidden items. Not in
+  the spec's route table.
+- **D11. For grants non-admins the store is scoped to the caller's tenant even
+  with multi-tenant off.** The spec says no scoping is needed there; rows left
+  from another tenant (retenant, or multi-tenant switched off) would be judged
+  with the default tenant's grants. `CardAccess` store dependency does the
+  same (`authorized_cards_store`).
+- **D12. A pushed item is re-read at send time.** A grants socket gets what
+  its restricted store returns for the key now, never the object built before
+  an `await`, so content and authorization come from one row version.
 
 ## Done when
 
@@ -131,7 +155,7 @@ they receive today.
 | O2 live agents list and console show only visible agents | `tests/test_visibility_sockets.py` and `tests/test_live_agent_proxy.py`: hidden equals unknown | pre-merge |
 | O3 cockpit socket without identity refused, nothing sent without grants | `tests/test_visibility_sockets.py`: 1008 cases, failing grants | pre-merge |
 | O4 tenant mode, org admins, key-only callers unchanged | full suite green, plus same-payload tests in `test_visibility_routes.py` | pre-merge |
-| O5 no push reaches another tenant | #661 merged and closed; this PR keeps the limit for grants sockets (step 4 test) | post-merge |
+| O5 no push reaches another tenant | #661's cross-tenant tests (event and progress pushes), and the step 4 grants-viewer test, pass on `dev` with both changes merged | post-merge |
 | O6 removed access stops pushes in 60 s, socket closes at token expiry | `tests/test_visibility_sockets.py` with a fake clock | pre-merge |
 
 ## Steps
@@ -158,6 +182,7 @@ merge without step 3. Each heavy step starts with its failing test.
    - `upsert_from_event` (476-536): new keyword `trusted: bool = True`; record
      `writer_id(...)` with `event.repo if trusted else None` before the
      heartbeat early return. A duplicate stays a no-op.
+   - `retenant` (742-765): record `("retenant", None)` on each moved row (D9).
    - `upsert_snapshot` (538-634): `BEGIN IMMEDIATE` on SQLite and
      `for_update=True` as `upsert_from_event` does; record `state.repo` before
      the `unchanged` / `superseded` early return.
@@ -165,17 +190,23 @@ merge without step 3. Each heavy step starts with its failing test.
      existing rows only; `reports(keys) -> {key: repo_reports}`;
      `restricted(predicate)` - a copied view whose `get()` (732) and `list()`
      (737) drop rows where `predicate(row.repo_reports)` is false. `reports()`
-     applies it too. Writes are not filtered.
+     applies it too. Upserts are not filtered.
+   - `store.py`: `version(key) -> (created_at, repo_reports) | None` and
+     `delete(key, expected=None)` (767-781): with `expected`, delete only if
+     the locked row still has that version, else return False.
    - New `visibility.py`: `repo_table(cards, settings)` (when
      `settings.registry_binding(cards.tenant)`, call `registry_projects(...,
      reconcile=cards.apply_registry)` first, as `projects.list_projects`
      does; then `cards.repositories()` joined to `cards.connections()` for the
      provider), `project_of(reports, table)` and `restrict(store, access,
-     table)` (returns `store` itself for tenant mode and org admins).
+     tenant, cards, settings)`: tenant mode and org admins get `store` itself,
+     before any repository or registry read; everyone else gets
+     `store.scoped(tenant).restricted(...)` (D11).
    -> verify by `tests/test_visibility.py`: no writers; `None`; `legacy`; one
    writer without a repo; unmatched; two projects; same path on two rows with
    different or no project; provider prefix match and mismatch; a URL-shaped
-   value; a no-op poll records a writer and leaves `updated_at`; two
+   value; `retenant` with the same path in both tenants is admin-only; a
+   conditional delete after a new writer returns False; a no-op poll records a writer and leaves `updated_at`; two
    concurrent writers both survive; `_ensure` guard on a pre-change SQLite
    table. `alembic upgrade head` and `downgrade -1` on a temp database.
    Deps: none. Traps: `created_at`/`updated_at` read back naive; the deployed
@@ -194,16 +225,23 @@ merge without step 3. Each heavy step starts with its failing test.
      `request.state.unauthenticated_event = True`.
    - `routes_events.py` `ingest_event` (36-57): 403 when `grants_on` for the
      resolved tenant and the key has the `cockpit` scope, before any write;
-     pass `trusted=` from `request.state` to `upsert_from_event`.
+     pass `trusted=False` to `upsert_from_event` when `request.state` carries
+     the warn-mode flag or `keystore.open` is true. An untrusted event records
+     its writer and `unauthenticated`, both with no repository (D8).
    - `access.py`: `grants_on(settings, keystore, tenant)` (D6).
    - `progress.py` `poll_progress_once` (136-190): call
-     `store.record_writers(items)` after `hydrate`, for all `items`; collect
-     the adapter's progress records and `hub.update` them after that (the
-     `store is None` path keeps updating).
+     `store.record_writers(items)` after `hydrate`, for all `items`.
+   - `progress.py` `LiveProgress` (47-53): add
+     `writer: str | None = Field(default=None, exclude=True)`, set by
+     `progress_from_item`; it is never serialized. A record without one is
+     admin-only. The poll loop passes it: `manager.broadcast(message,
+     writer=lp.writer)` (218-219).
    - `openapi.yaml` `CompletionEvent`: add nullable `repo`. Run
      `PYTHONPATH=apps/backend python scripts/dump_api_contract.py`.
    -> verify by `tests/test_visibility.py`: both event shapes and both at
-   once; warn-mode event records no repo; cockpit key 403 in grants mode and
+   once; warn-mode and dev-open events record no repo; an untrusted event
+   under a trusted writer's id, in both orders, leaves the item admin-only;
+   cockpit key 403 in grants mode and
    200 without a binding; upstream frame records a repo; a non-owner listed
    task is recorded. `tests/test_upstream_ws.py`, `tests/test_progress.py`,
    `tests/test_event_ingest_idempotency.py` stay green.
@@ -216,21 +254,26 @@ merge without step 3. Each heavy step starts with its failing test.
      401 for a `cockpit` key without a token, as today) and
      `access_for(settings, identity, transport)`; `card_access_dep` keeps its
      behaviour and errors.
-   - `api_deps.py`: `visible_access_dep` returns `TENANT_ACCESS` unless
-     `grants_on`, else what `card_access_dep` returns; `visible_store_dep` =
-     `restrict(store_dep, access, repo_table(cards_store_dep, settings))`.
+   - `visibility.py` (not `api_deps.py`, which `access.py` imports):
+     `visible_access_dep` returns `TENANT_ACCESS` unless `grants_on`, else
+     what `card_access_dep` returns; `visible_store_dep` =
+     `restrict(store_dep, access, tenant, cards_store_dep, settings)`.
    - `routes_workitems.py` (34-232): every `Depends(store_dep)` becomes
      `visible_store_dep` (list, search, needs-you, rollups, tokens, by-worker,
      worker progress, cost routing, anomalies, evidence, timeline, process,
-     get). `/api/progress` (135) keeps only records whose key is in
-     `store.reports(keys)` for non-admin grants callers.
+     get). `/api/progress` (135), for non-admin grants callers, keeps a record
+     only if its `writer` is in `store.reports([key])[key]` (D4).
+   - `routes_events.py` `refresh` (76-118): for a grants non-admin, poll and
+     broadcast as now but answer `{"refreshed": {}}` (D10).
    - `routes_actions.py`: `propose` (122) and activity (293) use
      `visible_store_dep`. `execute` (149): first thing, for grants non-admins -
-     404 when the restricted store has no item; `require_project(project,
+     take `version(key)` from the restricted store, 404 when it has no item; `require_project(project,
      "member")`; `propose(store, kind, key, note=payload.get("feedback") or
      payload.get("reason"))` must equal the request on `target_service`,
      `method`, `endpoint`, `payload` and `follow_ups`, else 403 (D5). This runs
-     before `_pause_refusal`. `audit` (231) and `audit_chain` (274): org admin
+     before `_pause_refusal`. The `delete_task` local removal (195-197) passes
+     that version as `expected`, so a row changed or replaced during the
+     upstream call survives. `audit` (231) and `audit_chain` (274): org admin
      when `grants_on` (via `visible_access_dep`).
    - `routes_copilot.py` (28) takes `visible_store_dep` and
      `copilot/service.py` `Copilot.ask(question, store=None)` uses it instead
@@ -238,8 +281,11 @@ merge without step 3. Each heavy step starts with its failing test.
    -> verify by `tests/test_visibility_routes.py`: one test per route above
    (hidden item omitted or the same status and body as unknown); member,
    viewer, admin, key-only and tenant mode; `execute` with another task's
-   endpoint under a visible key is 403 and sends nothing upstream; grants down
-   is 503 with no data.
+   endpoint under a visible key is 403 and sends nothing upstream; a row
+   replaced during a delayed upstream delete survives; a retained row of
+   another tenant is hidden with multi-tenant off; `/api/refresh` gives a
+   non-admin no counts; unrestricted callers make no repository or registry
+   read; grants down is 503 with no data.
    Deps: 1, 2. Traps: the `{correlation_key:path}` catch-all stays last
    (#603); `copilot` tests override `copilot_dep` with their own store.
    Skills: none.
@@ -248,13 +294,17 @@ merge without step 3. Each heavy step starts with its failing test.
    - `config.py` / `app.py` (150-154): move the CORS origin list into one
      function both use.
    - `visibility.py`: `Viewer(identity, store, cards, settings, transport)`;
-     `authorize_socket(websocket, ...) -> (rejected, viewer | None)` (tenant
+     `authorize_socket(websocket, ...) -> (rejected, viewer | None)`, run
+     only after `reject_unauthorized_ws` (the READ-key check stays first on
+     both socket routes) (tenant
      from `X-Tenant-Id` through `resolve_tenant`; not `grants_on`: no viewer;
      401 from `identify` or a bad `Origin`: close 1008; key-only: no viewer);
-     `filter_for(viewers, message)` - snapshot items, `workitem` and
-     `progress` by `correlation_key` against the restricted store's
-     `reports()`, any other type dropped; access per `(tenant, email)` once
-     with `asyncio.gather` over `run_in_threadpool`, table once per tenant,
+     `filter_for(viewers, message, writer)` - a `snapshot` is rebuilt from the
+     viewer's store `list()` and a `workitem` from its `get(key)`; the passed
+     content is never forwarded (D12). `progress` goes to a non-admin only if
+     `writer` is in the store's `reports([key])[key]`, to an org admin as
+     today. Any other type is dropped. Access per `(tenant, email)` once with
+     `asyncio.gather` over `run_in_threadpool`, table once per tenant,
      `GrantsUnavailable` remembered 10 s, any error means send nothing.
      Token verification also runs in the threadpool.
    - `ws.py` (15-40): keep viewers beside `_active`; `connect(..., viewer)`;
@@ -265,7 +315,11 @@ merge without step 3. Each heavy step starts with its failing test.
      snapshot through `manager.send`; wrap the receive loop so it closes 1008
      at token expiry.
    -> verify by `tests/test_visibility_sockets.py`: O1, O3, O6 cases; foreign
-   and missing `Origin` 1008; a progress record with no row; a grants viewer
+   and missing `Origin` 1008; missing, invalid and scope-less keys 1008 as
+   today on both sockets; key reuse (row deleted and recreated for another
+   project) between capture and send of a work item and a snapshot, and a
+   stale progress record, deliver nothing of the old project; a progress
+   record with no row; a grants viewer
    of tenant A gets nothing of tenant B with multi-tenant on; one failing
    identity does not stop the others' pushes. `tests/test_ws_broadcast.py`
    stays green unchanged in meaning.
@@ -278,8 +332,10 @@ merge without step 3. Each heavy step starts with its failing test.
      agent only if `"<service>:<spec_id>"` is in
      `store.reports([key])[key]`; `count` follows.
    - `live_agent_ws` (58-82): `authorize_socket` as above; for a viewer pass
-     `allowed(spec_id)` (access, visibility and writer, cached 5 s, any error
-     false) and the expiry to `proxy_agent_console`.
+     `allowed(spec_id)` and the expiry to `proxy_agent_console`. `allowed`
+     caches the item side (writers and project) for at most 5 s and asks
+     `access_for` on every call, which `grants.py` already caches for 60 s:
+     no second cache on grants. Any error is false.
    - `live_agent_proxy.py` (113-157): after `resolve_spec_id`, not allowed
      closes 4404 `no live agent for key` before connecting upstream; the pump
      asks `allowed` before each frame and closes the same way; `_bridge` stops
@@ -287,8 +343,9 @@ merge without step 3. Each heavy step starts with its failing test.
    -> verify by `tests/test_live_agent_proxy.py` and
    `tests/test_visibility_sockets.py`: hidden and unknown give the same code
    and reason and upstream is never dialled; visible item but unrecorded
-   spec_id; access removed mid-stream stops frames within 5 s (fake clock);
-   expiry closes.
+   spec_id; with the real grants cache, a mocked grants transport and a fake
+   clock, a removed role stops frames within 60 s, and a new repo-less writer
+   within 5 s; expiry closes.
    Deps: 4. Traps: the console stays read-only. Skills: none.
 
 6. **Docs, contract, evidence.**
@@ -307,10 +364,12 @@ merge without step 3. Each heavy step starts with its failing test.
 
 ## Post-merge
 
-1. #661 closed; then tick O5 on the issue.
+1. After #661 and this PR are both on `dev`, run its cross-tenant cases and
+   `tests/test_visibility_sockets.py` there; then tick O5 on the issue.
 2. Grants mode is not enabled by this PR. Before anyone enables it: PF#1224,
-   TF#1828 and AIF#2364 done; the two cluster checks in step 6; an owner
-   decision (access setting).
+   TF#1828 and AIF#2364 done; the two cluster checks in step 6; no
+   unauthenticated-event warnings from the factories (D8); an owner decision
+   (access setting).
 
 ## Tests
 
@@ -334,7 +393,7 @@ Revert the merge commit. The nullable column can stay: old code ignores it
 rolling back, because old code has no work-item filter. Before turning grants
 on again after a rollback or a period with mixed replicas, run
 `UPDATE work_items SET repo_reports = NULL` so rows that old code wrote to are
-admin-only again instead of trusting an incomplete writer list.
+admin-only (for good) instead of trusting an incomplete writer list.
 
 ## Deviations
 

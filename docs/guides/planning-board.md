@@ -1080,6 +1080,23 @@ disposable copy in which the missing-build guard was removed, where the model
 fails on its first test probe. If you change the row's rule, capture a new
 failing control before recording a green run.
 
+## Repository-scoped work-item reads (MCP)
+
+Cards in different repositories can carry the same `correlation_key`, and they
+then share one work item. Four MCP tools can narrow that item to one
+repository: pass `repository_id` and `card_key` to `cfactory_get_workitem` or
+`cfactory_get_timeline`, or `repository_id` to `cfactory_get_rollups` or
+`cfactory_get_anomalies`. A reply with `filtered: true` holds only the events
+matched to the card. Calls without these arguments are unscoped, and the REST
+routes are not scoped.
+
+**Known limit** (owner decision 2026-12-22 on CFactory#583): a card's scoped
+read can include events no card claims when all cards on the key share one
+repository. The item is then returned unchanged (`filtered: false`), including,
+for example, an upstream run from another repository that has no card. Do not
+treat a scoped read as proof that every event in it came from that repository.
+The same applies to the scoped rollups and anomalies.
+
 ## Discovery: how an agent finds all this before it has a token
 
 > **As an agent / MCP client**, I want to find out what a service can do

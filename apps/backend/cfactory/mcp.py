@@ -117,6 +117,12 @@ _REPOSITORY_ID_PROP = {
     "description": "Repository id, from cfactory_list_git_connections or _list_git_repositories.",
 }
 
+# CFactory#583, owner decision 2026-12-22: ship as is and say so to the caller.
+_SCOPE_LIMIT = (
+    " Known limit: a scoped result can include events no card claims when all "
+    "cards on the key share one repository."
+)
+
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "cfactory_list_workitems",
@@ -133,7 +139,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "Get the full cross-factory state for one unit of work: PFactory (plan), "
             "AIFactory (code), TFactory (test) slices plus the event timeline."
             " Pass repository_id and card_key together to read one card's item "
-            "scoped to its repository."
+            "scoped to its repository." + _SCOPE_LIMIT
         ),
         "inputSchema": {
             "type": "object",
@@ -153,7 +159,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "Get the ordered completion-event timeline for one unit of work — the "
             "sequence of plan/code/test transitions across factories."
             " Pass repository_id and card_key together to read one card's item "
-            "scoped to its repository."
+            "scoped to its repository." + _SCOPE_LIMIT
         ),
         "inputSchema": {
             "type": "object",
@@ -169,7 +175,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Aggregate counts across the pipeline (how many units are planning / "
             "coding / testing / done / stuck) — the cockpit's column totals. Pass "
-            "repository_id to count only that repository's cards."
+            "repository_id to count only that repository's cards." + _SCOPE_LIMIT
         ),
         "inputSchema": {
             "type": "object",
@@ -182,7 +188,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "Detected anomalies needing attention: stuck tasks, failed phases, "
             "handbacks awaiting a human, stalled hand-offs. Poll this to know when "
             "a unit of work needs the coder's attention. Pass repository_id to see "
-            "only that repository's cards."
+            "only that repository's cards." + _SCOPE_LIMIT
         ),
         "inputSchema": {
             "type": "object",

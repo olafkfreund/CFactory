@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +26,7 @@ from cfactory.cards import Card, CardCreate, CardRow, CardStore, IssueCreateTarg
 from cfactory.config import Settings
 from cfactory.git_connections import (
     GitConnectionCreate,
+    GitConnectionUpdate,
     GitRepositoryCreate,
     GitRepositoryUpdate,
 )
@@ -757,6 +759,134 @@ def test_rest_retarget_releases_attempt_when_pinned_connection_is_deleted(board:
     released = _patch(board, "NOCONN", {"repository_id": destination.id})
 
     assert released.status_code == 200, released.text
+    assert _create_attempt(store, card) == (None, None, None)
+
+
+def _lost_mixed_create(
+    board: Board, key: str, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Card, int, int, int]:
+    """A lost issue create on a mixed connection; returns card, work, code and repository ids."""
+    settings = Settings(
+        github_token=_PROVIDER_TOKEN,
+        github_repo="acme/widgets",
+        credential_key=f"v1:{base64.b64encode(b'k7' * 16).decode()}",
+    )
+    monkeypatch.setattr(cards, "get_settings", lambda: settings)
+    monkeypatch.setattr(github_sync, "get_settings", lambda: settings)
+    store = board.store
+    work = store.create_connection(
+        GitConnectionCreate(provider="github", base_url="https://pinned.test")
+    )
+    store.set_connection_credential(work.id, "fake-work-key")
+    code = store.create_connection(
+        GitConnectionCreate(provider="github", work_item_connection_id=work.id)
+    )
+    repository = store.create_repository(
+        code.id, GitRepositoryCreate(project="acme/code", work_item_project="acme/one")
+    )
+    card = store.create(CardCreate(card_key=key, title="Lost", repository_id=repository.id))
+    lost = httpx.MockTransport(lambda _request: httpx.Response(504))
+    assert not github_sync.sync_card(store, card, transport=lost)["ok"]
+    pinned = IssueCreateTarget.model_validate_json(_create_attempt(store, card)[1] or "")
+    assert (pinned.connection_id, pinned.repository_id) == (work.id, repository.id)
+    return card, work.id, code.id, repository.id
+
+
+def test_rest_retarget_releases_attempt_when_pinned_work_item_connection_is_deleted(
+    board: Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = board.store
+    card, work_id, code_id, first = _lost_mixed_create(board, "NOWORK", monkeypatch)
+    before = _create_attempt(store, card)
+    second = store.create_repository(
+        code_id, GitRepositoryCreate(project="acme/two", work_item_project="acme/other")
+    )
+
+    # Detached but not deleted: it can be attached again, so the card stays locked.
+    store.update_connection(code_id, GitConnectionUpdate(work_item_connection_id=None))
+    assert _locked(_patch(board, "NOWORK", {"repository_id": second.id}))
+    assert _create_attempt(store, card) == before
+
+    store.delete_connection(work_id)
+    assert _locked(_patch(board, "NOWORK", {"issue_ref": "acme/one#5"}))
+    assert _create_attempt(store, card) == before
+    unmoved = _patch(board, "NOWORK", {"repository_id": first})
+    assert unmoved.status_code == 200, unmoved.text
+    assert _create_attempt(store, card) == before
+
+    response = board.client.post(
+        "/mcp",
+        headers=_WRITER,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "cfactory_update_card",
+                "arguments": {"card_key": "NOWORK", "repository_id": second.id},
+            },
+        },
+    )
+    assert "target_locked" in response.text
+    assert _create_attempt(store, card) == before
+
+    _age_create_attempt(store, card)
+    aged = _create_attempt(store, card)
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        return httpx.Response(200, json=[])
+
+    synced = github_sync.sync_card(store, card, transport=httpx.MockTransport(handler))
+    assert not synced["ok"]
+    assert "POST" not in methods
+    assert _create_attempt(store, card) == aged
+
+    released = _patch(board, "NOWORK", {"repository_id": second.id})
+
+    assert released.status_code == 200, released.text
+    assert released.json()["repository_id"] == second.id
+    assert _create_attempt(store, card) == (None, None, None)
+
+
+def test_rest_retarget_repins_attempt_when_pinned_work_item_connection_is_recreated(
+    board: Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = board.store
+    card, work_id, code_id, _first = _lost_mixed_create(board, "REWORK", monkeypatch)
+    attempt, _target, started = _create_attempt(store, card)
+    store.update_connection(code_id, GitConnectionUpdate(work_item_connection_id=None))
+    store.delete_connection(work_id)
+    again = store.create_connection(
+        GitConnectionCreate(provider="github", base_url="https://pinned.test")
+    )
+    assert again.id != work_id
+    store.set_connection_credential(again.id, "fake-work-key")
+    repository = store.create_repository(again.id, GitRepositoryCreate(project="Acme/One"))
+
+    moved = _patch(board, "REWORK", {"repository_id": repository.id})
+
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["repository_id"] == repository.id
+    kept, encoded, kept_started = _create_attempt(store, card)
+    assert (kept, kept_started) == (attempt, started)
+    pinned = IssueCreateTarget.model_validate_json(encoded or "")
+    assert (pinned.connection_id, pinned.project) == (again.id, "Acme/One")
+
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        issue = {"number": 17, "state": "open", "body": f"<!-- cfactory-issue-create:{attempt} -->"}
+        return httpx.Response(200, json=[issue])
+
+    _age_create_attempt(store, card)
+    recovered = github_sync.sync_card(store, card, transport=httpx.MockTransport(handler))
+    assert recovered["ok"] and recovered["created"] is False
+    assert "POST" not in methods
+    settled = store.get("REWORK")
+    assert settled is not None and settled.issue_ref == "Acme/One#17"
     assert _create_attempt(store, card) == (None, None, None)
 
 

@@ -317,6 +317,34 @@ def test_card_created_over_mcp_is_visible_over_rest(client):
     assert [c["card_key"] for c in listed["cards"]] == ["FCT-1"]
 
 
+def test_description_is_a_declared_field_and_round_trips_over_mcp(client):
+    """CFactory#585: an agent can set a card's brief through create and update.
+
+    This module runs with issue sync off, so the value is stored locally."""
+    listed = client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {WRITER}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    ).json()["result"]["tools"]
+    props = {t["name"]: t["inputSchema"]["properties"] for t in listed}
+    assert props["cfactory_create_card"]["description"]["type"] == ["string", "null"]
+    assert "description" in props["cfactory_update_card"]
+    assert "description" not in props["cfactory_move_card"]
+    assert "description" not in props["cfactory_reprioritise_card"]
+
+    created = payload(
+        client, WRITER, "cfactory_create_card", {"title": "briefed", "description": "## Why\n\nx"}
+    )
+    key = created["card_key"]
+    assert rest(client, "GET", f"/api/cards/{key}").json()["description"] == "## Why\n\nx"
+
+    payload(client, WRITER, "cfactory_update_card", {"card_key": key, "description": "second"})
+    assert rest(client, "GET", f"/api/cards/{key}").json()["description"] == "second"
+
+    payload(client, WRITER, "cfactory_update_card", {"card_key": key, "description": None})
+    assert rest(client, "GET", f"/api/cards/{key}").json()["description"] is None
+
+
 def test_card_created_over_rest_is_visible_and_mutable_over_mcp(client):
     rest(
         client,

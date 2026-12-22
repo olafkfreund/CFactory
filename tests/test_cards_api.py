@@ -636,3 +636,27 @@ def test_patch_checks_issue_ref_after_acquiring_card_lock(client, cards, monkeyp
     assert (response.status_code, response.json()) == (409, {"detail": "target_locked"})
     updated = cards.get(card.card_key)
     assert updated.issue_ref == "acme/widgets#1" and updated.repository_id is None
+
+
+def test_patch_falls_back_to_locked_path_when_card_moved(client, cards, monkeypatch):
+    card = cards.create(CardCreate(title="original", priority=5))
+    real_update = CardStore.update
+    injected = False
+    prepare_calls: list[bool] = []
+
+    def racing_update(self, card_key, changes, *, expected=None, prepare=None):
+        nonlocal injected
+        prepare_calls.append(prepare is not None)
+        if expected is not None and not injected:
+            injected = True
+            real_update(self, card_key, {"title": "concurrent"})
+        return real_update(self, card_key, changes, expected=expected, prepare=prepare)
+
+    monkeypatch.setattr(CardStore, "update", racing_update)
+    response = client.patch(f"/api/cards/{card.card_key}", json={"priority": 1})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["title"] == "concurrent"
+    assert body["priority"] == 1
+    assert injected
+    assert prepare_calls == [False, True]

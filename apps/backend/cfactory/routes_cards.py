@@ -35,7 +35,13 @@ from .api_deps import action_transport_dep, audit_dep
 from .audit import AuditStore
 from .auth import require_scope
 from .card_intake import InvestigationCardError
-from .card_ops import AuditContext, CardNotFoundError, StageRefusedError, UnknownStageError
+from .card_ops import (
+    AuditContext,
+    CardNotFoundError,
+    DescriptionNotSavedError,
+    StageRefusedError,
+    UnknownStageError,
+)
 from .cards import (
     Card,
     CardCreate,
@@ -177,6 +183,10 @@ def create_card(  # noqa: PLR0913 — FastAPI dependencies
         )
     except CardNotFoundError as exc:
         raise _not_found(str(exc.args[0])) from None
+    except DescriptionNotSavedError as exc:
+        raise HTTPException(
+            status_code=HTTPStatus.CONFLICT, detail={"reason": exc.code, "message": exc.message}
+        ) from None
     except DuplicateCardKeyError as exc:
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT, detail=f"card already exists: {exc.args[0]!r}"
@@ -346,6 +356,10 @@ def update_card(  # noqa: PLR0913 — a FastAPI signature IS the DI surface; the
         ) from None
     except card_ops.TargetLockedError:
         raise HTTPException(status_code=HTTPStatus.CONFLICT, detail="target_locked") from None
+    except DescriptionNotSavedError as exc:
+        raise HTTPException(
+            status_code=HTTPStatus.CONFLICT, detail={"reason": exc.code, "message": exc.message}
+        ) from None
     except DuplicateIssueRefError as exc:
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT,

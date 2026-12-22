@@ -78,7 +78,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .config import DEFAULT_TENANT, Settings
 from .db import Base
 from .git_base_url import safe_git_base_url
-from .git_config import GITHUB, GITLAB
+from .git_config import GITHUB, GITLAB, gitlab_web_root
 
 logger = logging.getLogger(__name__)
 
@@ -402,7 +402,7 @@ def authorize_url(provider: str, base_url: str, state: str, settings: Settings) 
                 "scope": settings.gitlab_oauth_scope,
             }
         )
-        return f"{(base_url or 'https://gitlab.com').rstrip('/')}/oauth/authorize?{query}"
+        return f"{gitlab_web_root(base_url)}/oauth/authorize?{query}"
     raise InstallError(
         f"{provider} has no install flow (RFC-0020 §3.4 covers "
         f"{' and '.join(INSTALLABLE_PROVIDERS)}); store a credential instead"
@@ -603,7 +603,7 @@ def _gitlab_token_call(
     minted for another client, or replayed after use, does not exchange.
     """
     with httpx.Client(
-        base_url=(base_url or "https://gitlab.com").rstrip("/"),
+        base_url=gitlab_web_root(base_url),
         timeout=_TIMEOUT_SECONDS,
         transport=transport,
     ) as client:

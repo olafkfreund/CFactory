@@ -54,7 +54,16 @@ from .config import Settings, get_settings
 from .error_ref import error_reference
 from .git_config import GitTarget
 from .git_connections import GitResourceNotFoundError
-from .github_sync import IssueRef, apply_issue_state, maybe_sync, sync_card
+from .github_sync import (
+    DescriptionNotSavedError as DescriptionNotSavedError,  # noqa: PLC0414 — explicit re-export
+    IssueRef,
+    apply_issue_state,
+    issue_create_recoverable,
+    issue_sync_on,
+    maybe_push_description,
+    maybe_sync,
+    sync_card,
+)
 from .grants import Role
 from .issue_import import import_issues
 
@@ -238,6 +247,20 @@ def _record_sync(ctx: AuditContext, card_key: str, result: dict[str, object]) ->
         endpoint=f"{ctx.endpoint}/{card_key}",
         status_code=int(HTTPStatus.OK) if result.get("ok") else 0,
         ok=bool(result.get("ok", False)),
+    )
+
+
+def _record_push(ctx: AuditContext, card_key: str, ok: bool) -> None:
+    """Audit one issue-body write (CFactory#585): ``ok=True`` only when the body
+    was written, ``ok=False`` when the push was refused or failed."""
+    ctx.audit.record(
+        actor=ctx.actor,
+        kind="push_card_description",
+        correlation_key=card_key,
+        target_service="git_provider",
+        endpoint=f"{ctx.endpoint}/{card_key}",
+        status_code=int(HTTPStatus.OK) if ok else 0,
+        ok=ok,
     )
 
 
@@ -444,14 +467,22 @@ def create_card(  # noqa: PLR0913 — independent authorization and operation in
     """
     access.require_project(project_id, "member")
     store = _checked_git(store, access)
-    if access.mode == "grants" and (data.issue_ref or data.status == "ready"):
-        # A partial card: only the fields target resolution reads.
+    if data.issue_ref or data.status == "ready":
+        # Only the fields used by target resolution are needed before insertion.
         target_fields: dict[str, Any] = {
             "repository_id": data.repository_id,
             "issue_ref": data.issue_ref,
             "project_id": project_id,
         }
-        store.git_target_for_card(Card.model_construct(**target_fields))
+        preview = Card.model_construct(**target_fields)
+        if access.mode == "grants":
+            store.git_target_for_card(preview)
+        if data.description and issue_sync_on(store, preview, actor=ctx.actor, audit=ctx.audit):
+            raise DescriptionNotSavedError(
+                "description_conflict",
+                "adopting an existing issue takes its body as the description; create the "
+                "card without a description, then update it",
+            )
     card = store.create(data, project_id=project_id)
     _record(ctx, kind="create_card", card_key=card.card_key, status_code=int(HTTPStatus.CREATED))
     if access.mode == "grants" and not (card.issue_ref or card.status == "ready"):
@@ -484,19 +515,49 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
     """
     fields = changes.model_dump(exclude_unset=True)
     store = _checked_git(store, access)
-    sync = False
+    current = store.get(card_key)
+    if current is None:
+        raise CardNotFoundError(card_key)
+    # #627: target lookups open their own connections; run them before the card lock,
+    # fall back to the locked path if the card moved.
+    attempt = dict(fields)
+    sync = _prepare_card_patch(store, ctx, current, attempt, access, allow_issue_adoption)
+    push = None
+    if "description" in attempt:
+        push = _push_description(store, ctx, current, attempt, transport)
+        if push is not None:
+            attempt["description"] = push["description"]
+    updated = store.update(card_key, attempt, expected=current)
+    written = attempt
+    if updated is None:
 
-    def prepare(card: Card) -> None:
-        nonlocal sync
-        sync = _prepare_card_patch(store, card, fields, access, allow_issue_adoption)
+        def prepare(card: Card) -> None:
+            nonlocal sync
+            if push is not None:
+                message = (
+                    "the issue body was already written; reload the card and retry"
+                    if push["written"]
+                    else "the card changed; reload and retry"
+                )
+                raise DescriptionNotSavedError("description_conflict", message)
+            sync = _prepare_card_patch(store, ctx, card, fields, access, allow_issue_adoption)
+            if "description" in fields:
+                _refuse_description_during_issue_create(store, ctx, card, fields)
+                preview = card.model_copy(update=fields)
+                if issue_sync_on(store, preview, actor=ctx.actor, audit=ctx.audit):
+                    raise DescriptionNotSavedError(
+                        "description_conflict",
+                        "the card now tracks a synced issue; reload and retry",
+                    )
 
-    updated = store.update(card_key, fields, prepare=prepare)
+        updated = store.update(card_key, fields, prepare=prepare)
+        written = fields
     if updated is None:
         raise CardNotFoundError(card_key)
     _record(ctx, kind="update_card", card_key=card_key, status_code=int(HTTPStatus.OK))
     if (
-        "issue_create_attempt" in fields
-        or "issue_state_wanted" in fields
+        "issue_create_attempt" in written
+        or "issue_state_wanted" in written
         or (access.mode == "grants" and not sync)
     ):
         return updated
@@ -505,8 +566,9 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
     return result
 
 
-def _prepare_card_patch(
+def _prepare_card_patch(  # noqa: PLR0913 — patch authorization and audit context
     store: CardStore,
+    ctx: AuditContext,
     card: Card,
     fields: dict[str, Any],
     access: CardAccess,
@@ -520,12 +582,23 @@ def _prepare_card_patch(
         for name in ("repository_id", "issue_ref")
     )
     if card.issue_ref and retargeting:
+        if "description" in fields:
+            _check_description_retarget(store, ctx, card, fields)
         raise TargetLockedError("target_locked")
     assigning = "project_id" in fields
     if assigning:
         access.require_org_admin()
     preview = card.model_copy(update=fields)
-    if card.issue_create_attempt and retargeting:
+    # #646: over REST, a move to another repository frees a card whose pinned
+    # target was deleted. `card` is the stored card, so it keeps showing the attempt.
+    moved = bool(
+        card.issue_create_attempt
+        and allow_issue_adoption
+        and fields.get("repository_id") not in (None, card.repository_id)
+        and _pinned_target_gone(store, card)
+    )
+    pending = bool(card.issue_create_attempt) and not moved
+    if pending and retargeting:
         if not allow_issue_adoption or preview.repository_id != card.repository_id:
             raise TargetLockedError("target_locked")
         _adopt_pending_issue(store, preview, fields)
@@ -535,6 +608,8 @@ def _prepare_card_patch(
         access.require_project(destination, "member")
         fields.setdefault("project_id", destination)
         preview = preview.model_copy(update={"project_id": fields["project_id"]})
+        if moved:
+            _release_or_repin(store, card, preview, fields)
     if preview.issue_ref and (card.status == "done") != (preview.status == "done"):
         if access.mode == "grants" and retargeting:
             store.git_target_for_card(preview)
@@ -544,18 +619,95 @@ def _prepare_card_patch(
     # An org-admin assignment changes access without retargeting the issue.
     assignment_only = assigning and not retargeting and not fields.keys() & {"status", "tier"}
     sync = not assignment_only and bool(preview.issue_ref or preview.status == "ready")
-    if access.mode == "grants" and (retargeting or sync) and not card.issue_create_attempt:
+    if access.mode == "grants" and (retargeting or sync) and not pending:
         store.git_target_for_card(preview)
     return sync
+
+
+class _UnreadablePinError(ValueError):
+    """The card's stored issue-create target does not parse."""
+
+
+def _pinned_issue_target(store: CardStore, card: Card) -> tuple[IssueCreateTarget, GitTarget]:
+    """The card's pinned issue-create target and what it resolves to now.
+
+    Raises ``_UnreadablePinError`` for a pin that does not parse; the lookup's
+    own errors pass through (deleted row, changed target, a grants refusal).
+    """
+    try:
+        pinned = IssueCreateTarget.model_validate_json(card.issue_create_target or "")
+    except ValueError:
+        raise _UnreadablePinError("unreadable issue create target") from None
+    return pinned, store.scoped(card.tenant_id).git_target_for_issue_create(card, pinned)
+
+
+def _pinned_target_gone(store: CardStore, card: Card) -> bool:
+    """Whether the pinned repository or connection was deleted, so recovery can never run."""
+    try:
+        _pinned_issue_target(store, card)
+    except (_UnreadablePinError, GitResourceNotFoundError):
+        return True
+    except ValueError:  # the target exists but changed: it can be changed back (#648)
+        return False
+    return False
+
+
+def _same_tracker_pin(pinned: IssueCreateTarget, target: GitTarget) -> IssueCreateTarget | None:
+    """The pin for ``target`` when it is the pinned work-item project on the same host."""
+    project = target.work_item_side.project
+    if project is None:
+        return None
+    new_pin = IssueCreateTarget.from_target(target, project)
+    same = (new_pin.project.casefold(), new_pin.host_fingerprint) == (
+        pinned.project.casefold(),
+        pinned.host_fingerprint,
+    )
+    return new_pin if same else None
+
+
+def _release_or_repin(store: CardStore, card: Card, preview: Card, fields: dict[str, Any]) -> None:
+    """Free a card whose pinned target is gone, as part of its move to ``preview``.
+
+    Same work-item project on the same host: keep the attempt and pin it to the
+    new row, so the next recovery still finds the first issue instead of posting
+    a second one. Anything else, or a write that names the issue: the attempt is
+    cleared. A destination that cannot be resolved refuses the write: clearing
+    the attempt then could let the next sync post a duplicate.
+    """
+    try:
+        target = store.git_target_for_card(preview)
+    except (ValueError, LookupError):
+        raise TargetLockedError("target_locked") from None
+    new_pin = None
+    if preview.issue_ref is None:
+        try:
+            pinned = IssueCreateTarget.model_validate_json(card.issue_create_target or "")
+        except ValueError:
+            pinned = None
+        new_pin = _same_tracker_pin(pinned, target) if pinned else None
+    if new_pin is None:
+        fields.update(
+            issue_create_attempt=None,
+            issue_create_target=None,
+            issue_create_started_at=None,
+            github_sync_error=None,
+        )
+        return
+    if "description" in fields and fields["description"] != card.description:
+        # The coming recovery mirrors the issue body over the card (#644).
+        raise DescriptionNotSavedError(
+            "description_conflict",
+            "an issue is being created for this card; sync the card and retry",
+        )
+    fields["issue_create_target"] = new_pin.model_dump_json()
 
 
 def _adopt_pending_issue(store: CardStore, card: Card, fields: dict[str, Any]) -> None:
     ref = IssueRef.parse(card.issue_ref)
     try:
-        pinned = IssueCreateTarget.model_validate_json(card.issue_create_target or "")
+        pinned, _target = _pinned_issue_target(store, card)
         if ref is None or ref.project != pinned.project:
             raise TargetLockedError("target_locked")
-        store.scoped(card.tenant_id).git_target_for_issue_create(card, pinned)
     except (ValueError, GitResourceNotFoundError):
         raise TargetLockedError("target_locked") from None
     if pinned.repository_id is not None:
@@ -631,6 +783,69 @@ def _deliver_issue_state(
         )
         return f"the provider call failed (reference {reference})", provider
     return None, provider
+
+
+def _check_description_retarget(
+    store: CardStore, ctx: AuditContext, card: Card, fields: dict[str, Any]
+) -> None:
+    preview = card.model_copy(update=fields)
+    if any(issue_sync_on(store, c, actor=ctx.actor, audit=ctx.audit) for c in (card, preview)):
+        raise DescriptionNotSavedError(
+            "description_conflict",
+            "change the issue link and the description in separate calls",
+        )
+
+
+def _refuse_description_during_issue_create(
+    store: CardStore, ctx: AuditContext, card: Card, fields: dict[str, Any]
+) -> None:
+    """A sync that recovers the pending issue mirrors its body over the card (CFactory#644)."""
+    if fields["description"] != card.description and issue_create_recoverable(
+        store, card, actor=ctx.actor, audit=ctx.audit
+    ):
+        raise DescriptionNotSavedError(
+            "description_conflict",
+            "an issue is being created for this card; sync the card and retry",
+        )
+
+
+def _push_description(
+    store: CardStore,
+    ctx: AuditContext,
+    card: Card,
+    fields: dict[str, Any],
+    transport: httpx.BaseTransport | None,
+) -> dict[str, Any] | None:
+    """Return the provider result, or None for a local description (CFactory#585).
+
+    On a card that tracks an issue the description IS the issue body, so it is
+    written to the issue first and what the host saved is what gets stored.
+    Raises :class:`DescriptionNotSavedError` before anything is stored when the
+    write is refused or fails, or when the same call also changes the link.
+    """
+    _refuse_description_during_issue_create(store, ctx, card, fields)
+    description: str | None = fields["description"]
+    if any(
+        name in fields and fields[name] != getattr(card, name)
+        for name in ("issue_ref", "repository_id")
+    ):
+        _check_description_retarget(store, ctx, card, fields)
+        return None
+    try:
+        result = maybe_push_description(
+            store,
+            card,
+            description,
+            transport=transport,
+            actor=ctx.actor,
+            audit=ctx.audit,
+        )
+    except DescriptionNotSavedError:
+        _record_push(ctx, card.card_key, ok=False)
+        raise
+    if result is not None and result["written"]:
+        _record_push(ctx, card.card_key, ok=True)
+    return result
 
 
 def sync_card_github(
@@ -805,7 +1020,8 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
         ctx.audit.finish_stop(
             pending_audit_id,
             status_code=int(relay.get("status_code", 0)) if relay else 0,
-            ok=bool(relay is None or relay.get("ok")),
+            # #643: ok follows the outcome; the status code stays the upstream's answer.
+            ok=bool(relay and relay.get("ok")) or result["outcome"] == "stopped",
         )
     return {
         "repository_id": repository_id,

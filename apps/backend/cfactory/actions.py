@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import posixpath
 import re
+from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
@@ -448,6 +449,7 @@ def execute_action(
     *,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
+    before_follow_up: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Perform a CONFIRMED action (primary step + any follow-ups) over HTTP.
 
@@ -500,7 +502,15 @@ def execute_action(
         with httpx.Client(
             base_url=base_url, timeout=10.0, transport=transport, headers=headers
         ) as client:
-            for method, endpoint, payload in steps:
+            for index, (method, endpoint, payload) in enumerate(steps):
+                if index and before_follow_up and (refusal := before_follow_up(endpoint)):
+                    done = ", ".join(f"{r['method']} {r['endpoint']}" for r in results)
+                    return {
+                        **refusal,
+                        "error": f"{refusal['error']}. Already done: {done}",
+                        "pause_refused": True,
+                        "steps": results,
+                    }
                 res = _do(client, method, endpoint, payload)
                 results.append(res)
                 if not res["ok"]:

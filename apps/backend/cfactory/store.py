@@ -570,8 +570,10 @@ class WorkItemStore:
                     for field in _POLL_BLIND_FIELDS:
                         if not new_slice.get(field) and existing.get(field):
                             new_slice[field] = existing[field]
-                    if service == Service.AIFACTORY:
-                        # Polls own these fields; keep unrelated event metadata.
+                    if service == Service.AIFACTORY and existing.get("task_id") == new_slice.get(
+                        "task_id"
+                    ):
+                        # Polls own these fields; keep this task's event metadata.
                         extra = existing.get("extra") or {}
                         new_slice["extra"] = {
                             **{

@@ -14,11 +14,17 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from starlette.concurrency import run_in_threadpool
 
-from .actions import PreparedAction, _nothing_to_act_on, execute_action, propose
+from .actions import (
+    PreparedAction,
+    _base_url_for,
+    _nothing_to_act_on,
+    execute_action,
+    propose,
+)
 from .api_deps import ProposeRequest, action_transport_dep, audit_dep, store_dep
 from .audit import AuditStore, ChainReport
 from .auth import require_scope
-from .config import get_settings
+from .config import Settings, get_settings
 from .enterprise import identity_dep
 from .models import WorkItem
 from .store import WorkItemStore
@@ -30,33 +36,72 @@ _APPROVAL_WRITES = ("create-pr", "merge", "apply-correction")
 _APPROVAL_PATH = re.compile(r"/api/tasks/([^/]+)/(?:worktree/(?:create-pr|merge)|apply-correction)")
 
 
-def _pause_refusal(
-    action: PreparedAction, transport: httpx.BaseTransport | None
-) -> dict[str, Any] | None:
-    if action.target_service != "aifactory":
-        return None
-    # Decided by destination alone: ``kind`` is whatever the client says it is.
-    task_ids = set()
-    for endpoint in [action.endpoint, *(step.endpoint for step in action.follow_ups)]:
+def _writes_to_aifactory(settings: Settings, target_service: str) -> bool:
+    """Decided by where the write goes, not by the label: services may share a URL."""
+    try:
+        destination = _base_url_for(settings, target_service)
+    except KeyError:
+        return False  # execute_action refuses an unknown service
+    urls = (destination, settings.aifactory_api_url)
+    return len({str(httpx.URL(url)).rstrip("/") for url in urls}) == 1
+
+
+def _refused(status_code: int, error: str) -> dict[str, Any]:
+    return {"status_code": status_code, "ok": False, "error": error, "steps": []}
+
+
+def _approval_tasks(endpoints: list[str]) -> tuple[set[str], bool] | None:
+    """The tasks these endpoints approve and whether any opens or merges a PR.
+
+    None means an endpoint cannot be classified, so nothing may be sent.
+    """
+    task_ids: set[str] = set()
+    opens_pr = False
+    for endpoint in endpoints:
         # The server decodes once. A path still encoded after that is ambiguous.
         decoded = unquote(urlsplit(endpoint).path)
+        if unquote(decoded) != decoded:
+            return None
         path = posixpath.normpath(re.sub(r"/+", "/", decoded))
+        if path.rsplit("/", 1)[-1].lower() not in _APPROVAL_WRITES:
+            continue
         match = _APPROVAL_PATH.fullmatch(path)
-        if unquote(decoded) == decoded:
-            if path.rsplit("/", 1)[-1].lower() not in _APPROVAL_WRITES:
-                continue
-            if match is not None:
-                task_ids.add(match.group(1))
-                continue
-        return {
-            "status_code": 409,
-            "ok": False,
-            "error": "cannot verify AIFactory review task",
-            "steps": [],
-        }
+        if match is None:
+            return None
+        task_ids.add(match.group(1))
+        opens_pr = opens_pr or not path.endswith("/apply-correction")
+    return task_ids, opens_pr
+
+
+def _paused_error(task: object, task_id: str, *, opens_pr: bool) -> str | None:
+    # Unpaused is only proven by this task's own body saying so.
+    if not (
+        isinstance(task, dict)
+        and task.get("id") == task_id
+        and isinstance(task.get("reviewReason", False), str | None)
+    ):
+        raise ValueError("invalid AIFactory task response")
+    reason = task["reviewReason"]
+    if reason in ("needs_input", "approval_rejected"):
+        return "Answer in AIFactory before reviewing this task"
+    if reason == "plan_review" and opens_pr:
+        return "Approve the plan in AIFactory first"
+    return None
+
+
+def _pause_refusal(
+    target_service: str, endpoints: list[str], transport: httpx.BaseTransport | None
+) -> dict[str, Any] | None:
+    """Why these writes must not be sent to a paused AIFactory task, or None."""
+    settings = get_settings()
+    if not _writes_to_aifactory(settings, target_service):
+        return None
+    approvals = _approval_tasks(endpoints)
+    if approvals is None:
+        return _refused(409, "cannot verify AIFactory review task")
+    task_ids, opens_pr = approvals
     if not task_ids:
         return None
-    settings = get_settings()
     headers = (
         {"Authorization": f"Bearer {token}"} if (token := settings.token_for("aifactory")) else {}
     )
@@ -67,31 +112,10 @@ def _pause_refusal(
             for task_id in task_ids:
                 response = client.get(f"/api/tasks/{task_id}")
                 response.raise_for_status()
-                task = response.json()
-                # Unpaused is only proven by this task's own body saying so.
-                if not (
-                    isinstance(task, dict)
-                    and task.get("id") == task_id
-                    and isinstance(task.get("reviewReason", False), str | None)
-                ):
-                    raise ValueError("invalid AIFactory task response")
-                if task.get("reviewReason") in (
-                    "needs_input",
-                    "approval_rejected",
-                ):
-                    return {
-                        "status_code": 409,
-                        "ok": False,
-                        "error": "Answer in AIFactory before reviewing this task",
-                        "steps": [],
-                    }
+                if error := _paused_error(response.json(), task_id, opens_pr=opens_pr):
+                    return _refused(409, error)
     except (httpx.HTTPError, ValueError):
-        return {
-            "status_code": 503,
-            "ok": False,
-            "error": "could not verify AIFactory pause state",
-            "steps": [],
-        }
+        return _refused(503, "could not verify AIFactory pause state")
     return None
 
 
@@ -143,12 +167,20 @@ async def execute_prepared_action(
     Requires the ``write`` scope when API keys are configured; in local
     single-user mode (no keys) it is open."""
     settings = get_settings()
-    refusal = await run_in_threadpool(_pause_refusal, action, transport)
+    endpoints = [action.endpoint, *(step.endpoint for step in action.follow_ups)]
+    refusal = await run_in_threadpool(_pause_refusal, action.target_service, endpoints, transport)
     if refusal is not None:
         result = refusal
     else:
         result = await run_in_threadpool(
-            execute_action, action, settings=settings, transport=transport
+            execute_action,
+            action,
+            settings=settings,
+            transport=transport,
+            # The task can pause while earlier steps run, so look again each time.
+            before_follow_up=lambda endpoint: _pause_refusal(
+                action.target_service, [endpoint], transport
+            ),
         )
     # Remove also prunes the card from CFactory's own board, not just the
     # upstream factory. The upstream DELETE is best-effort: an orphaned/failed
@@ -157,6 +189,7 @@ async def execute_prepared_action(
     # A paused task stays on the board: its refused delete changes nothing.
     if (
         refusal is None
+        and not result.get("pause_refused")
         and action.kind == "delete_task"
         and result.get("reason") != "investigations_via_executor"
     ):

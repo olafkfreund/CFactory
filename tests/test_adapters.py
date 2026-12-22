@@ -208,6 +208,21 @@ def test_question_arriving_without_status_change_updates_snapshot(store):
     assert store.get("t1").aifactory.extra["reviewReason"] == "approval_rejected"
 
 
+def test_event_annotations_do_not_follow_a_new_task_on_the_key(store):
+    adapter = AIFactoryAdapter("http://x", transport=_transport({"tasks": []}))
+
+    def poll(task_id):
+        row = {"id": task_id, "status": "human_review", "correlation_key": "k"}
+        store.upsert_snapshot("k", Service.AIFACTORY, adapter._normalize(row).to_state())
+        return store.get("k").aifactory
+
+    annotated = poll("t1")
+    annotated.extra["injection_scan"] = {"verdict": "flagged"}
+    store.upsert_snapshot("k", Service.AIFACTORY, annotated)
+    assert "injection_scan" in poll("t1").extra
+    assert "injection_scan" not in poll("t2").extra
+
+
 def test_pfactory_accepts_bare_list_and_board_state():
     payload = [
         {

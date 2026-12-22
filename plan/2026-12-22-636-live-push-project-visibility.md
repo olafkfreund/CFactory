@@ -490,11 +490,46 @@ is admin-only for good.
 
 ## Deviations
 
-None yet.
+Implemented by the manager's implementer agent (Claude Sonnet 5.6), all steps.
+
+- Tests were written after the code, not failing first. Checked instead: with
+  `restrict` made a no-op, 22 route and socket tests fail.
+- `apps/backend/cfactory/live_agents.py` is not in `files:`: `LiveAgent.repo`
+  (input only) carries what the upstream reports now.
+- D15, stricter: a repository two registry projects list (whatever state or
+  archive flag the second entry has) has no project.
+- D4, stricter: the agent list and the console also judge the repository the
+  task reports now, not only the recorded ones. Task process detail and
+  evidence media are still judged by the row's recorded reports alone.
+- `record_writers` uses one transaction per key, not per item.
+- The console takes the token's absolute expiry and checks it before each frame.
+- The copilot gets the request's store only under grants, so it is unchanged
+  with grants off (multi-tenant included). Under grants an org admin reads their
+  own tenant's board.
+- `ConnectionManager.broadcast(progress=)` is typed `Any`: the mypy ratchet
+  checks a temp copy, which made `LiveProgress` two different types.
+- `tests/test_copilot.py`, `test_progress.py`, `test_upstream_ws.py`,
+  `test_ws_broadcast.py` and `test_store.py` needed no change; their new cases
+  are in the three `test_visibility*.py` files.
+- `origin/dev` with #659 was merged first: it changed `cards.py`,
+  `card_intake.py` and `models.py`. MCP stays unchanged (its callers are
+  key-only).
 
 ## Evidence
 
-None yet: nothing is implemented.
+At `a1f12cb` plus the evidence commit, temporary `HOME`, `authlib` 1.9:
+
+- `PYTHONPATH=apps/backend pytest -q -n 6`: 2136 passed, 1 skipped.
+- `ruff check` and `ruff format --check`: clean. `ratchet_lint.py --base
+  origin/dev` (ruff and mypy): passed.
+- `dump_api_contract.py --check`: up to date. `openapi-spec-validator`: OK.
+- `apps/frontend-web`: `npm run typecheck` clean, `vitest` 333 passed (before the
+  review fixes, which touch no frontend file).
+- `factory verify run model-cfactory-card-lifecycle`: holds; recorded.
+- Rollback rehearsal: branch bootstrap on a temp database `created`; with the
+  partial revert `upgraded`; `test_schema_bootstrap.py` and both head-pin test
+  files: 29 passed.
+- Not run: PostgreSQL, a browser against a real auth proxy.
 
 ## Review triage
 
@@ -531,5 +566,15 @@ None yet: nothing is implemented.
 - codex r5 F2 the re-key test did not fix the commit order => fixed (f8ad27a56e)
 
 Codex r5 verdict: READY, no blocking finding (read-only, on a6692b7; its
-two non-blocking notes are folded above). The plan stays draft: its approval
-is the owner's to give.
+two non-blocking notes are folded above).
+
+- codex-diff r1: 4 findings
+- codex-diff r1 F1 [blocker] a repository listed under two registry projects kept the linked one => fixed (a1f12cb)
+- codex-diff r1 F2 [blocker] live agent content was judged by older reports only => fixed (a1f12cb)
+- codex-diff r1 F3 [blocker] a console could deliver after token expiry when setup was slow => fixed (a1f12cb)
+- codex-diff r1 F4 [blocker] tasks sharing a key could get the creation time of a replacement row => fixed (a1f12cb)
+
+Codex diff review (read-only, model not reported, run `da140554`, on
+`31f2ca2..d10bea4` plus the type fix): NOT READY for the four findings above, all
+confirmed against the code and fixed with a test each. Codex could not run tests.
+The fixes were not reviewed again.

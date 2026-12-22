@@ -197,7 +197,29 @@ already released or re-pinned keeps its new attempt fields and repository.
 
 ## Deviations
 
-None yet.
+- Lint, format and ratchet were run on CI's scope, `apps/backend/cfactory` and
+  `scripts`. The plan's `ruff` commands name `apps/backend`, which also covers
+  vendored `runners/` files with findings this change does not touch.
+- Step 3 was committed before step 2 ran. It touches no covered file.
+
+## Evidence
+
+Local, 2026-12-22, implemented by Claude Sonnet 5.6 (steps 1 to 3):
+
+- Before the code change both new tests failed with `409 target_locked`: the
+  release test on its last `PATCH`, the re-pin test on its move.
+- After it, the step 1 files: 123 passed. Full `tests/`: 1910 passed, 1 skipped.
+- `factory verify run model-cfactory-card-lifecycle`: holds;
+  `tests/test_card_lifecycle_model.py`: 43 passed; ledger check passed.
+- `ruff check` and `ruff format --check` (CI scope), ruff and mypy ratchets,
+  security lint (1 allowlisted finding), `gitleaks` and `pre-commit`: passed.
+- `dev` had no new commits when checked before the push.
+
+## Review triage
+
+- Plan review (Codex): folded in commit `1c32a67` before the approval.
+- Diff review (Codex): not run by the implementer; the manager runs it before
+  the merge.
 
 ## Evidence
 

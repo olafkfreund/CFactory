@@ -28,4 +28,6 @@ paths = [
   '''tests/test_git_multi_connection\.py''',
   '''tests/test_git_mixed_resolution\.py''',
   '''docs/guides/token-gated-api\.md''',
+  # #3906: verbatim copy of AIFactory's questions API contract; fake confirm_token
+  '''tests/fixtures/aifactory_questions_api\.json''',
 ]

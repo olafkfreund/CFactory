@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import httpx
 import pytest
 from cfactory import visibility
-from cfactory.adapters import AIFactoryAdapter
+from cfactory.adapters import AIFactoryAdapter, TFactoryAdapter
 from cfactory.api_deps import adapters_dep, copilot_dep, progress_hub_dep
 from cfactory.copilot import Copilot
 from cfactory.models import CompletionEvent, Service
@@ -60,6 +61,9 @@ def test_counts_follow_the_filter(env):
     for who, total in (("alice", 1), ("owner", 3)):
         assert _get(env, "/api/needs-you/count", who).json()["count"] == total
         assert _get(env, "/api/workitems", who).json()["count"] == total
+        rollups = _get(env, "/api/rollups", who).json()
+        assert rollups["total_work_items"] == rollups["total_events"] == total
+        assert rollups["by_stage"] == {"plan": 0, "code": total, "test": 0}
 
 
 @pytest.mark.parametrize("path", _KEY_ROUTES)
@@ -69,6 +73,31 @@ def test_a_hidden_key_answers_like_an_unknown_one(env, path):
     unknown = _get(env, path.format(key="nope-1"), "alice")
     assert hidden.status_code == unknown.status_code
     assert hidden.text == unknown.text.replace("nope-1", "beta-1")
+
+
+def test_a_hidden_items_worker_series_and_evidence_stay_hidden(env):
+    env.items()
+    worker = {"worker_id": "w", "provider": "claude", "model": "m", "total_tokens": 2}
+    env.event("beta-1", "acme/beta", status="running", phase="worker_progress", worker=worker)
+    env.event("beta-1", "acme/beta", service="tfactory", task_id="tf-beta-1", status="completed")
+    fetched: list[str] = []
+
+    def media(request):
+        fetched.append(request.url.path)
+        return httpx.Response(200, content=b"png", headers={"content-type": "image/png"})
+
+    env.app.dependency_overrides[adapters_dep] = lambda: [
+        TFactoryAdapter("http://tf", transport=httpx.MockTransport(media))
+    ]
+    series = "/api/tasks/beta-1/worker-progress"
+    evidence = "/api/workitems/beta-1/evidence/screenshots/a.png"
+    for who in ("alice", "vera"):
+        assert _get(env, series, who).json()["series"] == []
+        assert _get(env, evidence, who).status_code == 404
+    assert fetched == []
+    assert _get(env, series, "owner").json()["series"]
+    assert _get(env, evidence, "owner").content == b"png"
+    assert len(fetched) == 1
 
 
 def test_key_only_and_admin_callers_get_the_same_payload(env, monkeypatch):
@@ -149,8 +178,6 @@ def test_progress_needs_the_recorded_writer_on_the_same_row(env):
 
 def _agents(env, *tasks):
     def adapters():
-        import httpx  # noqa: PLC0415
-
         def respond(request):
             if request.url.path == "/api/capabilities":
                 return httpx.Response(200, json={"rmux": True})

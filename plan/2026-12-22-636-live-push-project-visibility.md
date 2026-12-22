@@ -520,8 +520,8 @@ None yet: nothing is implemented.
 - codex r3 F2 [blocker] bulk report changes could overwrite a concurrent writer => fixed (f07755a8ef)
 - codex r3 F3 [blocker] pruning could delete a completion committed after its read => fixed (f07755a8ef)
 - codex r4: 5 findings
-- codex r4 F1 [blocker] the planned rollback would stop the old image at startup on an unknown revision => fixed (R4HASH)
-- codex r4 F2 [blocker] an old registry list could be paired with a newer freshness flag => fixed (R4HASH)
-- codex r4 F3 [blocker] the completion-survival test cannot hold for re-key pruning => fixed (R4HASH)
-- codex r4 F4 [blocker] two tests pin the old alembic head and were not listed => fixed (R4HASH)
-- codex r4 F5 the PostgreSQL lock boundary was not stated => fixed (R4HASH)
+- codex r4 F1 [blocker] the planned rollback would stop the old image at startup on an unknown revision => fixed (8a7ae3b9ce)
+- codex r4 F2 [blocker] an old registry list could be paired with a newer freshness flag => fixed (8a7ae3b9ce)
+- codex r4 F3 [blocker] the completion-survival test cannot hold for re-key pruning => fixed (8a7ae3b9ce)
+- codex r4 F4 [blocker] two tests pin the old alembic head and were not listed => fixed (8a7ae3b9ce)
+- codex r4 F5 the PostgreSQL lock boundary was not stated => fixed (8a7ae3b9ce)

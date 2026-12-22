@@ -198,6 +198,27 @@ def test_an_expired_viewer_is_sent_nothing(env):
     assert asyncio.run(run()).got == []
 
 
+def test_a_viewer_expiring_during_a_slow_send_is_sent_nothing(env, monkeypatch):
+    env.items()
+    expires = time.time() + 600
+
+    class _Slow(_Socket):
+        async def send_json(self, message: dict) -> None:
+            monkeypatch.setattr(visibility.time, "time", lambda: expires + 1)
+            await super().send_json(message)
+
+    async def run() -> tuple[_Socket, _Socket]:
+        slow, late = _Slow(), _Socket()
+        await get_manager().connect(slow, None, _viewer(env, "owner"))
+        await get_manager().connect(late, None, _viewer(env, "alice", expires=expires))
+        await get_manager().broadcast(_workitem(env, "alpha-1"))
+        return slow, late
+
+    slow, late = asyncio.run(run())
+    assert len(slow.got) == 1
+    assert late.got == []
+
+
 def test_a_viewer_gets_nothing_of_another_tenant(make_env):
     env = make_env(MULTI_TENANT="true")
     with (

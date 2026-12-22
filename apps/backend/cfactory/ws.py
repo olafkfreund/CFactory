@@ -13,6 +13,9 @@ class Viewer(Protocol):
     """A filtered client (:class:`cfactory.visibility.Viewer`). Declared here so
     the hub never imports the filter, which sits above it."""
 
+    @property
+    def expired(self) -> bool: ...
+
     async def filter_batch(
         self, viewers: list[Any], message: dict[str, Any], progress: Any
     ) -> list[dict[str, Any] | None]: ...
@@ -79,8 +82,9 @@ class ConnectionManager:
             return
         viewers = list(filtered.values())
         payloads = await viewers[0].filter_batch(viewers, message, progress)
-        for ws, payload in zip(filtered, payloads, strict=True):
-            if payload is not None:
+        for (ws, viewer), payload in zip(filtered.items(), payloads, strict=True):
+            # Rechecked per send: an earlier, slow send can outlast a token.
+            if payload is not None and not viewer.expired:
                 await self._send_one(ws, payload)
 
     async def _send_one(self, websocket: WebSocket, message: dict[str, Any]) -> None:

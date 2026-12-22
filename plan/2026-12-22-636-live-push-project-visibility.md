@@ -517,6 +517,9 @@ Implemented by the manager's implementer agent (Claude Sonnet 5.6), all steps.
 - `tests/test_copilot.py`, `test_progress.py`, `test_upstream_ws.py`,
   `test_ws_broadcast.py` and `test_store.py` needed no change; their new cases
   are in the three `test_visibility*.py` files.
+- The socket `Origin` check compares hostnames only, as planned (nginx forwards
+  `Host` without the port), so it does not tell ports or schemes of the cockpit
+  hostname apart: that hostname is assumed to serve only the cockpit.
 - `origin/dev` with #659 was merged first: it changed `cards.py`,
   `card_intake.py` and `models.py`. MCP stays unchanged (its callers are
   key-only).
@@ -540,6 +543,13 @@ At `a1f12cb` plus the evidence commit, and again after the CodeQL fixes, tempora
 - Rollback rehearsal: branch bootstrap on a temp database `created`; with the
   partial revert `upgraded`; `test_schema_bootstrap.py` and both head-pin test
   files: 29 passed.
+- After the third diff review (per-send expiry check): `pytest -q -n 6` 2137
+  passed, 1 skipped, 1 failed
+  (`test_notes_publication_runs_in_threadpool`, a two-second wait in a file this
+  task does not touch; its file then passed 32/32 three times alone). `ruff
+  check` and `ruff format --check` on the CI paths, `ratchet_lint.py`,
+  `dump_api_contract.py --check` and `openapi-spec-validator` passed. Model not
+  re-run: no model input changed.
 - Not run: PostgreSQL, a browser against a real auth proxy.
 
 ## Review triage
@@ -599,3 +609,8 @@ The fixes were not reviewed again by that run.
 Codex r2 diff review verdict: NOT READY for F1, a test gap; it reported no
 fail-open path on the recorded-report policy and no lost-data bug. F2 and F3
 were judged not blocking. The F1 tests were not reviewed again.
+
+- codex-diff r3: 3 findings
+- codex-diff r3 F1 a viewer whose token expired during an earlier, slow send still got that batch => fixed (a per-send expiry check, with a test that failed without it)
+- codex-diff r3 F2 the socket `Origin` check ignores port and scheme => accepted, no change: the approved hostname rule, not a regression; limit recorded in Deviations
+- codex-diff r3 F3 `/api/progress` reads the store version once per record for a restricted caller => accepted, no change: efficiency only, a batched read is a follow-up

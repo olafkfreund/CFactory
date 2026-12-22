@@ -524,9 +524,14 @@ Implemented by the manager's implementer agent (Claude Sonnet 5.6), all steps.
   `card_intake.py` and `models.py`. MCP stays unchanged (its callers are
   key-only).
 - A batch's decision is timed from before filtering. A viewer judged again is
-  sent that result without a third look, so one filtering pass still separates
-  its grants read from its send; and when a batch takes over a second to filter,
-  every viewer is filtered again, one at a time.
+  sent that result without a third look, but only when that second pass took at
+  most 60 s (the grants lifetime); a slower one is dropped, so that viewer misses
+  that push. When a batch takes over a second to filter, every viewer is filtered
+  again, one at a time. The second pass may start on grants already cached, so
+  the worst case between a grants read and its send is the cache age plus that
+  pass, under 120 s, and only when a single pass stalls for tens of seconds.
+- The console gate asks for grants again after a fresh item lookup, so a slow
+  lookup cannot keep a removed role.
 
 ## Evidence
 
@@ -564,6 +569,16 @@ At `a1f12cb` plus the evidence commit, and again after the CodeQL fixes, tempora
   `ruff check`, `ruff format --check`, `ratchet_lint.py` (ruff and mypy),
   `dump_api_contract.py --check` and `openapi-spec-validator` passed. Both new
   tests fail on the sources of `650b9ab`. Model not re-run: no model input changed.
+- After the sixth diff review (second pass bounded at 60 s; grants asked again
+  after the console's item lookup): `pytest -q -n 6` 2144 passed, 1 skipped;
+  `ruff check`, `ruff format --check`, `ratchet_lint.py` (ruff and mypy),
+  `dump_api_contract.py --check` and `openapi-spec-validator` passed. The 120 s
+  case and the console lookup test failed before the fix; the 30 s case passed
+  before and after. `test_a_role_removed_during_slow_filtering_is_honoured` now
+  stalls its first pass only. One earlier `-n 6` run of the visibility and proxy
+  files also failed `test_proxy_streams_pane_bytes_and_drops_control_frame`
+  (no viewer, so no changed code runs); its file then passed 11/11 three times
+  and it passed in the full run. Model not re-run: no model input changed.
 - Not run: PostgreSQL, a browser against a real auth proxy.
 
 ## Review triage
@@ -641,4 +656,11 @@ were judged not blocking. The F1 tests were not reviewed again.
 - codex-diff r5 F4 an identity that never returns after an outage keeps its failure entry => accepted, no change: one small entry each, and a later successful read removes it
 
 Codex r5 diff review (read-only, on `650b9ab`) was NOT READY for F1 and F2.
+Codex ran no tests; the fixes were not reviewed again by that run.
+
+- codex-diff r6: 2 findings
+- codex-diff r6 F1 [blocker] the second pass of a stale batch was sent after checking only token expiry, however long it took => fixed (a result slower than 60 s is dropped, with a test that failed without it)
+- codex-diff r6 F2 [blocker] the console read grants before a slow item lookup and kept them => fixed (asked again after the lookup, with a test that failed without it)
+
+Codex r6 diff review (read-only, on `4b401f9`) was NOT READY for F1 and F2.
 Codex ran no tests; the fixes were not reviewed again by that run.

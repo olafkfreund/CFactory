@@ -13,6 +13,9 @@ from starlette.concurrency import run_in_threadpool
 # shortcut: a batch slower than this filters each viewer again, one at a time;
 # batch the second pass if large boards make that slow.
 _DECISION_SECONDS = 1.0
+# The grants lifetime. A second pass slower than this may carry a role removed
+# since it was read, so its result is dropped.
+_RETRY_SECONDS = 60.0
 
 
 class Viewer(Protocol):
@@ -92,10 +95,12 @@ class ConnectionManager:
         payloads = await viewers[0].filter_batch(viewers, message, progress)
         for (ws, viewer), batched in zip(filtered.items(), payloads, strict=True):
             # An earlier, slow send can also outlast a role: judge this viewer again.
-            stale = time.monotonic() - decided > _DECISION_SECONDS
-            payload = (
-                (await viewer.filter_batch([viewer], message, progress))[0] if stale else batched
-            )
+            payload = batched
+            if time.monotonic() - decided > _DECISION_SECONDS:
+                started = time.monotonic()
+                payload = (await viewer.filter_batch([viewer], message, progress))[0]
+                if time.monotonic() - started > _RETRY_SECONDS:
+                    payload = None
             # Rechecked per send: an earlier, slow send can outlast a token.
             if payload is not None and not viewer.expired:
                 await self._send_one(ws, payload)

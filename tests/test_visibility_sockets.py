@@ -247,8 +247,9 @@ def test_a_role_removed_during_slow_filtering_is_honoured(env, clock, monkeypatc
 
     def slow_render(*args):
         out = render(*args)
-        env.people["alice"] = (False, {})
-        clock.now += 120
+        if env.people["alice"] != (False, {}):  # only the first pass stalls
+            env.people["alice"] = (False, {})
+            clock.now += 120
         return out
 
     monkeypatch.setattr(visibility, "_render_all", slow_render)
@@ -256,6 +257,29 @@ def test_a_role_removed_during_slow_filtering_is_honoured(env, clock, monkeypatc
     _push(_workitem(env, "alpha-1"))
     assert removed.got == []
     assert len(kept.got) == 1
+
+
+@pytest.mark.parametrize(("retry_seconds", "sent"), [(30, 1), (120, 0)])
+def test_the_second_pass_is_bounded_by_the_grants_ttl(env, clock, monkeypatch, retry_seconds, sent):
+    env.items()
+    render = visibility._render_all
+    passes = []
+
+    def slow_render(*args):
+        out = render(*args)
+        passes.append(1)
+        if len(passes) == 1:
+            clock.now += 2  # makes the batch's decision stale
+        else:
+            if sent == 0:
+                env.people["alice"] = (False, {})
+            clock.now += retry_seconds
+        return out
+
+    monkeypatch.setattr(visibility, "_render_all", slow_render)
+    (alice,) = _connect(env, "alice")
+    _push(_workitem(env, "alpha-1"))
+    assert (len(passes), len(alice.got)) == (2, sent)
 
 
 def test_a_filtered_socket_is_never_handed_the_whole_board(env, monkeypatch):
@@ -404,3 +428,18 @@ def test_the_console_gate_follows_grants_and_writers(env, clock):
     env.down.add("bob")
     clock.now += 61
     assert not gate.allowed("t-beta-1")
+
+
+def test_a_role_removed_during_a_slow_item_lookup_closes_the_console(env, clock, monkeypatch):
+    env.items()
+    gate = visibility.ConsoleGate(_viewer(env, "alice"), "alpha-1")
+    load = gate._load
+
+    def slow_load():
+        out = load()
+        env.people["alice"] = (False, {})
+        clock.now += 120
+        return out
+
+    monkeypatch.setattr(gate, "_load", slow_load)
+    assert not gate.allowed("t-alpha-1")

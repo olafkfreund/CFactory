@@ -369,6 +369,8 @@ class ConsoleGate:
             if now >= self._fresh_until:
                 self._item = self._load()
                 self._fresh_until = now + _ITEM_TTL_SECONDS
+                # A slow lookup can outlast a role: ask again (cached, so cheap).
+                access = access_for(viewer.settings, viewer.identity, viewer.transport)
             reports, table = self._item
             writer = writer_id("aifactory", spec_id)
             if writer not in reports:

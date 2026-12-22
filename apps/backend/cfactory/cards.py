@@ -2061,9 +2061,9 @@ class CardStore:
         audit: AuditStore | None = None,
     ) -> GitTarget:
         settings = settings or get_settings()
+        if pinned.connection_id is not None:
+            self.connection(pinned.connection_id)  # deleted is not "changed" (#648)
         if pinned.repository_id is None:
-            if pinned.connection_id is not None:
-                self.connection(pinned.connection_id)
             target = self._environment_git_target(
                 settings, pinned.connection_id, actor=actor, audit=audit
             )

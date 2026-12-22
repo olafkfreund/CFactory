@@ -647,7 +647,7 @@ def _pinned_target_gone(store: CardStore, card: Card) -> bool:
         _pinned_issue_target(store, card)
     except (_UnreadablePinError, GitResourceNotFoundError):
         return True
-    except ValueError:  # the target exists but changed: it can be changed back (#648)
+    except ValueError:  # the target exists but changed: it can be changed back
         return False
     return False
 

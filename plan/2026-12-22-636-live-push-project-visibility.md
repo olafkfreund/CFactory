@@ -155,6 +155,15 @@ they receive today.
   keep a moved repository in its old project indefinitely.
 - **D14. `CompletionEvent.repo` is input only (`exclude=True`).** It is never
   stored in the timeline or serialized, so unrestricted payloads do not change.
+- **D15. For a registry-bound tenant a connected row maps to P only when the
+  fresh registry snapshot lists that repository under P** (the test
+  `projects._registry_project_view` uses). Reconciliation moves only rows with
+  `source == "registry"`, so a manually added row can keep an old project.
+  Manual links the registry does not list are admin-only.
+- **D16. Every store method that reads a row and then writes or deletes it
+  locks first** (`BEGIN IMMEDIATE` on SQLite, `with_for_update` on the read).
+  Otherwise `distrust_all` or `retenant` can overwrite a new writer, and
+  pruning can delete a completion committed after its read.
 
 ## Done when
 
@@ -206,12 +215,19 @@ merge without step 3. Each heavy step starts with its failing test.
      the locked row still has that version, else return False.
    - `store.py`: `distrust_all(writer)` records `writer` with no repository on
      every row, keeping what is there (used by Rollback).
+   - `store.py` (D16): `retenant` (742-765), `distrust_all`,
+     `reconcile_snapshot` (636-660), `prune_dead` (662-702) and
+     `prune_duplicate_stages` (704-730) take the same lock before reading, so
+     each decides on the current row.
    - New `visibility.py`: `repo_table(cards, settings)` (when
      `settings.registry_binding(cards.tenant)`, call `registry_projects(...,
      reconcile=cards.apply_registry)` first, as `projects.list_projects`
      does; then `cards.repositories()` joined to `cards.connections()` for the
      provider; an empty table when the registry is bound and
-     `registry_is_fresh(tenant)` is false, D13), `project_of(reports, table)`
+     `registry_is_fresh(tenant)` is false, D13; when it is bound and fresh, a
+     row keeps its project only if the snapshot lists it under that project,
+     matched with `reconcile.match_repository`, D15), `project_of(reports,
+     table)`
      and `restrict(store, access,
      tenant, cards, settings)`: tenant mode and org admins get `store` itself,
      before any repository or registry read; everyone else gets
@@ -226,7 +242,9 @@ merge without step 3. Each heavy step starts with its failing test.
    same writer and repository, returns False and the completion survives; a
    registry that succeeds and then fails past its TTL maps nothing;
    `distrust_all` keeps the earlier reports and hides every row, also after
-   later writes; a no-op poll records a writer and leaves `updated_at`; two
+   later writes; a manually added row the registry moves from project A to B
+   maps to neither; an event committing during `distrust_all`, `retenant` and
+   each prune keeps both writers, and the completion is not deleted; a no-op poll records a writer and leaves `updated_at`; two
    concurrent writers both survive; `_ensure` guard on a pre-change SQLite
    table. `alembic upgrade head` and `downgrade -1` on a temp database.
    Deps: none. Traps: `created_at`/`updated_at` read back naive; the deployed

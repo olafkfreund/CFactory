@@ -9,6 +9,7 @@ import {
   deleteGitRepository,
   fetchGitCapabilities,
   fetchGitConnections,
+  fetchProjects,
   setConnectionCredential,
   setDefaultGitRepository,
   startGitInstall,
@@ -20,7 +21,10 @@ import {
   type GitConnections,
   type GitRepository,
   type GitRepositoryBody,
+  type GitRepositoryPatch,
+  type TenantProject,
 } from "./api";
+import { repositoryReason } from "./projectRoute";
 import { IconGitBranch } from "./icons";
 
 // The three hosts the board can be pointed at. Bitbucket and Gitea exist in the
@@ -108,6 +112,7 @@ export function RepositoryForm({
   provider,
   mixed = false,
   initial,
+  registryProjects,
   busy,
   idPrefix,
   submitLabel,
@@ -117,6 +122,7 @@ export function RepositoryForm({
   provider: string;
   mixed?: boolean;
   initial?: GitRepository;
+  registryProjects?: TenantProject[] | undefined;
   busy: boolean;
   idPrefix: string;
   submitLabel: string;
@@ -186,15 +192,31 @@ export function RepositoryForm({
 
       <div className="set-field">
         <label className="set-label" htmlFor={`${idPrefix}-aifactory`}>
-          AIFactory project id (optional)
+          {registryProjects ? "AIFactory project (optional)" : "AIFactory project id (optional)"}
         </label>
-        <input
-          id={`${idPrefix}-aifactory`}
-          className="svc-edit-input mono"
-          value={aifactory}
-          placeholder="e.g. 5d78d4b9-35f9-4445-92c1-78f3ff60a494"
-          onChange={(e) => { setAifactory(e.target.value); }}
-        />
+        {registryProjects ? (
+          <select
+            id={`${idPrefix}-aifactory`}
+            className="svc-edit-input"
+            value={aifactory}
+            onChange={(e) => { setAifactory(e.target.value); }}
+          >
+            <option value="">
+              {registryProjects.length === 0 ? "No registry projects available" : "No project"}
+            </option>
+            {registryProjects.map((project) => (
+              <option key={project.id} value={project.id}>{project.name}</option>
+            ))}
+          </select>
+        ) : (
+          <input
+            id={`${idPrefix}-aifactory`}
+            className="svc-edit-input mono"
+            value={aifactory}
+            placeholder="e.g. 5d78d4b9-35f9-4445-92c1-78f3ff60a494"
+            onChange={(e) => { setAifactory(e.target.value); }}
+          />
+        )}
         <span className="set-hint">
           The AIFactory project a dispatched card is BUILT in — an AIFactory project UUID, not
           a repository path. Empty means low/medium cards using this repository cannot be
@@ -294,6 +316,16 @@ function RepositoryRow({
         )}
       </div>
       <div className="set-repo-actions">
+        <label>
+          <input
+            type="checkbox"
+            aria-label={`Automatic issue import for ${repo.project}`}
+            checked={repo.import_enabled}
+            disabled={busy}
+            onChange={(e) => { actions.updateRepository(repo.id, { import_enabled: e.target.checked }); }}
+          />
+          Automatic issue import
+        </label>
         <button
           className="btn btn--sm btn--ghost"
           type="button"
@@ -666,7 +698,7 @@ export type Actions = {
   startInstall: (id: number) => void;
   removeInstall: (id: number) => void;
   addRepository: (connectionId: number, body: GitRepositoryBody) => void;
-  updateRepository: (id: number, body: GitRepositoryBody) => void;
+  updateRepository: (id: number, body: GitRepositoryPatch) => void;
   removeRepository: (id: number) => void;
   makeDefault: (id: number) => void;
 };
@@ -684,6 +716,7 @@ export function ConnectionCard({
   installAvailable = false,
   mixedProvidersEnabled = false,
   connections = [],
+  registryProjects,
   actions,
   capabilities,
 }: {
@@ -699,6 +732,7 @@ export function ConnectionCard({
   installAvailable?: boolean | undefined;
   mixedProvidersEnabled?: boolean;
   connections?: GitConnection[];
+  registryProjects?: TenantProject[] | undefined;
   actions: Actions;
   capabilities?: GitCapabilities | null | undefined;
 }) {
@@ -759,6 +793,7 @@ export function ConnectionCard({
           <RepositoryForm
             provider={connection.provider}
             mixed={connection.work_item_connection_id != null}
+            registryProjects={registryProjects}
             busy={busy}
             idPrefix={`add-${String(connection.id)}`}
             submitLabel="Add repository"
@@ -1114,6 +1149,7 @@ export default function GitConnectionsPanel({
   reloadSignal: number;
 }) {
   const [data, setData] = useState<GitConnections | null>(null);
+  const [projects, setProjects] = useState<TenantProject[]>([]);
   // Static per deployment, so it is fetched once and never with the poll.
   const [capabilities, setCapabilities] = useState<GitCapabilities | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -1124,17 +1160,19 @@ export default function GitConnectionsPanel({
 
   const reload = useCallback(async () => {
     if (!tenant) return;
-    const next = await fetchGitConnections(tenant);
+    const [next, catalog] = await Promise.all([fetchGitConnections(tenant), fetchProjects(tenant)]);
     setData(next);
+    setProjects(catalog);
   }, [tenant]);
 
   useEffect(() => {
     if (!tenant) return;
     let alive = true;
-    fetchGitConnections(tenant)
-      .then((next) => {
+    Promise.all([fetchGitConnections(tenant), fetchProjects(tenant)])
+      .then(([next, catalog]) => {
         if (!alive) return;
         setData(next);
+        setProjects(catalog);
         setErr(null);
       })
       .catch((e: unknown) => {
@@ -1195,6 +1233,9 @@ export default function GitConnectionsPanel({
   }
 
   const connections = data?.connections ?? [];
+  const registryProjects = projects.some((project) => project.registry !== undefined)
+    ? projects.filter((project) => project.registry && !project.archived)
+    : undefined;
   const actions: Actions = {
     updateConnection: (id, body) => {
       run(() => updateGitConnection(tenant, id, body));
@@ -1273,6 +1314,13 @@ export default function GitConnectionsPanel({
 
       {err && <div className="banner banner--error">{err}</div>}
 
+      {registryProjects?.flatMap((project) => project.repository_issues?.map(({ path, provider, reason }) => (
+        <p className="set-hint" key={`${project.id}:${provider}:${path}:${reason}`}>
+          {project.name} — {path}: {repositoryReason(reason)}
+        </p>
+      )) ?? []
+      )}
+
       <div className="set-grid">
         {connections.map((connection) => (
           <ConnectionCard
@@ -1283,6 +1331,7 @@ export default function GitConnectionsPanel({
             installAvailable={data?.install_available[connection.provider] ?? false}
             mixedProvidersEnabled={data?.mixed_providers_enabled ?? false}
             connections={connections}
+            registryProjects={registryProjects}
             actions={actions}
             capabilities={capabilities}
           />

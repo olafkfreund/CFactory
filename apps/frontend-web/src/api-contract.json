@@ -43,6 +43,9 @@
     "/api/cards/{card_key}/actions/code": [
       "post"
     ],
+    "/api/cards/{card_key}/actions/issue-state": [
+      "post"
+    ],
     "/api/cards/{card_key}/actions/plan": [
       "post"
     ],
@@ -116,6 +119,9 @@
       "get"
     ],
     "/api/tasks/{correlation_key}/worker-progress": [
+      "get"
+    ],
+    "/api/tenants/{tenant}/cards/issue-state-pending": [
       "get"
     ],
     "/api/tenants/{tenant}/git-capabilities": [

@@ -6,10 +6,20 @@ import re
 import unicodedata
 from datetime import UTC, datetime
 from math import trunc
-from typing import Any
+from typing import Any, TypedDict
 
-from . import git_config_ops
+from .access import TENANT_ACCESS, CardAccess
 from .cards import CardStore
+from .config import Settings
+from .git_connections import repository_view
+from .reconcile import (
+    ConnectionIndex,
+    RepositoryIndex,
+    connection_index,
+    match_repository,
+    repository_index,
+)
+from .registry import RegistryProject, registry_projects
 
 
 def slugify(name: str, fallback: str = "") -> str:
@@ -118,14 +128,100 @@ def find_project(projects: list[dict[str, Any]], ref: str) -> dict[str, Any] | N
     return matches[0] if len(matches) == 1 else None
 
 
-def list_projects(store: CardStore) -> list[dict[str, Any]]:
-    projects = derive_projects(git_config_ops.list_git_repositories(store)["repositories"])
+class _ProjectRepository(TypedDict):
+    repository_id: int
+    path: str
+    provider: str
+    primary: bool
+
+
+def _registry_project_view(
+    project: RegistryProject,
+    hosts: ConnectionIndex,
+    rows: RepositoryIndex,
+) -> dict[str, Any]:
+    repositories: list[_ProjectRepository] = []
+    issues = []
+    for repo in project.repositories:
+        match = match_repository(repo, hosts)
+        row = None if isinstance(match, str) else rows.get(match)
+        if row is not None and row.aifactory_project_id == project.id:
+            repositories.append(
+                {
+                    "repository_id": row.id,
+                    "path": row.project,
+                    "provider": repo.provider,
+                    "primary": repo.primary,
+                }
+            )
+        elif not project.archived:
+            if isinstance(match, str):
+                reason = match
+            elif row is None:
+                reason = "ambiguous" if match in rows else "not_linked"
+            else:
+                reason = "conflict"
+            issues.append({"path": repo.namespace, "provider": repo.provider, "reason": reason})
+    return {
+        "id": project.id,
+        "slug": project.slug,
+        "name": project.name,
+        "created_at": "",
+        "archived": project.archived,
+        "registry": True,
+        "connect_required": any(
+            issue["reason"] in {"connect_required", "unsupported_mount_prefix", "ambiguous"}
+            for issue in issues
+        ),
+        "repositories": repositories,
+        "repository_issues": issues,
+        "repository_ids": sorted({repo["repository_id"] for repo in repositories}),
+        "repo_paths": sorted(
+            {repo["path"] for repo in repositories}, key=lambda p: (p.casefold(), p)
+        ),
+    }
+
+
+def list_projects(
+    store: CardStore, access: CardAccess = TENANT_ACCESS, *, settings: Settings | None = None
+) -> list[dict[str, Any]]:
+    bound = settings is not None and settings.registry_binding(store.tenant) is not None
+    snapshot = (
+        registry_projects(settings, store.tenant, reconcile=store.apply_registry)
+        if bound and settings
+        else []
+    )
+    repositories = store.repositories()
+    registry_ids = {project.id for project in snapshot}
+    manual = [
+        repository_view(row).model_dump(mode="json")
+        for row in repositories
+        if row.aifactory_project_id not in registry_ids
+        and access.project_visible(row.aifactory_project_id)
+    ]
+    projects = derive_projects(manual)
+    if bound:
+        for project in projects:
+            project["registry"] = False
+        hosts = connection_index(store.connections())
+        rows = repository_index(repositories)
+        projects.extend(
+            _registry_project_view(project, hosts, rows)
+            for project in snapshot
+            if access.project_visible(project.id)
+        )
     slugs = project_slugs(projects)
     return [{**project, "slug": slugs[project["id"]]} for project in projects]
 
 
-def resolve_project(store: CardStore, ref: str) -> dict[str, Any]:
-    matches = matching_projects(list_projects(store), ref)
+def resolve_project(
+    store: CardStore,
+    ref: str,
+    access: CardAccess = TENANT_ACCESS,
+    *,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    matches = matching_projects(list_projects(store, access, settings=settings), ref)
     return (
         {"project": matches[0]}
         if len(matches) == 1

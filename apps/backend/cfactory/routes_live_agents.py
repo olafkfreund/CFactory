@@ -55,7 +55,7 @@ async def get_live_agents(
     }
 
 
-@router.websocket("/api/live-agents/{correlation_key}/ws")
+@router.websocket("/api/live-agents/{correlation_key:path}/ws")
 async def live_agent_ws(
     websocket: WebSocket,
     correlation_key: str,

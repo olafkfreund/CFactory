@@ -33,18 +33,19 @@ from __future__ import annotations
 import hashlib
 import hmac
 from collections.abc import Iterable
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from typing import Any
 
 from pydantic import BaseModel
-from sqlalchemy import Boolean, DateTime, Integer, String, event, select, text
+from sqlalchemy import JSON, Boolean, DateTime, Integer, String, event, inspect, select, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 
 from .auth import KEY_SHAPED, get_keystore, key_actor
 from .config import get_settings
-from .db import Base, make_engine
+from .db import Base, add_column_ddl, make_engine
 from .models import as_utc
 
 
@@ -144,6 +145,11 @@ def compute_entry_hash(secret: str, values: dict[str, object], prev_hash: str | 
     return hmac.new(secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def _relay_hash(secret: str, entry_hash: str, status_code: int, ok: bool) -> str:
+    message = f"stop-relay:{entry_hash}:{status_code}:{int(ok)}"
+    return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
+
+
 # Advisory-lock key for the audit chain on PostgreSQL. Arbitrary but fixed:
 # every appender must ask for the same key or the lock excludes nobody.
 _CHAIN_LOCK_KEY = 0x0C_FA_C7_06
@@ -212,6 +218,8 @@ class AuditEntry(Base):
     # Tamper-evidence chain (#21). prev_hash is None for the genesis entry.
     prev_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     entry_hash: Mapped[str] = mapped_column(String(64))
+    # The signed result can arrive after other entries have chained to this reservation.
+    relay_result: Mapped[list[Any] | None] = mapped_column(JSON(none_as_null=True))
 
     def _hashed_values(self) -> dict[str, object]:
         """The chained fields, taken RAW off the row.
@@ -224,7 +232,20 @@ class AuditEntry(Base):
         """
         return {name: getattr(self, name) for name in _CANONICAL_FIELDS}
 
-    def to_model(self) -> AuditEntryModel:
+    def _verified_relay(self, secret: str) -> tuple[int, bool] | None:
+        result = self.relay_result
+        if not isinstance(result, list) or len(result) != 3:  # noqa: PLR2004 — signed tuple
+            return None
+        status_code, ok, signature = result
+        if type(status_code) is not int or type(ok) is not bool or not isinstance(signature, str):
+            return None
+        expected = _relay_hash(secret, self.entry_hash, status_code, ok)
+        if not hmac.compare_digest(signature.encode(), expected.encode()):
+            return None
+        return status_code, ok
+
+    def to_model(self, secret: str) -> AuditEntryModel:
+        status_code, ok = self._verified_relay(secret) or (self.status_code, self.ok)
         return AuditEntryModel(
             id=self.id,
             # Labelled UTC on the way out only (#258). The stored value is
@@ -235,8 +256,8 @@ class AuditEntry(Base):
             correlation_key=self.correlation_key,
             target_service=self.target_service,
             endpoint=self.endpoint,
-            status_code=self.status_code,
-            ok=self.ok,
+            status_code=status_code,
+            ok=ok,
             prev_hash=self.prev_hash,
             entry_hash=self.entry_hash,
         )
@@ -408,6 +429,12 @@ class AuditStore:
         self._report: ChainReport | None = None
         if create:
             Base.metadata.create_all(self._engine)
+            # Older databases adopted at head never ran the column migration.
+            with self._engine.begin() as conn:
+                columns = inspect(conn).get_columns(AuditEntry.__tablename__)
+                if not any(column["name"] == "relay_result" for column in columns):
+                    ddl = add_column_ddl(AuditEntry, "relay_result", "", conn.dialect)
+                    conn.execute(text(f"ALTER TABLE audit_entries ADD COLUMN {ddl}"))
 
     def record(  # noqa: PLR0913 — one keyword-only argument per audit-row column
         self,
@@ -419,15 +446,17 @@ class AuditStore:
         endpoint: str,
         status_code: int,
         ok: bool,
+        session: Session | None = None,
     ) -> AuditEntryModel:
         """Append a new audit entry, chaining its hash to the previous entry.
 
         The tail read and the insert are one critical section (:func:`_lock_chain`);
         without that, concurrent appends fork the chain (#306).
+        A supplied session must already hold SQLite's write lock.
         """
-        with self._session.begin() as session:
-            _lock_chain(session)
-            prev_hash = session.scalars(
+        with self._session.begin() if session is None else nullcontext(session) as active:
+            _lock_chain(active)
+            prev_hash = active.scalars(
                 select(AuditEntry.entry_hash).order_by(AuditEntry.id.desc()).limit(1)
             ).first()
             row = AuditEntry(
@@ -442,9 +471,22 @@ class AuditStore:
                 prev_hash=prev_hash,
             )
             row.entry_hash = compute_entry_hash(self._secret, row._hashed_values(), prev_hash)
-            session.add(row)
-            session.flush()
-            return row.to_model()
+            active.add(row)
+            active.flush()
+            return row.to_model(self._secret)
+
+    def finish_stop(self, entry_id: int, *, status_code: int, ok: bool) -> None:
+        """Sign the relay result without changing the reservation's chain link."""
+        with self._session.begin() as session:
+            row = session.get(AuditEntry, entry_id, with_for_update=True)
+            if row is None or row.kind != "stop_card_stage" or row.ok or row.status_code != 0:
+                raise ValueError("Missing pending stop audit entry")
+            if row.relay_result is None:
+                row.relay_result = [
+                    status_code,
+                    ok,
+                    _relay_hash(self._secret, row.entry_hash, status_code, ok),
+                ]
 
     def list(self, limit: int = 100, after_id: int | None = None) -> EntryModels:
         """Return entries after an ID oldest first, or the newest entries first."""
@@ -456,9 +498,9 @@ class AuditStore:
                     .order_by(AuditEntry.id.asc())
                     .limit(limit)
                 )
-                return [r.to_model() for r in rows]
+                return [r.to_model(self._secret) for r in rows]
             rows = session.scalars(select(AuditEntry).order_by(AuditEntry.id.desc()).limit(limit))
-            return [r.to_model() for r in rows]
+            return [r.to_model(self._secret) for r in rows]
 
     def check(self) -> ChainBreaks:
         """Recompute the chain and classify every anomaly found.
@@ -514,6 +556,10 @@ class AuditStore:
         for row in rows:
             recomputed = compute_entry_hash(self._secret, row._hashed_values(), row.prev_hash)
             anomaly = _classify(row, recomputed, expected_prev, by_hash, by_parent)
+            if row.relay_result is not None and row._verified_relay(self._secret) is None:
+                anomaly = ChainBreak(
+                    id=row.id, kind="mutated", detail="Invalid stop relay signature"
+                )
             if anomaly is not None:
                 found.append(anomaly)
             expected_prev = row.entry_hash

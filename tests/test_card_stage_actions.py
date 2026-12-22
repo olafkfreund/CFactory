@@ -29,6 +29,7 @@ from cfactory.auth import reset_keystore
 from cfactory.cards import CardStore
 from cfactory.config import Settings
 from cfactory.store import WorkItemStore
+from fastapi.testclient import TestClient
 
 from cards_harness import Upstream, build_client
 
@@ -62,7 +63,7 @@ def items(tmp_path):
 
 @pytest.fixture
 def audit(tmp_path):
-    return AuditStore(f"sqlite:///{tmp_path / 'audit.db'}", hmac_secret=_TEST_HMAC)
+    return AuditStore(f"sqlite:///{tmp_path / 'cards.db'}", hmac_secret=_TEST_HMAC)
 
 
 @pytest.fixture
@@ -723,6 +724,32 @@ def test_the_dispatch_time_repository_is_recorded(client, cards, upstream):
     assert cards.repository_id_for_card(cards.get(other)) == two
 
 
+def test_dispatch_keeps_the_repository_used_to_prepare_its_target(
+    client, cards, upstream, monkeypatch
+):
+    from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate  # noqa: PLC0415
+
+    connection = cards.create_connection(GitConnectionCreate(provider="github"))
+    first, second = (
+        cards.create_repository(
+            connection.id, GitRepositoryCreate(project=f"o/{name}", aifactory_project_id=name)
+        )
+        for name in ("first", "second")
+    )
+    key = _card(client)["card_key"]
+    prepare = card_intake.prepare_stage
+
+    def prepare_then_switch(*args, **kwargs):
+        action = prepare(*args, **kwargs)
+        cards.set_default_repository(second.id)
+        return action
+
+    monkeypatch.setattr(card_intake, "prepare_stage", prepare_then_switch)
+    assert act(client, key, "code").json()["stage"]["dispatched"] is True
+    assert upstream.payload_for(CODE_DOOR)["project_id"] == "first"
+    assert _entry(cards, key)["repository_id"] == first.id
+
+
 def test_stopping_a_running_plan_holds_the_rest_of_the_sequence(client, cards, upstream):
     key = _card(client, tier="hard")["card_key"]
     act(client, key, "run")
@@ -745,6 +772,22 @@ def test_stopping_a_running_plan_holds_the_rest_of_the_sequence(client, cards, u
     assert row.stage_runs["code"]["status"] == "queued"
     assert row.status == "blocked"
     assert upstream.paths == [PLAN_DOOR], "a stopped sequence must not advance"
+
+
+def test_an_unsent_stop_is_not_audited_as_succeeded(
+    client: TestClient, cards: CardStore, audit: AuditStore, upstream: Upstream
+) -> None:
+    """Nothing is sent to stop a plan session, so the trail must not say it worked (#640)."""
+    key = _card(client, tier="hard")["card_key"]
+    act(client, key, "run")
+    answer = stop(client, key, _entry(cards, key, "plan"), "plan")
+    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "upstream_stop_unsupported")
+    assert upstream.paths == [PLAN_DOOR]
+    assert _entry(cards, key, "plan")["status"] == "stopping"
+
+    (entry,) = (row for row in audit.list() if row.kind == "stop_card_stage")
+    assert (entry.status_code, entry.ok) == (0, False)
+    assert audit.verify() == []
 
 
 def test_a_late_completion_does_not_revive_a_stopped_stage(client, cards):
@@ -809,6 +852,44 @@ def test_stop_of_a_dispatched_run_relays_once_and_blocks_the_card(client, cards,
     assert row.status == "blocked"
     recorded = [e for e in audit.list() if e.kind == "stop_card_stage"]
     assert [e.target_service for e in recorded] == ["aifactory"]
+
+
+def test_stop_audit_is_committed_with_the_reservation_and_completed_in_place(
+    client, cards, audit, monkeypatch
+):
+    key, entry = _coded(client, cards)
+    relay = card_intake._relay_stop
+    record = audit.record
+    reserved = []
+
+    def fail_after_insert(**kwargs):
+        record(**kwargs)
+        raise RuntimeError("audit interrupted")
+
+    def check_before_relay(*args, **kwargs):
+        stored = _entry(cards, key)
+        assert stored["status"] == "stopping"
+        assert stored["revision"] == entry["revision"] + 1
+        (pending,) = (row for row in audit.list() if row.kind == "stop_card_stage")
+        assert (pending.status_code, pending.ok) == (0, False)
+        reserved.append(pending)
+        response = act(client, _card(client)["card_key"], "plan")
+        assert response.json()["stage"]["dispatched"] is True
+        return relay(*args, **kwargs)
+
+    monkeypatch.setattr(card_intake, "_relay_stop", check_before_relay)
+    with monkeypatch.context() as patch:
+        patch.setattr(audit, "record", fail_after_insert)
+        with pytest.raises(RuntimeError, match="audit interrupted"):
+            stop(client, key, entry)
+    assert _entry(cards, key) == entry
+    assert all(row.kind != "stop_card_stage" for row in audit.list())
+
+    assert stop(client, key, entry)["outcome"] == "stopped"
+    (completed,) = (row for row in audit.list() if row.kind == "stop_card_stage")
+    assert (completed.id, completed.entry_hash) == (reserved[0].id, reserved[0].entry_hash)
+    assert (completed.status_code, completed.ok) == (200, True)
+    assert audit.verify() == []
 
 
 @pytest.mark.parametrize(
@@ -917,6 +998,32 @@ def test_not_running_does_not_confirm_a_test_stop(client, cards, upstream):
     assert _entry(cards, key, "test")["status"] == "stopping"
 
 
+def test_a_stop_confirmed_by_not_running_is_audited_as_succeeded(
+    client: TestClient, cards: CardStore, audit: AuditStore, upstream: Upstream
+) -> None:
+    """The stage is stopped, so the trail says so and keeps the upstream's 404 (#643)."""
+    upstream.overrides[STOP_PATH] = (404, {"detail": "Task is not running"})
+    key, entry = _coded(client, cards)
+
+    assert stop(client, key, entry)["outcome"] == "stopped"
+
+    (recorded,) = (row for row in audit.list() if row.kind == "stop_card_stage")
+    assert (recorded.status_code, recorded.ok) == (404, True)
+    assert audit.verify() == []
+
+
+def test_an_unconfirmed_stop_is_audited_as_failed(
+    client: TestClient, cards: CardStore, audit: AuditStore, upstream: Upstream
+) -> None:
+    upstream.fail_at(STOP_PATH)
+    key, entry = _coded(client, cards)
+
+    assert stop(client, key, entry)["outcome"] == "stop_accepted"
+
+    (recorded,) = (row for row in audit.list() if row.kind == "stop_card_stage")
+    assert recorded.status_code >= 500 and recorded.ok is False
+
+
 def test_a_run_with_no_upstream_id_is_reserved_without_a_request(client, cards, upstream):
     upstream.overrides[CODE_DOOR] = (200, {"spec_id": "003-x", "correlation_key": "o/r#42"})
     key, entry = _coded(client, cards)
@@ -972,6 +1079,27 @@ def test_a_stopped_attempt_stays_readable_after_a_newer_one(client, cards, upstr
         == "run_not_found"
     )
     assert client.get(f"/api/cards/{key}/stages/nope/runs/x").status_code == 422
+
+
+def test_stop_returns_the_settled_attempt_after_a_newer_one_replaces_it(client, cards, monkeypatch):
+    key, entry = _coded(client, cards)
+    relay = card_intake._relay_stop
+
+    def relay_then_replace(*args, **kwargs):
+        result = relay(*args, **kwargs)
+        complete(client, "aifactory", "ev-stopped")
+        _relay_done(cards, key)
+        assert act(client, key, "code").json()["stage"]["dispatched"] is True
+        return result
+
+    monkeypatch.setattr(card_intake, "_relay_stop", relay_then_replace)
+    answer = stop(client, key, entry)
+    current = _entry(cards, key)
+    assert current["run_id"] != entry["run_id"]
+    historical = current["history"][0]
+    assert historical["run_id"] == entry["run_id"]
+    assert historical["status"] == "stopped"
+    assert (answer["outcome"], answer["revision"]) == ("stopped", historical["revision"])
 
 
 def test_mcp_stop_answers_exactly_as_rest_does(client, cards, upstream, audit):

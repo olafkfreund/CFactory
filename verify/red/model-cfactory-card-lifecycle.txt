@@ -1,0 +1,11 @@
+{
+  "id": "model-cfactory-card-lifecycle",
+  "command": [
+    "python3",
+    "-I",
+    "scripts/model_check_cfactory_card.py"
+  ],
+  "exit": 1,
+  "defect": "In a disposable copy, replace the missing-build guard in card_intake.refuse_reason with `if False and stage is Stage.TEST:` so a test stage is admitted with no completed, correlated build.",
+  "output": "{\"engine_commit\":\"c18105585ecaf0064d3632082cf9fbb6ea41aa0a\",\"python\":\"3.13.13\",\"dependencies\":{\"pydantic\":\"2.14.4\",\"pydantic-settings\":\"2.16.4\",\"httpx\":\"0.29.0\",\"sqlalchemy\":\"2.1.10\"},\"fairness\":\"Each dispatched stage eventually receives a success, failure or stuck event (weak fairness per stage); nothing is assumed about when a queued stage is dispatched.\",\"states\":15,\"attempts\":3,\"exhaustive\":false,\"progress\":\"undecided\",\"failure\":\"acceptance: probe\",\"limit\":null,\"prefix\":[{\"before\":[true,true,false,[\"queued\",\"queued\",\"queued\"],[null,null,null]],\"action\":\"probe\",\"parameter\":\"test\",\"after\":[true,true,false,[\"queued\",\"queued\",\"queued\"],[null,null,null]],\"group\":null}],\"cycle\":[],\"version\":1,\"model\":\"cfactory-card-lifecycle\",\"limits\":{\"states\":20000,\"transitions\":250000,\"depth\":64,\"seconds\":30},\"assurance\":\"bounded\"}\n"
+}

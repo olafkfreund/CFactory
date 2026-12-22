@@ -133,6 +133,16 @@ def test_proxy_streams_pane_bytes_and_drops_control_frame(monkeypatch):
     assert seen["additional_headers"] == {"Authorization": "Bearer own"}
 
 
+def test_proxy_accepts_slash_key():
+    # Issue-intake keys look like owner/repo#n (#603); "#" must stay encoded in the URL.
+    adapter = _ai(tasks=[
+        {"id": "spec-001", "status": "coding", "correlation_key": "o/r#5"},
+    ])
+    client = _client(adapter, [CONNECTED, PANE])
+    with client.websocket_connect("/api/live-agents/o%2Fr%235/ws") as ws:
+        assert ws.receive_bytes() == PANE
+
+
 def test_proxy_closes_cleanly_on_unknown_key():
     adapter = _ai(tasks=[
         {"id": "spec-001", "status": "coding", "correlation_key": "7"},

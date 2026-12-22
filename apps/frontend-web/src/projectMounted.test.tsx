@@ -2,8 +2,8 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CardSchema, GitConnectionsSchema, WorkItemSchema } from "./api";
-import type { Card, GitConnections, WorkItem } from "./api";
+import { CardSchema, GitConnectionsSchema, TenantProjectSchema, WorkItemSchema } from "./api";
+import type { Card, GitConnections, TenantProject, WorkItem } from "./api";
 import { useDashboard } from "./useDashboard";
 import ProjectBreadcrumb from "./ProjectBreadcrumb";
 import PortalSwitcher from "./PortalSwitcher";
@@ -11,13 +11,21 @@ import BacklogView from "./BacklogView";
 import PlanningBoard from "./PlanningBoard";
 import CommandPalette from "./CommandPalette";
 import App from "./App";
+import GitConnectionsPanel from "./GitConnectionsPanel";
+import { catalogProjects } from "./projectRoute";
 
 const api = vi.hoisted(() => ({
   fetchWorkItems: vi.fn(),
   fetchCards: vi.fn(),
+  fetchPendingIssueStates: vi.fn(),
+  confirmIssueState: vi.fn(),
   patchCard: vi.fn(),
   fetchSettings: vi.fn(),
   fetchGitConnections: vi.fn(),
+  fetchGitCapabilities: vi.fn(),
+  fetchProjects: vi.fn(),
+  resolveProject: vi.fn(),
+  updateGitRepository: vi.fn(),
   fetchProgress: vi.fn(),
   fetchHealth: vi.fn(),
   fetchCardSyncState: vi.fn(),
@@ -32,7 +40,23 @@ vi.mock("./api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./api")>()),
   ...api,
 }));
-vi.mock("./LiveAgents", () => ({ default: ({ onOpenConsole }: { onOpenConsole?: (agent: unknown) => void }) => <button onClick={() => onOpenConsole?.({ correlation_key: "alpha-task", ws_path: "/console", title: "Alpha agent", phase: null })}>Live agent console</button>, AgentTerminal: () => null }));
+vi.mock("./LiveAgents", () => ({
+  default: ({ onOpenConsole }: { onOpenConsole?: (agent: unknown) => void }) => (
+    <button
+      onClick={() =>
+        onOpenConsole?.({
+          correlation_key: "alpha-task",
+          ws_path: "/console",
+          title: "Alpha agent",
+          phase: null,
+        })
+      }
+    >
+      Live agent console
+    </button>
+  ),
+  AgentTerminal: () => null,
+}));
 
 const connections: GitConnections = GitConnectionsSchema.parse({
   default_repository_id: 1,
@@ -61,6 +85,34 @@ const connections: GitConnections = GitConnectionsSchema.parse({
         },
       ],
     },
+  ],
+});
+const projects = ([
+  ["alpha", "Server Alpha"],
+  ["beta", "Server Beta"],
+] as const).map(([id, name], index) =>
+  TenantProjectSchema.parse({
+    id,
+    slug: id,
+    name,
+    created_at: "",
+    repository_ids: [index + 1],
+    repo_paths: [`acme/${id}`],
+  }),
+);
+const unconnected = TenantProjectSchema.parse({
+  id: "registry-id",
+  slug: "registry-only",
+  name: "Registry Only",
+  created_at: "",
+  repository_ids: [],
+  repo_paths: [],
+  registry: true,
+  connect_required: true,
+  repositories: [],
+  repository_issues: [
+    { path: "mount/acme/widgets", provider: "gitlab", reason: "unsupported_mount_prefix" },
+    { path: "acme/missing", provider: "github", reason: "connect_required" },
   ],
 });
 const card = (key: string, repo: number): Card =>
@@ -118,8 +170,13 @@ beforeEach(() => {
     Event: dom.window.Event,
     HTMLElement: dom.window.HTMLElement,
     IS_REACT_ACT_ENVIRONMENT: true,
-    requestAnimationFrame: (callback: FrameRequestCallback) => dom.window.setTimeout(() => { callback(performance.now()); }, 0),
-    cancelAnimationFrame: (id: number) => { dom.window.clearTimeout(id); },
+    requestAnimationFrame: (callback: FrameRequestCallback) =>
+      dom.window.setTimeout(() => {
+        callback(performance.now());
+      }, 0),
+    cancelAnimationFrame: (id: number) => {
+      dom.window.clearTimeout(id);
+    },
   });
   dom.window.HTMLElement.prototype.scrollIntoView = () => undefined;
   Object.assign(dom.window.HTMLElement.prototype, {
@@ -134,9 +191,25 @@ beforeEach(() => {
     work("beta-task", "acme/beta"),
   ]);
   api.fetchCards.mockResolvedValue([card("alpha-task", 1), card("beta-task", 2)]);
-  api.patchCard.mockImplementation((key: string, patch: object) => Promise.resolve({ ...card(key, 1), ...patch }));
+  api.fetchPendingIssueStates.mockResolvedValue([]);
+  api.patchCard.mockImplementation((key: string, patch: object) =>
+    Promise.resolve({ ...card(key, 1), ...patch }),
+  );
   api.fetchSettings.mockResolvedValue({ tenant: "default" });
   api.fetchGitConnections.mockResolvedValue(connections);
+  api.fetchGitCapabilities.mockResolvedValue({ capabilities: [] });
+  api.fetchProjects.mockResolvedValue(projects);
+  api.resolveProject.mockImplementation((_tenant: string, ref: string) => {
+    const lower = ref.toLowerCase();
+    const match = projects.find(
+      (p) =>
+        p.slug.toLowerCase() === lower ||
+        p.id.toLowerCase() === lower ||
+        p.repo_paths.some((r) => r.replace("/", "-").toLowerCase() === lower),
+    );
+    return Promise.resolve(match ? { project: match } : { error: "unknown" as const });
+  });
+  api.updateGitRepository.mockResolvedValue(undefined);
   api.fetchProgress.mockResolvedValue([]);
   api.fetchHealth.mockResolvedValue({ upstreams: {} });
   api.fetchCardSyncState.mockResolvedValue({
@@ -185,6 +258,7 @@ function RouteProbe() {
       <span data-testid="path">
         {d.projectRef ?? "all"}:{d.view}
       </span>
+      <span data-testid="active-name">{d.activeProject?.name ?? "none"}</span>
       <span data-testid="items">{d.items.map((item) => item.correlation_key).join(",")}</span>
       <span data-testid="pins">{d.pins.map((pin) => pin.key).join(",")}</span>
       <span data-testid="toasts">{d.toasts.map((toast) => toast.ev.key).join(",")}</span>
@@ -202,6 +276,26 @@ function RouteProbe() {
 }
 
 describe("mounted project routes", () => {
+  it.each(["unavailable", "pending"] as const)(
+    "installs the catalog and resolves a scoped route with Git connections %s",
+    async (status) => {
+      if (status === "unavailable") {
+        api.fetchGitConnections.mockRejectedValue(new Error("connections unavailable"));
+      } else {
+        api.fetchGitConnections.mockReturnValue(new Promise<GitConnections>(() => {}));
+      }
+      dom.window.history.replaceState({}, "", "/p/alpha/backlog");
+      await mount(<App />);
+      expect(api.resolveProject).toHaveBeenCalledWith("default", "alpha");
+      await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("New card"))));
+      expect(host.querySelector<HTMLSelectElement>(".card-form select")?.value).toBe("alpha");
+      await click(must(host.querySelector(".f-project-switcher__trigger")));
+      expect(
+        [...host.querySelectorAll('[role="option"]')].map((option) => option.textContent),
+      ).toContain("Server Beta");
+    },
+  );
+
   it("loads each project's cards and follows popstate back and forward", async () => {
     dom.window.history.replaceState({}, "", "/p/alpha/planning");
     await mount(<RouteProbe />);
@@ -272,8 +366,7 @@ describe("mounted project routes", () => {
   });
 
   it("exposes project fetch failure and retries", async () => {
-    api.fetchGitConnections.mockRejectedValueOnce(new Error("connection unavailable"));
-    api.refresh.mockRejectedValueOnce(new Error("refresh unavailable"));
+    api.fetchProjects.mockRejectedValueOnce(new Error("catalog unavailable"));
     dom.window.history.replaceState({}, "", "/p/alpha");
     await mount(<App />);
     expect(host.textContent).toContain("Could not load projects");
@@ -286,35 +379,30 @@ describe("mounted project routes", () => {
     expect(host.querySelector('a[href*="/p/"]')).not.toBeNull();
   });
 
+  it("removes project choices when a catalog reload fails after success", async () => {
+    dom.window.history.replaceState({}, "", "/p/alpha");
+    await mount(<App />);
+    const trigger = must(host.querySelector(".f-project-switcher__trigger"));
+    await click(trigger);
+    expect(host.querySelectorAll('[role="option"]')).toHaveLength(2);
+    await click(trigger);
+
+    api.fetchProjects.mockRejectedValueOnce(new Error("catalog unavailable"));
+    await click(must(host.querySelector('button[aria-label="Refresh"]')));
+    expect(host.textContent).toContain("Could not load projects");
+    await click(trigger);
+    expect(host.querySelectorAll('[role="option"]')).toHaveLength(0);
+    expect(host.textContent).not.toContain("Server Beta");
+  });
+
   it("offers project choices for an ambiguous alias without linking it to siblings", async () => {
-    api.fetchGitConnections.mockResolvedValueOnce(
-      GitConnectionsSchema.parse({
-        ...connections,
-        connections: [
-          {
-            ...connections.connections[0],
-            repositories: [
-              {
-                id: 1,
-                connection_id: 1,
-                tenant_id: "default",
-                project: "acme/shared",
-                aifactory_project_id: "alpha",
-              },
-              {
-                id: 2,
-                connection_id: 1,
-                tenant_id: "default",
-                project: "acme/shared",
-                aifactory_project_id: "beta",
-              },
-            ],
-          },
-        ],
-      }),
+    api.fetchProjects.mockResolvedValueOnce(
+      projects.map((project) => ({ ...project, repo_paths: ["acme/shared"] })),
     );
+    api.resolveProject.mockResolvedValueOnce({ error: "ambiguous" });
     dom.window.history.replaceState({}, "", "/p/acme-shared");
     await mount(<App />);
+    expect(api.resolveProject).toHaveBeenCalledWith("default", "acme-shared");
     expect(host.textContent).toContain("Choose a project");
     expect(host.querySelectorAll(".mc-panel button")).toHaveLength(3);
     expect(host.querySelector('a[href*="/p/"]')).toBeNull();
@@ -327,6 +415,222 @@ describe("mounted project routes", () => {
     );
     expect(dom.window.location.pathname).toBe("/");
   });
+
+  it("resolves /p/<ref> through the server for slug, id and alias routes and uses the returned project", async () => {
+    const customProject: TenantProject = {
+      id: "alpha-id",
+      name: "Resolver Only Name",
+      slug: "server-only-slug",
+      repository_ids: [1],
+      repo_paths: ["acme/alpha"],
+      created_at: "",
+    };
+    api.resolveProject.mockResolvedValue({ project: customProject });
+
+    dom.window.history.replaceState({}, "", "/p/alpha/planning");
+    await mount(<RouteProbe />);
+    expect(api.resolveProject).toHaveBeenCalledWith("default", "alpha");
+    expect(dom.window.location.pathname).toBe("/p/server-only-slug/planning");
+    expect(host.querySelector('[data-testid="active-name"]')?.textContent).toBe(
+      "Resolver Only Name",
+    );
+    expect(host.querySelector('[data-testid="items"]')?.textContent).toBe("alpha-task");
+
+    dom.window.history.pushState({}, "", "/p/alpha-id/planning");
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+      await Promise.resolve();
+    });
+    expect(api.resolveProject).toHaveBeenCalledWith("default", "alpha-id");
+    expect(dom.window.location.pathname).toBe("/p/server-only-slug/planning");
+    expect(host.querySelector('[data-testid="active-name"]')?.textContent).toBe(
+      "Resolver Only Name",
+    );
+
+    dom.window.history.pushState({}, "", "/p/acme-alpha/planning");
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+      await Promise.resolve();
+    });
+    expect(api.resolveProject).toHaveBeenCalledWith("default", "acme-alpha");
+    expect(dom.window.location.pathname).toBe("/p/server-only-slug/planning");
+    expect(host.querySelector('[data-testid="active-name"]')?.textContent).toBe(
+      "Resolver Only Name",
+    );
+  });
+
+  it("asks the server again when returning to a project after the fleet view", async () => {
+    dom.window.history.replaceState({}, "", "/p/alpha/planning");
+    await mount(<RouteProbe />);
+    const first = api.resolveProject.mock.calls.length;
+    expect(first).toBeGreaterThan(0);
+    for (const path of ["/planning", "/p/alpha/planning"]) {
+      dom.window.history.pushState({}, "", path);
+      await act(async () => {
+        dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+        await Promise.resolve();
+      });
+    }
+    expect(api.resolveProject.mock.calls.length).toBeGreaterThan(first);
+    expect(api.resolveProject).toHaveBeenLastCalledWith("default", "alpha");
+  });
+
+  it("ignores a deferred resolve response that arrives after a route change", async () => {
+    let resolveAlpha!: (value: { project: TenantProject }) => void;
+    api.resolveProject.mockImplementation((_tenant: string, ref: string) => {
+      if (ref === "alpha") {
+        return new Promise<{ project: TenantProject }>((resolve) => {
+          resolveAlpha = resolve;
+        });
+      }
+      return Promise.resolve({ project: must(projects[1]) });
+    });
+
+    dom.window.history.replaceState({}, "", "/p/alpha/planning");
+    await mount(<RouteProbe />);
+    expect(host.querySelector('[data-testid="active-name"]')?.textContent).toBe("none");
+
+    dom.window.history.pushState({}, "", "/p/beta/planning");
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="active-name"]')?.textContent).toBe("Server Beta");
+    expect(host.querySelector('[data-testid="items"]')?.textContent).toBe("beta-task");
+
+    await act(async () => {
+      resolveAlpha({ project: must(projects[0]) });
+      await Promise.resolve();
+    });
+    expect(dom.window.location.pathname).toBe("/p/beta/planning");
+    expect(host.querySelector('[data-testid="active-name"]')?.textContent).toBe("Server Beta");
+    expect(host.querySelector('[data-testid="items"]')?.textContent).toBe("beta-task");
+  });
+
+  it("does not block another project route after a resolve error on one ref", async () => {
+    api.resolveProject.mockImplementation((_tenant: string, ref: string) => {
+      if (ref === "broken-ref") {
+        return Promise.reject(new Error("resolve explosion"));
+      }
+      return Promise.resolve({ project: must(projects[1]) });
+    });
+
+    dom.window.history.replaceState({}, "", "/p/broken-ref");
+    await mount(<App />);
+    expect(host.textContent).toContain("Could not load projects");
+    expect(host.textContent).toContain("resolve explosion");
+
+    dom.window.history.pushState({}, "", "/p/beta/settings");
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+      await Promise.resolve();
+    });
+    expect(host.textContent).not.toContain("Could not load projects");
+    expect(host.textContent).toContain("Project Settings");
+    expect(host.textContent).toContain("Server Beta");
+  });
+
+  it("keeps only the newest response when catalog loads overlap", async () => {
+    let resolveFirst!: (value: TenantProject[]) => void;
+    let callCount = 0;
+    api.fetchProjects.mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<TenantProject[]>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve([
+        {
+          id: "fresh-id",
+          name: "Fresh Catalog Project",
+          slug: "fresh",
+          repository_ids: [1],
+          repo_paths: ["acme/alpha"],
+          created_at: "",
+        },
+      ]);
+    });
+
+    function CatalogProbe() {
+      const d = useDashboard();
+      return (
+        <div>
+          <span data-testid="catalog">{d.projects.map((p) => p.name).join(",")}</span>
+          <button
+            onClick={() => {
+              void d.retryProjects();
+            }}
+          >
+            Reload catalog
+          </button>
+        </div>
+      );
+    }
+
+    await mount(<CatalogProbe />);
+    await click(must(host.querySelector("button")));
+    expect(host.querySelector('[data-testid="catalog"]')?.textContent).toBe(
+      "Fresh Catalog Project",
+    );
+
+    await act(async () => {
+      resolveFirst([
+        {
+          id: "stale-id",
+          name: "Stale Catalog Project",
+          slug: "stale",
+          repository_ids: [1],
+          repo_paths: ["acme/alpha"],
+          created_at: "",
+        },
+      ]);
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="catalog"]')?.textContent).toBe(
+      "Fresh Catalog Project",
+    );
+  });
+
+  it("links Meet to <meet url>/p/<slug> for a grouped project and plain Meet URL for a repo: project", async () => {
+    const repoProject: TenantProject = {
+      id: "repo:3",
+      name: "acme/free",
+      slug: "acme-free",
+      repository_ids: [3],
+      repo_paths: ["acme/free"],
+      created_at: "",
+    };
+    const allProjects = [...projects, repoProject];
+    api.fetchProjects.mockResolvedValue(allProjects);
+    api.resolveProject.mockImplementation((_tenant: string, ref: string) => {
+      const match = allProjects.find((p) => p.slug === ref || p.id === ref);
+      return Promise.resolve(match ? { project: match } : { error: "unknown" as const });
+    });
+    dom.window.history.replaceState({}, "", "/p/alpha/settings");
+    await mount(<App />);
+    expect(host.textContent).toContain("Server Alpha");
+    const groupedMeet = must(
+      [...host.querySelectorAll<HTMLAnchorElement>(".f-portal-switcher__item")].find((el) =>
+        el.textContent.includes("Meet"),
+      ),
+    );
+    expect(groupedMeet.getAttribute("href")).toBe("https://rfactory.freundcloud.org.uk/p/alpha");
+
+    dom.window.history.pushState({}, "", "/p/acme-free/settings");
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("Project Settings");
+    expect(host.textContent).toContain("acme/free");
+    const repoMeet = must(
+      [...host.querySelectorAll<HTMLAnchorElement>(".f-portal-switcher__item")].find((el) =>
+        el.textContent.includes("Meet"),
+      ),
+    );
+    expect(repoMeet.getAttribute("href")).toBe("https://rfactory.freundcloud.org.uk");
+  });
 });
 
 describe("mounted project controls", () => {
@@ -336,29 +640,60 @@ describe("mounted project controls", () => {
     await click(trigger);
     const input = must(host.querySelector(".f-project-switcher__input"));
     await act(async () => {
-      input.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+      input.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+      );
       input.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
       await Promise.resolve();
     });
     expect(dom.window.location.pathname).toMatch(/^\/p\//);
     await click(must(host.querySelector(".f-project-switcher__trigger")));
-    await click(must([...host.querySelectorAll(".f-project-switcher__action")].find((button) => button.textContent === "All projects")));
+    await click(
+      must(
+        [...host.querySelectorAll(".f-project-switcher__action")].find(
+          (button) => button.textContent === "All projects",
+        ),
+      ),
+    );
     expect(dom.window.location.pathname).toBe("/");
   });
 
   it("opens navigation by Ctrl+1 through Ctrl+9, search by Ctrl+K, and fleet settings", async () => {
-    api.fetchSettings.mockResolvedValue({ tenant: "default", provider: "claude", model: "claude-opus-5-5", providers: ["claude"] });
+    api.fetchSettings.mockResolvedValue({
+      tenant: "default",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      providers: ["claude"],
+    });
     await mount(<App />);
-    const paths = ["/", "/needs", "/backlog", "/planning", "/pipeline", "/running", "/tokens", "/audit", "/services"];
+    const paths = [
+      "/",
+      "/needs",
+      "/backlog",
+      "/planning",
+      "/pipeline",
+      "/running",
+      "/tokens",
+      "/audit",
+      "/services",
+    ];
     for (let index = 1; index <= 9; index++) {
       await act(async () => {
-        dom.window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: String(index), ctrlKey: true, bubbles: true }));
+        dom.window.dispatchEvent(
+          new dom.window.KeyboardEvent("keydown", {
+            key: String(index),
+            ctrlKey: true,
+            bubbles: true,
+          }),
+        );
         await Promise.resolve();
       });
       expect(dom.window.location.pathname).toBe(paths[index - 1]);
     }
     await act(async () => {
-      dom.window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+      dom.window.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }),
+      );
       await Promise.resolve();
     });
     expect(host.querySelector('[role="dialog"]')).not.toBeNull();
@@ -367,7 +702,10 @@ describe("mounted project controls", () => {
   });
 
   it("toggles strip stages and clears stage and failure filters together", async () => {
-    api.fetchWorkItems.mockResolvedValue([work("failed-plan", "acme/alpha", "failed"), work("queued-plan", "acme/alpha", "queued")]);
+    api.fetchWorkItems.mockResolvedValue([
+      work("failed-plan", "acme/alpha", "failed"),
+      work("queued-plan", "acme/alpha", "queued"),
+    ]);
     await mount(<App />);
     await click(must(host.querySelector(".f-strip__fail")));
     expect(host.querySelector(".rt-chip--failed.active")).not.toBeNull();
@@ -381,25 +719,54 @@ describe("mounted project controls", () => {
   });
 
   it("clears a failed chip when the palette selects Code", async () => {
-    api.fetchWorkItems.mockResolvedValue([work("failed-plan", "acme/alpha", "failed"), work("queued-plan", "acme/alpha", "queued")]);
+    api.fetchWorkItems.mockResolvedValue([
+      work("failed-plan", "acme/alpha", "failed"),
+      work("queued-plan", "acme/alpha", "queued"),
+    ]);
     await mount(<App />);
     await click(must(host.querySelector(".f-strip__fail")));
     expect(host.querySelector(".rt-chip--failed.active")).not.toBeNull();
-    await click(must([...host.querySelectorAll("button.f-side__item")].find((button) => button.textContent === "Mission Control")));
+    await click(
+      must(
+        [...host.querySelectorAll("button.f-side__item")].find(
+          (button) => button.textContent === "Mission Control",
+        ),
+      ),
+    );
     await act(async () => {
-      dom.window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+      dom.window.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }),
+      );
       await Promise.resolve();
     });
-    await click(must([...host.querySelectorAll('[role="option"]')].find((row) => row.textContent.includes("Filter board · Code stage"))));
+    await click(
+      must(
+        [...host.querySelectorAll('[role="option"]')].find((row) =>
+          row.textContent.includes("Filter board · Code stage"),
+        ),
+      ),
+    );
     expect(dom.window.location.pathname).toBe("/pipeline");
     expect(host.querySelector(".rt-chip--failed.active")).toBeNull();
   });
 
   it("keeps a live console across views and closes it when project scope changes", async () => {
     await mount(<App />);
-    await click(must([...host.querySelectorAll("button")].find((button) => button.textContent === "Live agent console")));
+    await click(
+      must(
+        [...host.querySelectorAll("button")].find(
+          (button) => button.textContent === "Live agent console",
+        ),
+      ),
+    );
     expect(host.querySelector(".mc-term-modal")?.textContent).toContain("Alpha agent");
-    await click(must([...host.querySelectorAll("button.f-side__item")].find((button) => button.textContent === "Pipeline")));
+    await click(
+      must(
+        [...host.querySelectorAll("button.f-side__item")].find(
+          (button) => button.textContent === "Pipeline",
+        ),
+      ),
+    );
     expect(host.querySelector(".mc-term-modal")?.textContent).toContain("Alpha agent");
     dom.window.history.pushState({}, "", "/p/beta/running");
     await act(async () => {
@@ -410,16 +777,42 @@ describe("mounted project controls", () => {
   });
 
   it("keeps a scoped Active Tasks console across views without polling hidden tasks", async () => {
-    api.fetchWorkItems.mockResolvedValue([work("alpha-task", "acme/alpha", "running"), work("beta-task", "acme/beta", "running")]);
-    api.fetchLiveAgents.mockResolvedValue({ rmux_enabled: true, agents: [{ correlation_key: "alpha-task", ws_path: "/console", title: "Alpha agent", phase: null, streamable: true }] });
+    api.fetchWorkItems.mockResolvedValue([
+      work("alpha-task", "acme/alpha", "running"),
+      work("beta-task", "acme/beta", "running"),
+    ]);
+    api.fetchLiveAgents.mockResolvedValue({
+      rmux_enabled: true,
+      agents: [
+        {
+          correlation_key: "alpha-task",
+          ws_path: "/console",
+          title: "Alpha agent",
+          phase: null,
+          streamable: true,
+        },
+      ],
+    });
     dom.window.history.replaceState({}, "", "/p/alpha/settings");
     await mount(<App />);
     expect(api.fetchLiveAgents).not.toHaveBeenCalled();
-    await click(must([...host.querySelectorAll("button.f-side__item")].find((button) => button.textContent === "Active tasks")));
+    await click(
+      must(
+        [...host.querySelectorAll("button.f-side__item")].find(
+          (button) => button.textContent === "Active tasks",
+        ),
+      ),
+    );
     expect(api.fetchLiveAgents).toHaveBeenCalled();
     await click(must(host.querySelector(".rt-console-btn")));
     expect(host.querySelector(".mc-term-modal")?.textContent).toContain("Alpha agent");
-    await click(must([...host.querySelectorAll("button.f-side__item")].find((button) => button.textContent === "Pipeline")));
+    await click(
+      must(
+        [...host.querySelectorAll("button.f-side__item")].find(
+          (button) => button.textContent === "Pipeline",
+        ),
+      ),
+    );
     expect(host.querySelector(".mc-term-modal")?.textContent).toContain("Alpha agent");
     dom.window.history.pushState({}, "", "/p/beta/running");
     await act(async () => {
@@ -430,11 +823,17 @@ describe("mounted project controls", () => {
   });
 
   it("keeps Observe in a new tab and mounts when storage is blocked", async () => {
-    vi.spyOn(dom.window.Storage.prototype, "getItem").mockImplementation(() => { throw new dom.window.DOMException("blocked", "SecurityError"); });
-    vi.spyOn(dom.window.Storage.prototype, "setItem").mockImplementation(() => { throw new dom.window.DOMException("blocked", "SecurityError"); });
+    vi.spyOn(dom.window.Storage.prototype, "getItem").mockImplementation(() => {
+      throw new dom.window.DOMException("blocked", "SecurityError");
+    });
+    vi.spyOn(dom.window.Storage.prototype, "setItem").mockImplementation(() => {
+      throw new dom.window.DOMException("blocked", "SecurityError");
+    });
     await mount(<App />);
     expect(host.textContent).toContain("Mission Control");
-    const observe = must(host.querySelector<HTMLAnchorElement>('a[href="https://observe.freundcloud.org.uk"]'));
+    const observe = must(
+      host.querySelector<HTMLAnchorElement>('a[href="https://observe.freundcloud.org.uk"]'),
+    );
     expect(observe.target).toBe("_blank");
     expect(observe.rel).toContain("noopener");
     await click(must(host.querySelector('[aria-label="Collapse sidebar"]')));
@@ -443,36 +842,87 @@ describe("mounted project controls", () => {
   });
 
   it("caps finished cards at eight and restores project expansion", async () => {
-    api.fetchWorkItems.mockResolvedValue(Array.from({ length: 9 }, (_, i) => work(`done-${String(i)}`, "acme/alpha", "done")));
+    api.fetchWorkItems.mockResolvedValue(
+      Array.from({ length: 9 }, (_, i) => work(`done-${String(i)}`, "acme/alpha", "done")),
+    );
     dom.window.history.replaceState({}, "", "/p/alpha/pipeline");
     await mount(<App />);
-    await click(must([...host.querySelectorAll("button")].find((button) => button.textContent.startsWith("Finished"))));
+    await click(
+      must(
+        [...host.querySelectorAll("button")].find((button) =>
+          button.textContent.startsWith("Finished"),
+        ),
+      ),
+    );
     expect(host.querySelectorAll(".board-finished .f-card")).toHaveLength(8);
-    await click(must([...host.querySelectorAll("button")].find((button) => button.textContent === "Show 1 more")));
+    await click(
+      must(
+        [...host.querySelectorAll("button")].find((button) => button.textContent === "Show 1 more"),
+      ),
+    );
     expect(host.querySelectorAll(".board-finished .f-card")).toHaveLength(9);
     await click(must(host.querySelector('[aria-label="Expand done-0"]')));
     expect(host.querySelector('[aria-label="Collapse done-0"]')).not.toBeNull();
-    await click(must([...host.querySelectorAll("button.f-side__item")].find((button) => button.textContent === "Mission Control")));
-    await click(must([...host.querySelectorAll("button.f-side__item")].find((button) => button.textContent === "Pipeline")));
-    await click(must([...host.querySelectorAll("button")].find((button) => button.textContent.startsWith("Finished"))));
+    await click(
+      must(
+        [...host.querySelectorAll("button.f-side__item")].find(
+          (button) => button.textContent === "Mission Control",
+        ),
+      ),
+    );
+    await click(
+      must(
+        [...host.querySelectorAll("button.f-side__item")].find(
+          (button) => button.textContent === "Pipeline",
+        ),
+      ),
+    );
+    await click(
+      must(
+        [...host.querySelectorAll("button")].find((button) =>
+          button.textContent.startsWith("Finished"),
+        ),
+      ),
+    );
     expect(host.querySelector('[aria-label="Collapse done-0"]')).not.toBeNull();
   });
 
   it("shows the worker subtask when Pipeline progress has no percentage", async () => {
     api.fetchWorkItems.mockResolvedValue([work("alpha-task", "acme/alpha", "running")]);
-    api.fetchProgress.mockResolvedValue([{ correlation_key: "alpha-task", service: "aifactory", phase: "Coding", percent: null, subtask: "Writing tests", updated_at: "2026-01-01" }]);
+    api.fetchProgress.mockResolvedValue([
+      {
+        correlation_key: "alpha-task",
+        service: "aifactory",
+        phase: "Coding",
+        percent: null,
+        subtask: "Writing tests",
+        updated_at: "2026-01-01",
+      },
+    ]);
     dom.window.history.replaceState({}, "", "/p/alpha/pipeline");
     await mount(<App />);
     expect(host.querySelector(".f-card__subtitle")?.textContent).toContain("Writing tests");
   });
 
   it("keeps Open available on pending and rejected pipeline cards", async () => {
-    api.fetchWorkItems.mockResolvedValue([work("pending-plan", "acme/alpha", "pending"), work("rejected-plan", "acme/alpha", "rejected")]);
+    api.fetchWorkItems.mockResolvedValue([
+      work("pending-plan", "acme/alpha", "pending"),
+      work("rejected-plan", "acme/alpha", "rejected"),
+    ]);
     dom.window.history.replaceState({}, "", "/pipeline");
     await mount(<App />);
     for (const key of ["pending-plan", "rejected-plan"]) {
-      if (key === "rejected-plan") await click(must([...host.querySelectorAll("button")].find((button) => button.textContent.startsWith("Finished"))));
-      const card = must([...host.querySelectorAll(".f-card")].find((item) => item.textContent.includes(key)));
+      if (key === "rejected-plan")
+        await click(
+          must(
+            [...host.querySelectorAll("button")].find((button) =>
+              button.textContent.startsWith("Finished"),
+            ),
+          ),
+        );
+      const card = must(
+        [...host.querySelectorAll(".f-card")].find((item) => item.textContent.includes(key)),
+      );
       await click(must(card.querySelector(".f-card__open")));
       expect(host.querySelector('[role="dialog"]')).not.toBeNull();
       const approve = must(host.querySelector<HTMLButtonElement>(".act--approve"));
@@ -526,20 +976,13 @@ describe("mounted project controls", () => {
     expect(host.querySelector('a[href*="/p/"]')).toBeNull();
   });
 
-  it("creates a scoped backlog card in the project repository", async () => {
-    await mount(
-      <BacklogView
-        reloadSignal={0}
-        project={{
-          id: "beta",
-          name: "Beta",
-          createdAt: "",
-          repositoryIds: [2],
-          repoPaths: ["acme/beta"],
-        }}
-        defaultRepositoryId={1}
-      />,
-    );
+  it.each([
+    { path: "/p/beta/backlog", selectedProject: "beta", choose: false, expected: 2 },
+    { path: "/backlog", selectedProject: "alpha", choose: false, expected: undefined },
+    { path: "/backlog", selectedProject: "alpha", choose: true, expected: 2 },
+  ])("creates a card from $path with repository $expected", async ({ path, selectedProject, choose, expected }) => {
+    dom.window.history.replaceState({}, "", path);
+    await mount(<App />);
     await click(
       must(
         [...host.querySelectorAll("button")].find((button) =>
@@ -547,13 +990,26 @@ describe("mounted project controls", () => {
         ),
       ),
     );
+    const project = must(host.querySelector<HTMLSelectElement>(".card-form select"));
+    expect(project.value).toBe(selectedProject);
+    expect(host.querySelectorAll<HTMLSelectElement>(".card-form select")[1]?.value)
+      .toBe(selectedProject === "beta" ? "2" : "1");
+    if (choose) {
+      await act(async () => {
+        project.value = "beta";
+        project.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+        await Promise.resolve();
+      });
+    }
     const title = must(host.querySelector<HTMLInputElement>('input[placeholder="Title"]'));
     await act(async () => {
       title.focus();
       const setter = must(
-        Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")?.set?.bind(title),
+        Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")?.set?.bind(
+          title,
+        ),
       );
-      setter("New beta card");
+      setter("New card title");
       title.dispatchEvent(new dom.window.KeyboardEvent("keyup", { key: "d", bubbles: true }));
       title.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
       await Promise.resolve();
@@ -563,9 +1019,151 @@ describe("mounted project controls", () => {
         [...host.querySelectorAll("button")].find((button) => button.textContent.includes("Save")),
       ),
     );
-    expect(api.createCard).toHaveBeenCalledWith(
-      expect.objectContaining({ repository_id: 2, title: "New beta card" }),
+    expect(api.createCard).toHaveBeenCalledWith(expect.objectContaining({ title: "New card title" }));
+    const payload: unknown = api.createCard.mock.calls[0]?.[0];
+    if (expected === undefined) {
+      expect(payload).not.toHaveProperty("repository_id");
+    } else {
+      expect(payload).toHaveProperty("repository_id", expected);
+    }
+  });
+
+  it("lists a remote-less registry project in navigation using the server slug", async () => {
+    api.fetchProjects.mockResolvedValue([unconnected]);
+    api.resolveProject.mockResolvedValue({ project: unconnected });
+    await mount(<App />);
+    await click(must(host.querySelector(".f-project-switcher__trigger")));
+    const projectButton = must([...host.querySelectorAll('[role="option"]')].find(
+      (option) => option.textContent === "Registry Only",
+    ));
+    await click(projectButton);
+    expect(dom.window.location.pathname).toBe("/p/registry-only");
+  });
+
+  it("keeps a scoped card draft on an unconnected project and shows both reasons", async () => {
+    api.fetchProjects.mockResolvedValue([...projects, unconnected]);
+    api.resolveProject.mockResolvedValue({ project: unconnected });
+    dom.window.history.replaceState({}, "", "/p/registry-only/backlog");
+    await mount(<App />);
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("New card"))));
+    expect(host.querySelector<HTMLSelectElement>(".card-form select")?.value).toBe("registry-id");
+    expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+    expect(host.textContent).toContain("mount/acme/widgets: This connection uses an unsupported mount prefix.");
+    expect(host.textContent).toContain("acme/missing: Connect a Git host for this repository.");
+  });
+
+  it("defaults a scoped card draft to the primary repository and hides archived project choices", async () => {
+    const alpha = {
+      ...must(projects[0]),
+      repository_ids: [1, 3],
+      repo_paths: ["acme/alpha", "acme/primary"],
+      repositories: [
+        { repository_id: 1, path: "acme/alpha", provider: "github", primary: false },
+        { repository_id: 3, path: "acme/primary", provider: "github", primary: true },
+      ],
+    };
+    const beta = { ...must(projects[1]), archived: true };
+    api.fetchProjects.mockResolvedValue([alpha, beta]);
+    api.resolveProject.mockResolvedValue({ project: alpha });
+    dom.window.history.replaceState({}, "", "/p/alpha/backlog");
+    await mount(<App />);
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("New card"))));
+    const [projectPicker, repoPicker] = host.querySelectorAll<HTMLSelectElement>(".card-form select");
+    expect(projectPicker?.value).toBe("alpha");
+    expect([...must(projectPicker).options].map((option) => option.value)).toEqual(["", "alpha"]);
+    expect(repoPicker?.value).toBe("3");
+  });
+
+  it("preselects the default repository and sends a changed repository on edit", async () => {
+    await mount(
+      <BacklogView
+        reloadSignal={0}
+        projects={catalogProjects(projects, connections)}
+        defaultRepositoryId={1}
+      />,
     );
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("New card"))));
+    expect(host.querySelector<HTMLSelectElement>(".card-form select")?.value).toBe("alpha");
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Cancel")));
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    const select = must(host.querySelector<HTMLSelectElement>(".card-form select"));
+    await act(async () => {
+      select.value = "beta";
+      select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await Promise.resolve();
+    });
+    await click(must(host.querySelector('button[type="submit"]')));
+    expect(api.patchCard).toHaveBeenCalledWith("alpha-task", expect.objectContaining({ repository_id: 2 }));
+  });
+
+  it("shows a tracked target as text and omits the target from PATCH", async () => {
+    api.fetchCards.mockResolvedValue([{ ...card("alpha-task", 1), issue_ref: "acme/alpha#7" }]);
+    await mount(
+      <BacklogView
+        reloadSignal={0}
+        projects={catalogProjects(projects, connections)}
+        defaultRepositoryId={1}
+      />,
+    );
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    expect(host.querySelector(".card-form")?.textContent).toContain("Repository: acme/alpha");
+    expect(host.querySelector(".card-form")?.textContent).toContain("Issue: acme/alpha#7");
+    expect(host.querySelectorAll(".card-form select")).toHaveLength(2); // Status and Tier
+    await click(must(host.querySelector('button[type="submit"]')));
+    const patch: unknown = api.patchCard.mock.calls[0]?.[1];
+    expect(patch).toBeDefined();
+    expect(patch).not.toHaveProperty("repository_id");
+  });
+
+  it.each([
+    ["Backlog", BacklogView],
+    ["Kanban", PlanningBoard],
+  ] as const)("%s refreshes pending issue states after a move and confirms only on click", async (_name, View) => {
+    const tracked = { ...card("alpha-task", 1), issue_ref: "acme/alpha#7" };
+    const done = { ...tracked, status: "done" };
+    api.fetchCards.mockResolvedValue([tracked]);
+    api.patchCard.mockImplementation(() => {
+      api.fetchCards.mockResolvedValue([done]);
+      api.fetchPendingIssueStates.mockResolvedValue([
+        { card_key: tracked.card_key, wanted: "closed", issue_ref: tracked.issue_ref },
+      ]);
+      return Promise.resolve(done);
+    });
+    api.confirmIssueState.mockImplementation(() => {
+      api.fetchPendingIssueStates.mockResolvedValue([]);
+      return Promise.resolve({ ok: true, error: null });
+    });
+
+    await mount(<View reloadSignal={0} />);
+    expect(api.fetchPendingIssueStates).toHaveBeenCalledExactlyOnceWith("default");
+    const status = must(host.querySelector<HTMLSelectElement>('[aria-label="Status of alpha-task"]'));
+    await act(async () => {
+      status.value = "done";
+      status.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(api.patchCard).toHaveBeenCalledWith("alpha-task", { status: "done" });
+    expect(api.confirmIssueState).not.toHaveBeenCalled();
+    await click(must([...host.querySelectorAll("button")].find(
+      (button) => button.textContent === "Close issue on GitHub?",
+    )));
+    expect(api.confirmIssueState).toHaveBeenCalledExactlyOnceWith("alpha-task", "closed");
+    expect(api.fetchPendingIssueStates).toHaveBeenCalledTimes(3);
+    expect(host.textContent).not.toContain("Close issue on GitHub?");
+  });
+
+  it("shows connection reasons as text, selects registry projects, and patches the import flag", async () => {
+    api.fetchProjects.mockResolvedValue([unconnected]);
+    await mount(<GitConnectionsPanel tenant="default" reloadSignal={0} />);
+    expect(host.textContent).toContain("mount/acme/widgets: This connection uses an unsupported mount prefix.");
+    expect(host.textContent).toContain("acme/missing: Connect a Git host for this repository.");
+    const toggle = must(host.querySelector<HTMLInputElement>('[aria-label="Automatic issue import for acme/alpha"]'));
+    expect(toggle.checked).toBe(true);
+    await click(toggle);
+    expect(api.updateGitRepository).toHaveBeenCalledWith("default", 1, { import_enabled: false });
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Add repository")));
+    const registry = must(host.querySelector<HTMLSelectElement>("select#add-1-aifactory"));
+    expect([...registry.options].map((option) => option.textContent)).toContain("Registry Only");
   });
 
   it("shows only the selected project's sync health", async () => {
@@ -661,15 +1259,25 @@ describe("mounted project controls", () => {
     );
     await click(codeFailBadge);
     expect(host.textContent).toContain("Code failed but test active");
-    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("Finished"))));
-    expect(host.querySelector(".board-finished")?.textContent).not.toContain("Code failed but test active");
+    await click(
+      must([...host.querySelectorAll("button")].find((b) => b.textContent.includes("Finished"))),
+    );
+    expect(host.querySelector(".board-finished")?.textContent).not.toContain(
+      "Code failed but test active",
+    );
     expect(host.querySelector(".board-finished")?.textContent).not.toContain("Plan failed task");
     expect(host.querySelector(".board-finished")?.textContent).not.toContain("running-no-failure");
     expect(host.querySelector(".board-finished")?.textContent).not.toContain("queued-no-failure");
-    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent.startsWith("All "))));
+    await click(
+      must([...host.querySelectorAll("button")].find((b) => b.textContent.startsWith("All "))),
+    );
     expect(host.querySelector(".rt-chip--failed.active")).toBeNull();
     await click(must(host.querySelector(".f-side__item:not([aria-current])")));
-    await click(must([...host.querySelectorAll("button.f-side__item")].find((b) => b.textContent === "Pipeline")));
+    await click(
+      must(
+        [...host.querySelectorAll("button.f-side__item")].find((b) => b.textContent === "Pipeline"),
+      ),
+    );
     expect(host.querySelector(".rt-chip--failed.active")).toBeNull();
   });
 
@@ -691,7 +1299,9 @@ describe("mounted project controls", () => {
       await Promise.resolve();
     });
     expect(api.patchCard).toHaveBeenCalledWith("alpha-task", { status: "ready" });
-    expect(host.querySelector(".column--card-ready .card-pl:not(.card-pl--compact)")).not.toBeNull();
+    expect(
+      host.querySelector(".column--card-ready .card-pl:not(.card-pl--compact)"),
+    ).not.toBeNull();
 
     // Dismiss in NeedsYouView hides the item into localStorage and offers Show hidden
     const reviewItem = WorkItemSchema.parse({

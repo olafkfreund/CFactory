@@ -36,6 +36,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The evidence check below reads the exact base and head commits.
+          fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -43,6 +46,87 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r apps/backend/requirements.txt -r tests/requirements-test.txt
+
+      # CFactory#617. The card model (scripts/model_check_cfactory_card.py) is
+      # explored on a trusted local checkout and its result is committed under
+      # verify/. This step only READS that record from Git objects: it never
+      # runs the model or any command stored in a ledger row. It fails when a
+      # covered file changed without new evidence. To refresh the evidence see
+      # docs/guides/planning-board.md, "Updating the evidence".
+      #
+      # The SHAs arrive as environment values and are matched against a hex
+      # pattern before use; nothing from the event is interpolated into the
+      # script. On a pull request the job checks out the merge commit, so the
+      # head read here is the pull request's own head, not HEAD.
+      # tests/test_card_lifecycle_model.py runs this exact script.
+      - name: Card model evidence is current (reads Git, runs no model)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          is_commit() {
+            [[ "$1" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$1^{commit}" 2>/dev/null
+          }
+
+          if [ "$EVENT_NAME" = pull_request ]; then
+            head="$PR_HEAD_SHA"
+            base="$BASE_SHA"
+            if ! is_commit "$head" || ! is_commit "$base"; then
+              fail "cannot resolve the pull request base or head commit"
+            fi
+          else
+            # A push, or a reusable or manual run: the checked-out commit is the head.
+            head="$(git rev-parse HEAD)"
+            if [ -n "$HEAD_SHA" ] && [ "$HEAD_SHA" != "$head" ]; then
+              fail "the checked-out commit is not the event head"
+            fi
+            # Compare with the predecessor only when it exists and shares history.
+            base=""
+            if [[ ! "$BASE_SHA" =~ ^0*$ ]] && is_commit "$BASE_SHA" &&
+              git merge-base "$BASE_SHA" "$head" >/dev/null 2>&1; then
+              base="$BASE_SHA"
+            fi
+          fi
+
+          # The engine check reads the working tree. Bind it to the same head.
+          if ! git diff --quiet "$head" -- scripts/model_check_cfactory_card.py \
+            scripts/models/cfactory-card-lifecycle.json \
+            scripts/models/requirements-model-check.txt; then
+            fail "The card model runner or its pin differs from $head. Update the branch and retry."
+          fi
+          ENGINE="$(python3 -I scripts/model_check_cfactory_card.py --check-engine)"
+          export ENGINE HEAD="$head"
+
+          python3 -P - <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          from factory_cli.model_report import BY_ID
+          from factory_cli.verification import Tree, history, ledger, model_definition, row_state
+
+          model = BY_ID["model-cfactory-card-lifecycle"]
+          tree = Tree(Path.cwd(), os.environ["HEAD"])
+          row = ledger(tree).get(model.property_id)
+          if row is None:
+              sys.exit(f"{model.property_id}: no ledger row at {tree.commit}")
+          if model_definition(tree, row, model) != json.loads(os.environ["ENGINE"])["engine_commit"]:
+              sys.exit(f"{model.property_id}: the descriptor does not name the verified engine")
+          state = row_state(tree, row, history(tree).get(model.property_id))
+          print(f"{model.property_id}: {state} at {tree.commit}")
+          sys.exit(state != "holds")
+          PY
+
+          if [ -n "$base" ]; then
+            python3 -P -m factory_cli.verification check --root . --base-sha "$base" --head-sha "$head"
+          else
+            echo "no base comparison: checked the recorded evidence at $head only"
+          fi
       - name: Run backend test suite
         run: PYTHONPATH=apps/backend pytest -v
 
@@ -70,7 +154,7 @@ jobs:
         working-directory: apps/frontend-web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: npm

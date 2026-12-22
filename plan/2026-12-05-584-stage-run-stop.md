@@ -564,6 +564,11 @@ The three Draft review findings left open:
   ingested again): not changed. Upstream behaviour that a re-run of a failed
   test stage already meets today; Post-merge 3 opens the TFactory issue.
 
+- Commit the stop audit entry with the reservation and save the signed relay result on the same row (post-merge review).
+- Stamp each dispatched attempt with the repository ID from its prepared target (post-merge review).
+- Read the named attempt from current state or history after the relay (post-merge review).
+- Files outside `files:` for this follow-up: `apps/backend/cfactory/audit.py` (relay result column and signature), migration `a61fbc2d849e_stop_audit_relay_result.py`, `tests/test_notes_publication_store.py` (expected Alembic head), and `apps/frontend-web/package-lock.json` (cross-spawn 7.1.0 → 7.1.2 for CVE-2026-137197, which failed the Trivy check on dev).
+
 ## Evidence
 
 - `pytest tests -q` (whole backend suite, 2026-12-05): 1632 passed, 1 skipped,

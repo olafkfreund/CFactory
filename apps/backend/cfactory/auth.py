@@ -30,6 +30,7 @@ from .config import get_settings
 # Recognised scopes.
 READ = "read"
 WRITE = "write"
+COCKPIT = "cockpit"
 
 # Audit actor for a caller known ONLY by an API key (#251). A key identifies a
 # client, not a person, and every cockpit user shares one — so the honest actor
@@ -86,7 +87,8 @@ def parse_api_keys(raw: str | None) -> dict[str, set[str]]:
     Format: ``"<key>:read,write;<key2>:read"`` — entries separated by ``;``,
     each entry is ``<key>:<comma-separated-scopes>``. Whitespace is tolerated and
     empty entries are skipped. A key with no scopes after the colon yields an
-    empty scope set.
+    empty scope set. The ``cockpit`` scope marks a browser key and does not imply
+    either ``read`` or ``write``.
     """
     keys: dict[str, set[str]] = {}
     if not raw:

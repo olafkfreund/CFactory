@@ -88,6 +88,15 @@ kubectl -n factory create secret generic cfactory-api-keys \
 ```
 (For a read-only editor token, use `:read` instead of `:read,write`.)
 
+**With per-project authorization (CFactory#575).** When `CFACTORY_OIDC_ISSUER`
+and `CFACTORY_AIFACTORY_GRANTS` are both set, the key nginx injects for the
+browser must also carry the `cockpit` scope (`${KEY}:read,write,cockpit`),
+and startup refuses to run without one. A request with that key but no
+verified ID token gets `401`, so dropping the token never widens access. The
+cockpit key is refused at `/api/connect/token`, `/connect/vscode` and `/mcp`;
+give editor and MCP users their own keys without `cockpit`. Those key-only
+callers stay tenant-wide, limited by their scopes.
+
 ### 2. Stage 1 — inject, keystore still open
 Give the **frontend** the bare key so nginx injects it. Helm:
 `frontend.apiKey.enabled=true`. Raw manifest — add to the frontend container env:
@@ -282,6 +291,7 @@ defaults to `off` (`off` | `on` | `drain`).
 - `CFACTORY_PUBLIC_API_URL` — shown on `/settings/token` as the editor API URL.
 - `CFACTORY_OIDC_ISSUER` / `CFACTORY_OIDC_AUDIENCE` — who the audit trail names
   (above). Both unset = `unattributed:key-<digest>`.
+- `CFACTORY_AIFACTORY_GRANTS` / `CFACTORY_AIFACTORY_REGISTRY` — AIFactory service keys CFactory sends to AIFactory (scopes `grants:read` and `registry:read`), not cockpit keys; see `docs/dev/environment-reference.md`.
 - `CFACTORY_INVESTIGATIONS` (Helm `config.investigations`) — `off` (default) | `on` | `drain`; gates investigation routes and MCP tools (requires real write keys, refuses dev-open, single-tenant only; rollback `on` -> `drain` -> `off`).
 
 **Extension settings**

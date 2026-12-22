@@ -34,7 +34,7 @@ import httpx
 import pytest
 from cfactory import card_ops, github_sync
 from cfactory.card_ops import AuditContext
-from cfactory.cards import CardCreate, CardStore
+from cfactory.cards import CardCreate, CardStore, CardUpdate
 from cfactory.config import Settings
 from cfactory.git_config import target_from_settings
 from cfactory.git_providers import (
@@ -45,6 +45,7 @@ from cfactory.git_providers import (
     IssueProvider,
     build_provider,
     run_sync,
+    update_issue_body,
 )
 from runners.github.providers.azure_devops_provider import AzureDevOpsProvider
 from runners.github.providers.gitlab_provider import GitLabProvider
@@ -91,14 +92,19 @@ class FakeGitLab:
         }
         self.posts: list[httpx.Request] = []
         self.gets: list[httpx.Request] = []
+        self.puts: list[httpx.Request] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
             self.posts.append(request)
+        elif request.method == "PUT":
+            self.puts.append(request)
         else:
             self.gets.append(request)
         if self.status_code != 200:
             return httpx.Response(self.status_code, json={"message": "boom"})
+        if request.method == "PUT":
+            self.issue = {**self.issue, "description": json.loads(request.content)["description"]}
         return httpx.Response(200, json=self.issue)
 
 
@@ -211,6 +217,70 @@ def test_an_unknown_provider_is_rejected():
     assert "bitbucket" not in SUPPORTED_PROVIDERS
 
 
+def test_gitlab_mounted_base_url_normalises_and_keeps_mount_in_requests_and_notes(monkeypatch):
+    for raw in ("https://gitlab.test/mount/api/v4", "https://gitlab.test/mount/"):
+        p = build_provider(
+            _target(
+                Settings(
+                    git_provider="gitlab",
+                    git_provider_token=_TEST_TOKEN,
+                    git_provider_url=raw,
+                )
+            ),
+            "g/r",
+        )
+        assert isinstance(p, GitLabProvider)
+        assert p._base_url == "https://gitlab.test/mount"
+
+    default_p = build_provider(
+        _target(Settings(git_provider="gitlab", git_provider_token=_TEST_TOKEN)),
+        "g/r",
+    )
+    assert isinstance(default_p, GitLabProvider)
+    assert default_p._base_url == "https://gitlab.com"
+
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "id": 42,
+                    "body": "looks good",
+                    "author": {"username": "alice"},
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "updated_at": "2026-12-01T00:00:00Z",
+                }
+            ],
+        )
+
+    transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_client",
+        lambda self: httpx.AsyncClient(
+            base_url=self._base_url, headers=self._headers, transport=transport
+        ),
+    )
+    provider = build_provider(
+        _target(
+            Settings(
+                git_provider="gitlab",
+                git_provider_token=_TEST_TOKEN,
+                git_provider_url="https://gitlab.test/mount/api/v4",
+            )
+        ),
+        "g/r",
+    )
+    comments = run_sync(provider.fetch_comments(7))
+    assert len(requests) == 1
+    assert requests[0].url.raw_path.split(b"?")[0] == b"/mount/api/v4/projects/g%2Fr/issues/7/notes"
+    assert len(comments) == 1
+    assert comments[0].url == "https://gitlab.test/mount/g/r/-/issues/7#note_42"
+
+
 def test_every_selectable_provider_satisfies_the_board_protocol():
     """The segregation is checked, not assumed: what the board asks of a provider
     is a subset of what the canonical protocol already promises."""
@@ -218,6 +288,65 @@ def test_every_selectable_provider_satisfies_the_board_protocol():
         project = "org/project/repo" if kind == "azure_devops" else _PROJECT
         settings = Settings(git_provider=kind, git_provider_token=_TEST_TOKEN)
         assert isinstance(build_provider(_target(settings), project), IssueProvider), kind
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        (
+            "github",
+            [
+                ("PATCH", b"/repos/acme/widgets/issues/7", {"state": "closed"}),
+                ("PATCH", b"/repos/acme/widgets/issues/7", {"state": "open"}),
+            ],
+        ),
+        (
+            "gitlab",
+            [
+                ("PUT", b"/api/v4/projects/acme%2Fwidgets/issues/7", {"state_event": "close"}),
+                ("PUT", b"/api/v4/projects/acme%2Fwidgets/issues/7", {"state_event": "reopen"}),
+            ],
+        ),
+    ],
+)
+@pytest.mark.parametrize("status_code", [200, 403, None], ids=["ok", "rejected", "transport-error"])
+def test_issue_state_requests(
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    expected: list[tuple[str, bytes, dict[str, str]]],
+    status_code: int | None,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if status_code is None:
+            raise httpx.ConnectError("connection failed", request=request)
+        return httpx.Response(status_code)
+
+    transport = httpx.MockTransport(record)
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_client",
+        lambda self: httpx.AsyncClient(
+            base_url=self._base_url, headers=self._headers, transport=transport
+        ),
+    )
+    provider = build_provider(
+        _target(Settings(git_provider=kind, git_provider_token=_TEST_TOKEN)),
+        _PROJECT,
+        transport=transport,
+    )
+    for change_state in (provider.close_issue, provider.reopen_issue):
+        with pytest.raises(ValueError):
+            run_sync(change_state("not-an-issue-number"))
+        if kind == "gitlab" and status_code is None:
+            with pytest.raises(httpx.ConnectError, match="connection failed"):
+                run_sync(change_state(str(_IID)))
+        else:
+            assert run_sync(change_state(str(_IID))) is (status_code == 200)
+
+    assert [(r.method, r.url.raw_path, json.loads(r.content)) for r in requests] == expected
 
 
 # ── the explicit opt-in survives the rewiring (RFC-0019 §3.5) ────────────────
@@ -284,6 +413,93 @@ def test_the_issue_is_opened_without_labels(cards, ctx, gitlab):
     _make(cards, ctx, status="ready")
 
     assert "labels" not in json.loads(gitlab.posts[0].content)
+
+
+# ── issue body update (CFactory#585) ─────────────────────────────────────────
+
+
+def test_gitlab_body_update_puts_the_description_to_the_iid(gitlab, settings):
+    provider = build_provider(_target(settings), _PROJECT)
+
+    saved = run_sync(update_issue_body(provider, str(_IID), "new brief"))
+
+    assert [r.url.raw_path for r in gitlab.puts] == [
+        f"/api/v4/projects/acme%2Fwidgets/issues/{_IID}".encode()
+    ]
+    assert json.loads(gitlab.puts[0].content) == {"description": "new brief"}
+    assert saved.body == "new brief"
+    assert saved.number == str(_IID)
+    assert gitlab.gets == [] and gitlab.posts == []
+
+
+def test_github_body_update_patches_the_issue_body():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        body = json.loads(request.content)["body"] if request.method == "PATCH" else "old"
+        return httpx.Response(
+            200, json={"number": 7, "title": "t", "state": "open", "labels": [], "body": body}
+        )
+
+    provider = HttpGitHubProvider(_PROJECT, _TEST_TOKEN, _transport=httpx.MockTransport(handler))
+
+    saved = run_sync(update_issue_body(provider, "7", "new brief"))
+
+    path = f"/repos/{_PROJECT}/issues/7"
+    assert [(r.method, r.url.path) for r in seen] == [("GET", path), ("PATCH", path)]
+    assert json.loads(seen[1].content) == {"body": "new brief"}
+    assert saved.body == "new brief"
+
+
+def test_github_body_update_refuses_a_pull_request():
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.method)
+        return httpx.Response(
+            200,
+            json={"number": 7, "title": "t", "state": "open", "labels": [], "pull_request": {}},
+        )
+
+    provider = HttpGitHubProvider(_PROJECT, _TEST_TOKEN, _transport=httpx.MockTransport(handler))
+
+    with pytest.raises(ValueError, match="pull request"):
+        run_sync(update_issue_body(provider, "7", "x"))
+    assert seen == ["GET"]
+
+
+def test_a_host_without_a_body_update_says_so():
+    ado = build_provider(
+        _target(Settings(git_provider="azure_devops", git_provider_token=_TEST_TOKEN)),
+        "org/proj/repo",
+    )
+
+    with pytest.raises(NotImplementedError, match="azure_devops"):
+        run_sync(update_issue_body(ado, "7", "x"))
+
+
+def test_a_gitlab_cards_description_is_put_to_its_issue(cards, ctx, gitlab):
+    card = _make(cards, ctx, status="ready")
+
+    updated = card_ops.update_card(
+        cards, ctx, card.card_key, CardUpdate(description="new brief")
+    )
+
+    assert len(gitlab.puts) == 1
+    assert json.loads(gitlab.puts[0].content) == {"description": "new brief"}
+    assert updated.description == "new brief"
+
+
+def test_a_stale_gitlab_body_is_a_conflict_and_nothing_is_put(cards, ctx, gitlab):
+    card = _make(cards, ctx, status="ready")
+    gitlab.issue["description"] = "edited in GitLab"
+
+    with pytest.raises(github_sync.DescriptionNotSavedError) as refused:
+        card_ops.update_card(cards, ctx, card.card_key, CardUpdate(description="new brief"))
+
+    assert refused.value.code == "description_conflict"
+    assert gitlab.puts == []
 
 
 def test_a_backlog_card_opens_nothing(cards, ctx, gitlab):

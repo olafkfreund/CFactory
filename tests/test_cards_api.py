@@ -12,14 +12,20 @@ an autouse fixture restores OPEN mode.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
-from cfactory import api_deps
+from alembic import command
+from cfactory import api_deps, app as app_module, card_ops, cards as cards_module, config, db, mcp
 from cfactory.app import audit_dep, cards_store_dep, create_app
 from cfactory.audit import AuditStore
 from cfactory.auth import reset_keystore, set_keys
-from cfactory.cards import CardStore
+from cfactory.cards import CardCreate, CardStore
 from cfactory.config import Settings
+from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, inspect, text
 
 # Not a credential: the HMAC anchor for the temp audit chain in these tests.
 _TEST_HMAC = "cards-test-hmac"
@@ -85,6 +91,7 @@ def test_crud_round_trip(client):
     assert body["card_key"] == "FCT-42"
     assert body["acceptance_criteria"] == ["cards persist", "REST CRUD works"]
     assert body["correlation_key"] is None  # planned, not yet in the factory
+    assert body["project_id"] is None
 
     assert client.get("/api/cards/FCT-42").json()["title"] == "Ship the planning board"
 
@@ -108,6 +115,45 @@ def test_unknown_card_is_404(client):
     assert client.patch("/api/cards/nope", json={"status": "done"}).status_code == 404
     deleted = client.delete("/api/cards/nope")
     assert deleted.status_code == 404
+
+
+@pytest.mark.parametrize("surface", ["rest", "mcp"])
+def test_create_uses_resolved_repository_project(client, cards, audit, monkeypatch, surface):
+    connection = cards.create_connection(GitConnectionCreate(provider="github"))
+    cards.create_repository(
+        connection.id, GitRepositoryCreate(project="acme/default", aifactory_project_id="default")
+    )
+    repo = cards.create_repository(
+        connection.id, GitRepositoryCreate(project="acme/widgets", aifactory_project_id="widgets")
+    )
+    args = {"title": "t", "repository_id": repo.id}
+    headers = {"Authorization": "Bearer k_rw"}
+    set_keys(RW)
+    if surface == "rest":
+        response = client.post("/api/cards", json=args, headers=headers)
+        assert response.status_code == 201, response.text
+        card = response.json()
+    else:
+        monkeypatch.setattr(mcp, "cards_store_dep", lambda _tenant=None: cards)
+        monkeypatch.setattr(mcp, "get_audit_store", lambda: audit)
+        monkeypatch.delenv("CFACTORY_MCP_SECRET", raising=False)
+        config.reset_settings()
+        response = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "cfactory_create_card", "arguments": args},
+            },
+        )
+        assert response.status_code == 200, response.text
+        card = json.loads(response.json()["result"]["content"][0]["text"])
+    assert card["project_id"] == "widgets"
+    assert client.get(f"/api/cards/{card['card_key']}", headers=headers).json()["project_id"] == (
+        "widgets"
+    )
 
 
 def test_duplicate_card_key_is_409(client):
@@ -170,17 +216,17 @@ def test_real_criteria_still_round_trip_and_an_empty_list_is_still_legal(client)
     )
     assert empty.status_code == 201
     assert empty.json()["acceptance_criteria"] == []
+
+
 # ── unknown fields are rejected, not dropped (#322) ──────────────────────────
 
 
-def test_a_server_owned_field_in_a_create_body_is_refused(client):
-    """`tenant_id` is derived from the credential and appears in no request
-    schema. Sending it used to be accepted with the key silently discarded, so
-    the caller was told a write it did not get had landed."""
-    resp = client.post("/api/cards", json={"title": "t", "tenant_id": "someone-else"})
+@pytest.mark.parametrize("field", ["tenant_id", "project_id"])
+def test_a_server_owned_field_in_a_create_body_is_refused(client, field):
+    resp = client.post("/api/cards", json={"title": "t", field: "someone-else"})
 
     assert resp.status_code == 422
-    assert "tenant_id" in resp.text
+    assert field in resp.text
     # And the write did not half-happen: nothing was created from the rest.
     assert client.get("/api/cards").json()["count"] == 0
 
@@ -390,3 +436,227 @@ def test_reads_and_failed_mutations_are_not_audited(client, audit):
     client.patch("/api/cards/nope", json={"status": "done"})
     client.delete("/api/cards/nope")
     assert audit.list() == []
+
+
+@pytest.fixture
+def old_repository_schema(tmp_path):
+    url = f"sqlite:///{tmp_path / 'old.db'}"
+    command.upgrade(db.alembic_config(url), "c42a1e7b9d55")
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO git_connection (id, tenant_id, provider)
+                VALUES (1, 'default', 'github'), (2, 'default', 'gitlab'), (3, 'other', 'github')
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO git_repository
+                    (id, tenant_id, connection_id, project, work_item_project, aifactory_project_id)
+                VALUES
+                    (1, 'default', 1, 'acme/unique', 'acme/issues', 'prj-1'),
+                    (2, 'default', 1, 'acme/ambiguous', NULL, 'prj-2'),
+                    (3, 'default', 2, 'acme/ambiguous', NULL, 'prj-3'),
+                    (4, 'other', 3, 'acme/foreign', NULL, 'prj-4'),
+                    (5, 'other', 3, 'acme/unique', NULL, 'prj-5'),
+                    (6, 'default', 1, 'acme/unassigned', NULL, NULL)
+                """
+            )
+        )
+    yield url, engine
+    engine.dispose()
+
+
+def test_registry_migration_backfills_only_unique_same_tenant_code_paths(old_repository_schema):
+    url, engine = old_repository_schema
+    # name, issue ref, old repo/project, expected repo/project
+    cases = [
+        ("unique", "acme/unique#1", None, None, 1, "prj-1"),
+        ("ambiguous", "acme/ambiguous#1", None, "prj-2", None, "prj-2"),
+        ("ambiguous-unset", "acme/ambiguous#2", None, None, None, None),
+        ("foreign", "acme/foreign#1", None, None, None, None),
+        ("assigned-mismatch", "acme/unique#2", None, "admin-project", None, "admin-project"),
+        ("assigned-match", "acme/unique#3", None, "prj-1", 1, "prj-1"),
+        ("existing-repo", "acme/unique#4", 2, "prj-2", 2, "prj-2"),
+        ("issue-side", "acme/issues#1", None, None, None, None),
+        ("no-project", "acme/unassigned#1", None, None, 6, None),
+        ("no-issue", None, None, None, None, None),
+    ]
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO cards (card_key, title, issue_ref, repository_id, project_id,
+                                   acceptance_criteria, created_at, updated_at)
+                VALUES (:name, :name, :ref, :repo, :project, '[]', CURRENT_TIMESTAMP,
+                        CURRENT_TIMESTAMP)
+                """
+            ),
+            [
+                {"name": name, "ref": ref, "repo": repo, "project": project}
+                for name, ref, repo, project, _, _ in cases
+            ],
+        )
+
+    assert db.bootstrap_schema(url) == "upgraded"
+    with engine.connect() as conn:
+        cards = conn.execute(text("SELECT card_key, repository_id, project_id FROM cards"))
+        assert {name: (repo, project) for name, repo, project in cards} == {
+            name: (repo, project) for name, _, _, _, repo, project in cases
+        }
+        defaults = conn.execute(text("SELECT DISTINCT import_enabled, source FROM git_repository"))
+        assert defaults.all() == [(True, "manual")]
+
+
+def test_app_boot_adds_registry_columns_to_old_unstamped_schema(old_repository_schema, monkeypatch):
+    url, engine = old_repository_schema
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE alembic_version"))
+    assert "source" not in {c["name"] for c in inspect(engine).get_columns("git_repository")}
+
+    settings = Settings(
+        database_url=url, subscribe_upstreams=False, live_progress=False, import_poll=False
+    )
+    monkeypatch.setattr(app_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(db, "get_settings", lambda: settings)
+    monkeypatch.setattr(cards_module, "_cards_store", None)
+    with TestClient(create_app()), engine.connect() as conn:
+        defaults = conn.execute(text("SELECT DISTINCT import_enabled, source FROM git_repository"))
+        assert defaults.all() == [(True, "manual")]
+
+
+_ISSUE_WRITEBACK_COLUMNS = {
+    "issue_state_wanted": ("VARCHAR(8)", True),
+    "issue_state_rev": ("INTEGER", False),
+    "issue_create_attempt": ("VARCHAR(36)", True),
+    "issue_create_target": ("VARCHAR(512)", True),
+    "issue_create_started_at": ("DATETIME", True),
+}
+
+
+@pytest.mark.parametrize("stamped", [True, False], ids=["migration", "old-schema-boot"])
+def test_issue_writeback_columns_on_existing_cards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stamped: bool
+) -> None:
+    url = f"sqlite:///{tmp_path / 'old.db'}"
+    config_ = db.alembic_config(url)
+    previous = "d471b8e3f620"
+    command.upgrade(config_, previous)
+    engine = create_engine(url)
+    insert_card = text(
+        "INSERT INTO cards (card_key, title, acceptance_criteria, created_at, updated_at)"
+        " VALUES (:key, 'Test card', '[]', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+    )
+    try:
+        with engine.begin() as conn:
+            conn.execute(insert_card, {"key": "existing"})
+            if not stamped:
+                conn.execute(text("DROP TABLE alembic_version"))
+
+        if stamped:
+            command.upgrade(config_, "head")
+        else:
+            settings = Settings(
+                database_url=url, subscribe_upstreams=False, live_progress=False, import_poll=False
+            )
+            monkeypatch.setattr(app_module, "get_settings", lambda: settings)
+            monkeypatch.setattr(db, "get_settings", lambda: settings)
+            monkeypatch.setattr(cards_module, "_cards_store", None)
+            with TestClient(create_app()):
+                card = cards_module.get_cards_store(settings).get("existing")
+                assert card is not None
+                assert _ISSUE_WRITEBACK_COLUMNS.keys().isdisjoint(card.model_dump())
+
+        columns = {
+            c["name"]: (str(c["type"]), c["nullable"]) for c in inspect(engine).get_columns("cards")
+        }
+        assert {
+            name: columns.get(name) for name in _ISSUE_WRITEBACK_COLUMNS
+        } == _ISSUE_WRITEBACK_COLUMNS
+        with engine.begin() as conn:
+            conn.execute(insert_card, {"key": "new"})
+            rows = conn.execute(
+                text(
+                    "SELECT card_key, issue_state_wanted, issue_state_rev, issue_create_attempt,"
+                    " issue_create_target, issue_create_started_at FROM cards ORDER BY card_key"
+                )
+            ).all()
+            assert [tuple(row) for row in rows] == [
+                ("existing", None, 0, None, None, None),
+                ("new", None, 0, None, None, None),
+            ]
+
+        if stamped:
+            command.downgrade(config_, previous)
+            assert _ISSUE_WRITEBACK_COLUMNS.keys().isdisjoint(
+                c["name"] for c in inspect(engine).get_columns("cards")
+            )
+            with engine.connect() as conn:
+                assert conn.scalars(text("SELECT card_key FROM cards ORDER BY card_key")).all() == [
+                    "existing",
+                    "new",
+                ]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"repository_id": 123},
+        {"issue_ref": None},
+        {"issue_ref": ""},
+        {"issue_ref": "acme/widgets#2"},
+    ],
+)
+def test_tenant_mode_locks_tracked_issue_target(client, cards, monkeypatch, patch):
+    card = cards.create(CardCreate(title="tracked", issue_ref="acme/widgets#1"))
+    before = cards.get(card.card_key)
+    monkeypatch.setattr(card_ops, "_github", lambda *_args: pytest.fail("upstream sync was called"))
+    response = client.patch(f"/api/cards/{card.card_key}", json=patch)
+    assert (response.status_code, response.json()) == (409, {"detail": "target_locked"})
+    assert cards.get(card.card_key) == before
+
+
+def test_patch_checks_issue_ref_after_acquiring_card_lock(client, cards, monkeypatch):
+    card = cards.create(CardCreate(title="about to be tracked"))
+    lock_card = cards._lock_card
+
+    def attach_before_lock(session, card_key):
+        cards.update(card_key, {"issue_ref": "acme/widgets#1"})
+        lock_card(session, card_key)
+
+    monkeypatch.setattr(cards, "_lock_card", attach_before_lock)
+    monkeypatch.setattr(card_ops, "_github", lambda *_args: pytest.fail("upstream sync was called"))
+    response = client.patch(f"/api/cards/{card.card_key}", json={"repository_id": 123})
+    assert (response.status_code, response.json()) == (409, {"detail": "target_locked"})
+    updated = cards.get(card.card_key)
+    assert updated.issue_ref == "acme/widgets#1" and updated.repository_id is None
+
+
+def test_patch_falls_back_to_locked_path_when_card_moved(client, cards, monkeypatch):
+    card = cards.create(CardCreate(title="original", priority=5))
+    real_update = CardStore.update
+    injected = False
+    prepare_calls: list[bool] = []
+
+    def racing_update(self, card_key, changes, *, expected=None, prepare=None):
+        nonlocal injected
+        prepare_calls.append(prepare is not None)
+        if expected is not None and not injected:
+            injected = True
+            real_update(self, card_key, {"title": "concurrent"})
+        return real_update(self, card_key, changes, expected=expected, prepare=prepare)
+
+    monkeypatch.setattr(CardStore, "update", racing_update)
+    response = client.patch(f"/api/cards/{card.card_key}", json={"priority": 1})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["title"] == "concurrent"
+    assert body["priority"] == 1
+    assert injected
+    assert prepare_calls == [False, True]

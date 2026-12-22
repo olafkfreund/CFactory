@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import investigations
+from .access import CardAccess, card_access_dep
 from .api_deps import action_transport_dep, audit_dep, cards_store_dep
 from .audit import AuditStore
 from .auth import KeyStore, keystore_dep, require_scope
@@ -72,11 +73,12 @@ class DispatchInvestigation(BaseModel):
 
 
 @router.get("/api/investigations/context", dependencies=[Depends(investigation_read)])
-def investigation_context(
+def investigation_context(  # noqa: PLR0913 — FastAPI dependencies
     store: Annotated[CardStore, Depends(cards_store_dep)],
     audit: Annotated[AuditStore, Depends(audit_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
     actor: Annotated[str, Depends(identity_dep)],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
     repository_id: int | None = None,
 ) -> dict[str, object]:
     try:
@@ -86,18 +88,20 @@ def investigation_context(
             repository_id,
             AuditContext(audit, actor, endpoint=REST_ENDPOINT),
             transport,
+            access=access,
         )
     except investigations.InvestigationError as exc:
         raise _refuse(exc.status, exc.reason) from None
 
 
 @router.post("/api/investigations/cards", dependencies=[Depends(investigation_write("create"))])
-def create_investigation_card(
+def create_investigation_card(  # noqa: PLR0913 — FastAPI dependencies
     body: CreateInvestigationCard,
     store: Annotated[CardStore, Depends(cards_store_dep)],
     audit: Annotated[AuditStore, Depends(audit_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
     actor: Annotated[str, Depends(identity_dep)],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> Card:
     try:
         return investigations.create_card(
@@ -107,6 +111,7 @@ def create_investigation_card(
             body.request,
             body.repository_id,
             transport,
+            access=access,
         )
     except investigations.InvestigationError as exc:
         raise _refuse(exc.status, exc.reason) from None
@@ -122,6 +127,7 @@ def dispatch_investigation(  # noqa: PLR0913 — FastAPI dependencies
     audit: Annotated[AuditStore, Depends(audit_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
     actor: Annotated[str, Depends(identity_dep)],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> dict[str, str]:
     try:
         return investigations.dispatch(
@@ -134,6 +140,7 @@ def dispatch_investigation(  # noqa: PLR0913 — FastAPI dependencies
             body.test_command,
             body.limits,
             transport,
+            access=access,
         )
     except investigations.InvestigationError as exc:
         raise _refuse(exc.status, exc.reason, exc.detail) from None
@@ -141,10 +148,12 @@ def dispatch_investigation(  # noqa: PLR0913 — FastAPI dependencies
 
 @router.get("/api/cards/{key}/investigate", dependencies=[Depends(investigation_read)])
 def recover_investigation(
-    key: str, store: Annotated[CardStore, Depends(cards_store_dep)]
+    key: str,
+    store: Annotated[CardStore, Depends(cards_store_dep)],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> dict[str, Any]:
     try:
-        return investigations.recover(store, key)
+        return investigations.recover(store, key, access=access)
     except investigations.InvestigationError as exc:
         raise _refuse(exc.status, exc.reason) from None
 
@@ -155,9 +164,10 @@ def get_investigation(
     run_id: str,
     store: Annotated[CardStore, Depends(cards_store_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> dict[str, Any]:
     try:
-        return investigations.get_run(store, get_settings(), key, run_id, transport)
+        return investigations.get_run(store, get_settings(), key, run_id, transport, access=access)
     except investigations.InvestigationError as exc:
         raise _refuse(exc.status, exc.reason, exc.detail) from None
 
@@ -170,13 +180,16 @@ def investigation_logs(  # noqa: PLR0913 — FastAPI dependencies
     run_id: str,
     store: Annotated[CardStore, Depends(cards_store_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
     after: int = 0,
     limit: int = 100,
 ) -> dict[str, Any]:
     if after < 0 or not 1 <= limit <= 500:  # noqa: PLR2004 — upstream limit
         raise _refuse(422, "invalid_cursor")
     try:
-        return investigations.logs(store, get_settings(), key, run_id, after, limit, transport)
+        return investigations.logs(
+            store, get_settings(), key, run_id, after, limit, transport, access=access
+        )
     except investigations.InvestigationError as exc:
         raise _refuse(exc.status, exc.reason, exc.detail) from None
 
@@ -192,10 +205,11 @@ def lease_investigation(  # noqa: PLR0913 — FastAPI dependencies
     audit: Annotated[AuditStore, Depends(audit_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
     actor: Annotated[str, Depends(identity_dep)],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> dict[str, Any]:
     try:
         return investigations.lease(
-            store, AuditContext(audit, actor), get_settings(), key, run_id, transport
+            store, AuditContext(audit, actor), get_settings(), key, run_id, transport, access=access
         )
     except investigations.InvestigationError as exc:
         raise _refuse(exc.status, exc.reason, exc.detail) from None
@@ -212,10 +226,11 @@ def stop_investigation(  # noqa: PLR0913 — FastAPI dependencies
     audit: Annotated[AuditStore, Depends(audit_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
     actor: Annotated[str, Depends(identity_dep)],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
 ) -> dict[str, Any]:
     try:
         return investigations.stop(
-            store, AuditContext(audit, actor), get_settings(), key, run_id, transport
+            store, AuditContext(audit, actor), get_settings(), key, run_id, transport, access=access
         )
     except investigations.InvestigationError as exc:
         raise _refuse(exc.status, exc.reason, exc.detail) from None

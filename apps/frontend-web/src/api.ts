@@ -678,6 +678,8 @@ export const GitRepositorySchema = z.object({
   // separate fields precisely because confusing them is easy.
   aifactory_project_id: z.string().nullable().optional(),
   default_labels: z.array(z.string()).default([]),
+  import_enabled: z.boolean().default(true),
+  source: z.enum(["manual", "registry"]).default("manual"),
   is_default: z.boolean().default(false),
   created_at: z.string().nullable().optional(),
   updated_at: z.string().nullable().optional(),
@@ -746,12 +748,63 @@ export type GitRepositoryBody = {
   default_labels?: string[];
 };
 
+export type GitRepositoryPatch = Partial<GitRepositoryBody> & { import_enabled?: boolean };
+
 function tenantPath(tenant: string, rest: string): string {
   return `/api/tenants/${encodeURIComponent(tenant)}/${rest}`;
 }
 
+const ProjectRepositorySchema = z.object({
+  repository_id: z.number(),
+  path: z.string(),
+  provider: z.string(),
+  primary: z.boolean(),
+});
+export type ProjectRepository = z.infer<typeof ProjectRepositorySchema>;
+
+const ProjectRepositoryIssueSchema = z.object({
+  path: z.string(),
+  provider: z.string(),
+  reason: z.string(),
+});
+export type ProjectRepositoryIssue = z.infer<typeof ProjectRepositoryIssueSchema>;
+
+export const TenantProjectSchema = z.object({
+  id: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  created_at: z.string(),
+  repository_ids: z.array(z.number()),
+  repo_paths: z.array(z.string()),
+  registry: z.boolean().optional(),
+  archived: z.boolean().optional(),
+  connect_required: z.boolean().optional(),
+  repositories: z.array(ProjectRepositorySchema).optional(),
+  repository_issues: z.array(ProjectRepositoryIssueSchema).optional(),
+});
+export type TenantProject = z.infer<typeof TenantProjectSchema>;
+
+export async function fetchProjects(tenant: string): Promise<TenantProject[]> {
+  return getJson(tenantPath(tenant, "projects"), z.array(TenantProjectSchema), "projects");
+}
+
 export async function fetchGitConnections(tenant: string): Promise<GitConnections> {
   return getJson(tenantPath(tenant, "git-connections"), GitConnectionsSchema, "git-connections");
+}
+
+export const ProjectResolveResponseSchema = z.union([
+  z.object({ project: TenantProjectSchema }),
+  z.object({ error: z.enum(["unknown", "ambiguous"]) }),
+]);
+export type ProjectResolveResponse = z.infer<typeof ProjectResolveResponseSchema>;
+
+export async function resolveProject(tenant: string, ref: string): Promise<ProjectResolveResponse> {
+  const params = new URLSearchParams({ ref });
+  return getJson(
+    tenantPath(tenant, `projects/resolve?${params.toString()}`),
+    ProjectResolveResponseSchema,
+    "projects resolve",
+  );
 }
 
 // The published capability matrix (RFC-0020 §3.5). What the fleet can actually
@@ -845,7 +898,7 @@ export async function createGitRepository(
 export async function updateGitRepository(
   tenant: string,
   id: number,
-  body: Partial<GitRepositoryBody>,
+  body: GitRepositoryPatch,
 ): Promise<GitRepository> {
   return sendJson(
     "PATCH",
@@ -1621,6 +1674,8 @@ export const CardSchema = z
     // Null/absent means the tenant DEFAULT repository, which is what every card
     // created before there was more than one means.
     repository_id: z.number().nullish(),
+    // The AIFactory project this card belongs to (#575); null = none yet.
+    project_id: z.string().nullish(),
     issue_state: z.string().nullish(),
     labels: z.array(z.string()).default([]),
     // Why the last sync with the git host failed, or null when it succeeded.
@@ -1679,14 +1734,18 @@ export type CardFilters = Partial<
 export type CardPatch = Partial<
   Pick<
     Card,
-    "title" | "acceptance_criteria" | "status" | "priority" | "tier" | "assignee" | "milestone"
+    | "title"
+    | "acceptance_criteria"
+    | "status"
+    | "priority"
+    | "tier"
+    | "assignee"
+    | "milestone"
+    | "repository_id"
   >
 >;
 
-export type CardCreate = Pick<Card, "title"> &
-  Partial<
-    Pick<Card, "acceptance_criteria" | "status" | "priority" | "tier" | "assignee" | "milestone">
-  >;
+export type CardCreate = Pick<Card, "title"> & CardPatch;
 
 export async function fetchCards(filters: CardFilters = {}): Promise<Card[]> {
   const params = new URLSearchParams(
@@ -1707,6 +1766,31 @@ export async function createCard(card: CardCreate): Promise<Card> {
 
 export async function patchCard(cardKey: string, patch: CardPatch): Promise<Card> {
   return sendJson("PATCH", `/api/cards/${encodeURIComponent(cardKey)}`, patch, CardSchema);
+}
+
+const PendingIssueStateSchema = z.object({
+  card_key: z.string(),
+  wanted: z.enum(["closed", "open"]),
+  issue_ref: z.string(),
+});
+export type PendingIssueState = z.infer<typeof PendingIssueStateSchema>;
+
+export async function fetchPendingIssueStates(tenant: string): Promise<PendingIssueState[]> {
+  const result = await getJson(
+    tenantPath(tenant, "cards/issue-state-pending"),
+    z.object({ pending: z.array(PendingIssueStateSchema) }),
+    "pending issue states",
+  );
+  return result.pending;
+}
+
+export async function confirmIssueState(cardKey: string, wanted: PendingIssueState["wanted"]) {
+  return sendJson(
+    "POST",
+    `/api/cards/${encodeURIComponent(cardKey)}/actions/issue-state`,
+    { wanted },
+    z.object({ ok: z.boolean(), error: z.string().nullable() }),
+  );
 }
 
 // One imported issue comment (Factory#375). `body` is third-party markdown and

@@ -1,0 +1,4 @@
+# Test-only: the Factory model checker that scripts/model_check_cfactory_card.py
+# runs (CFactory#617). The commit must equal engine_commit in
+# cfactory-card-lifecycle.json; the runner refuses any other installed origin.
+factory-cli @ git+https://github.com/olafkfreund/Factory.git@c18105585ecaf0064d3632082cf9fbb6ea41aa0a#subdirectory=shared/factory-cli

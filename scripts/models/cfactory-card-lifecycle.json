@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "model": "cfactory-card-lifecycle",
+  "engine_commit": "c18105585ecaf0064d3632082cf9fbb6ea41aa0a",
+  "engine_sha256": {
+    "model_checker.py": "176db8e4cdfe2a0a3494841be11bffc415fd7506cb4c76372ad53d05564fd505",
+    "model_report.py": "34cd829a0622050dfeb46942d11774a4e2799aee88d2f67199586733e73a9691"
+  }
+}

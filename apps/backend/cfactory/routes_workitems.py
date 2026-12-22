@@ -97,7 +97,7 @@ def get_tokens_by_worker(
     return token_by_worker(store)
 
 
-@router.get("/api/tasks/{correlation_key}/worker-progress")
+@router.get("/api/tasks/{correlation_key:path}/worker-progress")
 def get_worker_progress(
     correlation_key: str,
     store: Annotated[WorkItemStore, Depends(store_dep)],
@@ -113,7 +113,7 @@ def get_worker_progress(
     return worker_progress(store, correlation_key)
 
 
-@router.get("/api/tasks/{correlation_key}/cost-routing")
+@router.get("/api/tasks/{correlation_key:path}/cost-routing")
 def get_cost_routing(
     correlation_key: str,
     store: Annotated[WorkItemStore, Depends(store_dep)],
@@ -146,47 +146,9 @@ def get_anomalies(store: Annotated[WorkItemStore, Depends(store_dep)]) -> dict[s
     return {"count": len(found), "anomalies": found}
 
 
-@router.get("/api/workitems/{correlation_key}")
-def get_workitem(
-    correlation_key: str,
-    store: Annotated[WorkItemStore, Depends(store_dep)],
-) -> dict[str, object]:
-    wi = store.get(correlation_key)
-    if wi is None:
-        raise HTTPException(status_code=404, detail=f"no work item for {correlation_key!r}")
-    return wi.model_dump(mode="json")
-
-
-@router.get("/api/workitems/{correlation_key}/timeline")
-def get_timeline(
-    correlation_key: str,
-    store: Annotated[WorkItemStore, Depends(store_dep)],
-) -> dict[str, object]:
-    summary = summarize_timeline(store, correlation_key)
-    if summary is None:
-        raise HTTPException(status_code=404, detail=f"no work item for {correlation_key!r}")
-    return summary
-
-
-@router.get("/api/workitems/{correlation_key}/process")
-async def get_process(
-    correlation_key: str,
-    store: Annotated[WorkItemStore, Depends(store_dep)],
-    adapters: Annotated[list[BaseHTTPAdapter], Depends(adapters_dep)],
-) -> dict[str, object]:
-    """Rich live process detail for the work item's code task (#45).
-
-    Proxies + normalizes the active AIFactory task (phase, progress %, current
-    subtask, subtask list) from its REST detail endpoint. Best-effort:
-    ``available: false`` when there's no task or the service is unreachable."""
-    try:
-        return await run_in_threadpool(build_process_detail, store, adapters, correlation_key)
-    finally:
-        for adapter in adapters:
-            adapter.close()
-
-
-@router.get("/api/workitems/{correlation_key}/evidence/{kind}/{name}")
+# Order matters with the path converter (#603): evidence first (a file may be named
+# "timeline" or "process"), bare detail last.
+@router.get("/api/workitems/{correlation_key:path}/evidence/{kind}/{name}")
 async def get_evidence_media(
     correlation_key: str,
     kind: str,
@@ -223,3 +185,44 @@ async def get_evidence_media(
     finally:
         for adapter in adapters:
             adapter.close()
+
+
+@router.get("/api/workitems/{correlation_key:path}/timeline")
+def get_timeline(
+    correlation_key: str,
+    store: Annotated[WorkItemStore, Depends(store_dep)],
+) -> dict[str, object]:
+    summary = summarize_timeline(store, correlation_key)
+    if summary is None:
+        raise HTTPException(status_code=404, detail=f"no work item for {correlation_key!r}")
+    return summary
+
+
+@router.get("/api/workitems/{correlation_key:path}/process")
+async def get_process(
+    correlation_key: str,
+    store: Annotated[WorkItemStore, Depends(store_dep)],
+    adapters: Annotated[list[BaseHTTPAdapter], Depends(adapters_dep)],
+) -> dict[str, object]:
+    """Rich live process detail for the work item's code task (#45).
+
+    Proxies + normalizes the active AIFactory task (phase, progress %, current
+    subtask, subtask list) from its REST detail endpoint. Best-effort:
+    ``available: false`` when there's no task or the service is unreachable."""
+    try:
+        return await run_in_threadpool(build_process_detail, store, adapters, correlation_key)
+    finally:
+        for adapter in adapters:
+            adapter.close()
+
+
+# Keep last: the path converter also matches every /api/workitems/<key>/<suffix> route above (#603).
+@router.get("/api/workitems/{correlation_key:path}")
+def get_workitem(
+    correlation_key: str,
+    store: Annotated[WorkItemStore, Depends(store_dep)],
+) -> dict[str, object]:
+    wi = store.get(correlation_key)
+    if wi is None:
+        raise HTTPException(status_code=404, detail=f"no work item for {correlation_key!r}")
+    return wi.model_dump(mode="json")

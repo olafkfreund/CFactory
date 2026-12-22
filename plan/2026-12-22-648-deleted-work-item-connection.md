@@ -201,3 +201,10 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex-plan r1: 6 findings
+- codex-plan r1 F1 [blocker] the release test expected 409 for a PATCH naming the current repository, which is a no-op 200 => fixed (1c32a67)
+- codex-plan r1 F2 [blocker] a host re-created in another letter case releases the attempt, so a duplicate is possible => rejected: the approved intent names the #646 rule, whose spec (D6) records this case as known and accepted; changing the identity rule leaves the intent. Spec risk and guide sentence added (1c32a67)
+- codex-plan r1 F3 [blocker] the model pytest command had no import path => fixed (1c32a67)
+- codex-plan r1 F4 the sync assertion did not check the attempt right after the sync => fixed (1c32a67)
+- codex-plan r1 F5 rollback does not restore released cards => fixed (1c32a67)
+- codex-plan r1 F6 the full-suite command did not put the venv tools on PATH => fixed (1c32a67)

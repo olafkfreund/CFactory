@@ -171,6 +171,7 @@ def test_one_failing_identity_does_not_stop_the_others(env, clock):
     clock.now += 2
     _push(_workitem(env, "beta-1"))
     assert [_keys(m) for m in bob.got] == [{"beta-1"}]
+    assert ("default", "bob@example.com") not in visibility._unavailable
 
 
 def test_a_removed_role_stops_pushes_within_the_grants_ttl(env, clock):
@@ -217,6 +218,27 @@ def test_a_viewer_expiring_during_a_slow_send_is_sent_nothing(env, monkeypatch):
     slow, late = asyncio.run(run())
     assert len(slow.got) == 1
     assert late.got == []
+
+
+def test_a_role_removed_during_a_slow_send_is_honoured(env, clock):
+    env.items()
+
+    class _Slow(_Socket):
+        async def send_json(self, message: dict) -> None:
+            env.people["alice"] = (False, {})
+            clock.now += 120
+            await super().send_json(message)
+
+    async def run() -> list[_Socket]:
+        sockets = [_Slow(), _Socket(), _Socket()]
+        for socket, person in zip(sockets, ("owner", "alice", "owner"), strict=True):
+            await get_manager().connect(socket, None, _viewer(env, person))
+        await get_manager().broadcast(_workitem(env, "alpha-1"))
+        return sockets
+
+    slow, removed, kept = asyncio.run(run())
+    assert len(slow.got) == 1 and len(kept.got) == 1
+    assert removed.got == []
 
 
 def test_a_viewer_gets_nothing_of_another_tenant(make_env):

@@ -550,6 +550,11 @@ At `a1f12cb` plus the evidence commit, and again after the CodeQL fixes, tempora
   check` and `ruff format --check` on the CI paths, `ratchet_lint.py`,
   `dump_api_contract.py --check` and `openapi-spec-validator` passed. Model not
   re-run: no model input changed.
+- After the fourth diff review (re-judge after a slow send): `pytest -q -n 6`
+  2139 passed, 1 skipped; `ruff check`, `ruff format --check`,
+  `ratchet_lint.py` (ruff and mypy), `dump_api_contract.py --check` and
+  `openapi-spec-validator` passed. With the re-judge or the failure-entry
+  removal taken out, its test fails. Model not re-run: no model input changed.
 - Not run: PostgreSQL, a browser against a real auth proxy.
 
 ## Review triage
@@ -614,3 +619,8 @@ were judged not blocking. The F1 tests were not reviewed again.
 - codex-diff r3 F1 a viewer whose token expired during an earlier, slow send still got that batch => fixed (a per-send expiry check, with a test that failed without it)
 - codex-diff r3 F2 the socket `Origin` check ignores port and scheme => accepted, no change: the approved hostname rule, not a regression; limit recorded in Deviations
 - codex-diff r3 F3 `/api/progress` reads the store version once per record for a restricted caller => accepted, no change: efficiency only, a batched read is a follow-up
+
+- codex-diff r4: 3 findings
+- codex-diff r4 F1 one batch's grants decision could be used after a role was removed, for as long as an earlier send stalled => fixed (a viewer is judged again when more than a second has passed, with a test that failed without it)
+- codex-diff r4 F2 the close-at-expiry timer starts only after the first snapshot send returns => accepted, no change: every send rechecks expiry, so no data goes out after it; a stalled send only delays the 1008 close
+- codex-diff r4 F3 remembered grants failures were never removed => fixed (an entry is dropped once that identity's grants are read again)

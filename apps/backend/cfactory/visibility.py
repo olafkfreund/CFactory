@@ -267,7 +267,9 @@ def _access(viewer: Viewer) -> CardAccess | None:
     if time.monotonic() < _unavailable.get(viewer.key, 0.0):
         return None
     try:
-        return access_for(viewer.settings, viewer.identity, viewer.transport)
+        access = access_for(viewer.settings, viewer.identity, viewer.transport)
+        _unavailable.pop(viewer.key, None)
+        return access
     except GrantsUnavailable:
         _unavailable[viewer.key] = time.monotonic() + _GRANTS_RETRY_SECONDS
     except Exception as exc:  # noqa: BLE001 — fail closed, one identity at a time

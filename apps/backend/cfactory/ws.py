@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import time
 from functools import cache
 from typing import Any, Protocol
 
 from fastapi import WebSocket
 from starlette.concurrency import run_in_threadpool
+
+# How long one batch's filtering decision is used before a viewer is judged again.
+_DECISION_SECONDS = 1.0
 
 
 class Viewer(Protocol):
@@ -82,7 +86,13 @@ class ConnectionManager:
             return
         viewers = list(filtered.values())
         payloads = await viewers[0].filter_batch(viewers, message, progress)
-        for (ws, viewer), payload in zip(filtered.items(), payloads, strict=True):
+        decided = time.monotonic()
+        for (ws, viewer), batched in zip(filtered.items(), payloads, strict=True):
+            # An earlier, slow send can also outlast a role: judge this viewer again.
+            stale = time.monotonic() - decided > _DECISION_SECONDS
+            payload = (
+                (await viewer.filter_batch([viewer], message, progress))[0] if stale else batched
+            )
             # Rechecked per send: an earlier, slow send can outlast a token.
             if payload is not None and not viewer.expired:
                 await self._send_one(ws, payload)

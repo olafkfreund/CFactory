@@ -25,7 +25,6 @@ files:
   - apps/backend/cfactory/registry.py
   - apps/backend/cfactory/progress.py
   - apps/backend/cfactory/access.py
-  - apps/backend/cfactory/api_deps.py
   - apps/backend/cfactory/routes_workitems.py
   - apps/backend/cfactory/routes_actions.py
   - apps/backend/cfactory/routes_copilot.py
@@ -200,7 +199,7 @@ merge without step 3. Each heavy step starts with its failing test.
      existing rows only; `reports(keys) -> {key: repo_reports}`;
      `restricted(predicate)` - a copied view whose `get()` (732) and `list()`
      (737) drop rows where `predicate(row.repo_reports)` is false. `reports()`
-     applies it too. Upserts are not filtered.
+     and `version()` apply it too. Upserts are not filtered.
    - `store.py`: `version(key) -> (created_at, updated_at, repo_reports) |
      None` (every content write moves `updated_at`) and
      `delete(key, expected=None)` (767-781): with `expected`, delete only if

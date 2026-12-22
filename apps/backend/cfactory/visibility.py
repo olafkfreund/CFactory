@@ -54,7 +54,7 @@ _unavailable: dict[tuple[str, str | None], float] = {}  # identity -> do not ask
 
 def repo_table(cards: CardStore, settings: Settings) -> RepoTable:
     """The tenant's connected repositories. With a registry, a row keeps its
-    project only while a fresh snapshot lists it there."""
+    project only while a fresh snapshot lists it under that project and no other."""
     bound = settings.registry_binding(cards.tenant) is not None
     # Refreshed first: reconciliation moves the rows read below.
     snapshot = (
@@ -65,17 +65,22 @@ def repo_table(cards: CardStore, settings: Settings) -> RepoTable:
     connections = cards.connections()
     providers = {c.id: c.provider for c in connections}
     hosts = connection_index(connections)
-    listed = {
-        (project.id, match)
-        for project in snapshot
-        for repo in project.repositories
-        if not isinstance(match := match_repository(repo, hosts), str)
-    }
+    listed: dict[tuple[int, str], set[str]] = {}
+    claimed: dict[tuple[int, str], set[str]] = {}
+    for project in snapshot:
+        for repo in project.repositories:
+            # A claim counts whatever the registry says of its state; a link needs "ok".
+            as_ok = repo.model_copy(update={"status": "ok"})
+            if not isinstance(match := match_repository(as_ok, hosts), str):
+                claimed.setdefault(match, set()).add(project.id)
+                if repo.status == "ok":
+                    listed.setdefault(match, set()).add(project.id)
     table: dict[str, list[tuple[str, str | None]]] = {}
     for row in cards.repositories():
         path = row.project.casefold()
         project_id = row.aifactory_project_id
-        if bound and (project_id, (row.connection_id, path)) not in listed:
+        key = (row.connection_id, path)
+        if bound and not (listed.get(key) == claimed.get(key) == {project_id}):
             project_id = None
         table.setdefault(path, []).append((providers.get(row.connection_id, ""), project_id))
     return table
@@ -95,6 +100,12 @@ def project_of(reports: Reports, table: RepoTable) -> str | None:
                 return None
             found.update(matches)
     return found.pop() if len(found) == 1 else None
+
+
+def with_report(reports: Reports, writer: str, repo: str | None) -> Reports:
+    """``reports`` plus what ``writer`` says now, not yet recorded. Upstream content
+    fetched live is judged by it as well as by the row."""
+    return {**reports, writer: [*reports.get(writer, []), repo]} if repo else reports
 
 
 def restrict(  # noqa: PLR0913 — the caller's access and the stores it is judged from
@@ -329,18 +340,18 @@ class ConsoleGate:
     def __init__(self, viewer: Viewer, correlation_key: str) -> None:
         self._viewer = viewer
         self._key = correlation_key
-        self._item: tuple[Reports, str | None] = ({}, None)
+        self._item: tuple[Reports, RepoTable] = ({}, {})
         self._fresh_until = 0.0
 
-    def _load(self) -> tuple[Reports, str | None]:
+    def _load(self) -> tuple[Reports, RepoTable]:
         viewer, tenant = self._viewer, self._viewer.identity.tenant
         reports = viewer.store.scoped(tenant).reports([self._key]).get(self._key)
         if reports is None:
-            return {}, None
-        table = repo_table(viewer.cards.scoped(tenant), viewer.settings)
-        return reports, project_of(reports, table)
+            return {}, {}
+        return reports, repo_table(viewer.cards.scoped(tenant), viewer.settings)
 
-    def allowed(self, spec_id: str) -> bool:
+    def allowed(self, spec_id: str, repo: str | None = None) -> bool:
+        """``repo`` is what the upstream reports for the task now."""
         viewer = self._viewer
         try:
             access = access_for(viewer.settings, viewer.identity, viewer.transport)
@@ -350,8 +361,11 @@ class ConsoleGate:
             if now >= self._fresh_until:
                 self._item = self._load()
                 self._fresh_until = now + _ITEM_TTL_SECONDS
-            reports, project_id = self._item
-            return writer_id("aifactory", spec_id) in reports and access.project_visible(project_id)
+            reports, table = self._item
+            writer = writer_id("aifactory", spec_id)
+            if writer not in reports:
+                return False
+            return access.project_visible(project_of(with_report(reports, writer, repo), table))
         except Exception as exc:  # noqa: BLE001 — any doubt closes the console
             logger.warning("live agent: access check failed (%s)", type(exc).__name__)
             return False

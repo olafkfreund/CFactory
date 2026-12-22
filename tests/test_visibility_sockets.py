@@ -305,6 +305,13 @@ def test_hidden_and_unknown_consoles_answer_alike(env, task_id, key, person):
     assert dialled == {}
 
 
+def test_the_console_judges_what_the_task_reports_now(env):
+    env.items()
+    gate = visibility.ConsoleGate(_viewer(env, "alice"), "alpha-1")
+    assert gate.allowed("t-alpha-1", "acme/alpha")
+    assert not gate.allowed("t-alpha-1", "acme/beta")
+
+
 def test_the_console_gate_follows_grants_and_writers(env, clock):
     env.items()
     gate = visibility.ConsoleGate(_viewer(env, "alice"), "alpha-1")

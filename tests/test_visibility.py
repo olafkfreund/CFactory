@@ -24,7 +24,7 @@ from cfactory import (
     visibility,
     ws,
 )
-from cfactory.adapters import AIFactoryAdapter
+from cfactory.adapters import AdapterItem, AIFactoryAdapter
 from cfactory.api_deps import action_transport_dep
 from cfactory.app import create_app
 from cfactory.db import alembic_config
@@ -383,6 +383,39 @@ def test_a_manual_row_the_registry_moved_maps_to_neither(make_env, monkeypatch):
     snapshot = (_registry_project("p-beta", "alpha"),)
     monkeypatch.setattr(registry, "fetch_registry", lambda *_a, **_k: snapshot)
     assert _project(env, "alpha-1") is None
+
+
+@pytest.mark.parametrize("state", ["ok", "conflict"])
+def test_a_repository_two_projects_list_maps_to_neither(make_env, monkeypatch, state):
+    env = make_env(AIFACTORY_REGISTRY="org-one:test-registry-credential")
+    env.event("alpha-1", "acme/alpha")
+    other = _registry_project("p-beta", "alpha")
+    claim = other.repositories[0].model_copy(update={"status": state})
+    snapshot = (
+        _registry_project("p-alpha", "alpha"),
+        other.model_copy(update={"repositories": (claim,)}),
+    )
+    monkeypatch.setattr(registry, "fetch_registry", lambda *_a, **_k: snapshot)
+    assert _project(env, "alpha-1") is None
+
+
+def test_tasks_sharing_a_key_are_recorded_on_one_row(env, monkeypatch):
+    env.event("k", "acme/alpha")
+    items = [
+        AdapterItem(correlation_key="k", service=Service.AIFACTORY, task_id=name)
+        for name in ("one", "two")
+    ]
+    writing = env.store._writing
+    transactions: list[int] = []
+
+    def counted():
+        transactions.append(1)
+        return writing()
+
+    monkeypatch.setattr(env.store, "_writing", counted)
+    assert env.store.record_writers(items) == {"k": env.store.version("k")[0]}
+    assert len(transactions) == 1
+    assert {"aifactory:one", "aifactory:two"} <= set(env.store.reports(["k"])["k"])
 
 
 # ── report sources and trust ─────────────────────────────────────────────────

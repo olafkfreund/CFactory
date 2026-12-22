@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import quote
@@ -31,7 +32,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 from .adapters.aifactory import AIFactoryAdapter
-from .adapters.base import AdapterError
+from .adapters.base import AdapterError, AdapterItem
 from .config import Settings
 
 log = logging.getLogger("cfactory.live_agent_proxy")
@@ -39,6 +40,7 @@ log = logging.getLogger("cfactory.live_agent_proxy")
 # WebSocket close codes (4000-4999 are application-defined).
 WS_NO_AGENT = 4404  # no live agent for this correlation key
 WS_UPSTREAM_DOWN = 1011  # upstream console unreachable / errored
+WS_POLICY = 1008  # the viewer's token ran out
 
 # Injectable so tests can supply a fake upstream instead of a real socket.
 ConnectFn = Callable[..., Any]
@@ -46,8 +48,8 @@ ConnectFn = Callable[..., Any]
 Permitted = Callable[[], Awaitable[bool]]
 
 
-def resolve_spec_id(adapter: AIFactoryAdapter, correlation_key: str) -> str | None:
-    """Map a cockpit correlation key back to the AIFactory ``spec_id``.
+def resolve_task(adapter: AIFactoryAdapter, correlation_key: str) -> AdapterItem | None:
+    """The AIFactory task list row for a cockpit correlation key.
 
     The cockpit keys agents by correlation key (often a GitHub issue number); the
     upstream console is addressed by ``spec_id`` (the task id). We look it up in
@@ -55,8 +57,14 @@ def resolve_spec_id(adapter: AIFactoryAdapter, correlation_key: str) -> str | No
     """
     for item in adapter.list_items():
         if item.correlation_key == correlation_key:
-            return item.task_id
+            return item
     return None
+
+
+def resolve_spec_id(adapter: AIFactoryAdapter, correlation_key: str) -> str | None:
+    """Map a cockpit correlation key back to the AIFactory ``spec_id``."""
+    item = resolve_task(adapter, correlation_key)
+    return None if item is None else item.task_id
 
 
 def upstream_ws_url(settings: Settings, spec_id: str) -> str:
@@ -92,8 +100,12 @@ def is_control_frame(raw: str | bytes) -> bool:
     return isinstance(data, dict) and data.get("type") == "connected"
 
 
+def _expired(expires: float | None) -> bool:
+    return expires is not None and time.time() >= expires
+
+
 async def _pump_upstream_to_cockpit(
-    cockpit: WebSocket, upstream: Any, permitted: Permitted | None
+    cockpit: WebSocket, upstream: Any, permitted: Permitted | None, expires: float | None
 ) -> None:
     """Forward upstream pane frames to the cockpit, dropping control frames."""
     async for raw in upstream:
@@ -101,6 +113,9 @@ async def _pump_upstream_to_cockpit(
             continue
         if permitted is not None and not await permitted():
             await _close(cockpit, WS_NO_AGENT, "no live agent for key")
+            return
+        if _expired(expires):  # checked last: the check above can take a while
+            await _close(cockpit, WS_POLICY, "token expired")
             return
         if isinstance(raw, (bytes, bytearray)):
             await cockpit.send_bytes(bytes(raw))
@@ -124,14 +139,14 @@ async def proxy_agent_console(  # noqa: PLR0913 — flat params for the one prox
     settings: Settings,
     *,
     connect: ConnectFn = websockets.connect,
-    allowed: Callable[[str], bool] | None = None,
-    seconds_left: float | None = None,
+    allowed: Callable[[str, str | None], bool] | None = None,
+    expires: float | None = None,
 ) -> None:
     """Accept the cockpit socket and bridge it to the upstream rmux console.
 
-    ``allowed(spec_id)`` gates a grants viewer (#636): asked before connecting and
-    before each frame. A refusal looks like no agent at all. ``seconds_left`` ends
-    the session when the viewer's token does.
+    ``allowed(spec_id, repo)`` gates a grants viewer (#636): asked before connecting
+    and before each frame. A refusal looks like no agent at all. ``expires`` (epoch
+    seconds) is the viewer's token deadline, for setup and delivery alike.
     """
     await cockpit.accept()
 
@@ -139,23 +154,27 @@ async def proxy_agent_console(  # noqa: PLR0913 — flat params for the one prox
         await _close(cockpit, WS_NO_AGENT, "live agents disabled upstream")
         return
     try:
-        spec_id = await run_in_threadpool(resolve_spec_id, adapter, correlation_key)
+        item = await run_in_threadpool(resolve_task, adapter, correlation_key)
     except AdapterError:
-        spec_id = None
+        item = None
     permitted: Permitted | None = None
-    if allowed is not None and spec_id is not None:
+    if allowed is not None and item is not None:
 
         async def permitted() -> bool:
-            return await run_in_threadpool(allowed, spec_id)
+            return await run_in_threadpool(allowed, item.task_id, item.repo)
 
-    if spec_id is None or (permitted is not None and not await permitted()):
+    if item is None or (permitted is not None and not await permitted()):
         await _close(cockpit, WS_NO_AGENT, "no live agent for key")
         return
+    if _expired(expires):
+        await _close(cockpit, WS_POLICY, "token expired")
+        return
+    spec_id = item.task_id
 
     url = upstream_ws_url(settings, spec_id)
     try:
         async with connect(url, additional_headers=_auth_headers(settings)) as upstream:
-            await _bridge(cockpit, upstream, permitted, seconds_left)
+            await _bridge(cockpit, upstream, permitted, expires)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — upstream down/closed is expected, not fatal
@@ -167,19 +186,19 @@ async def _bridge(
     cockpit: WebSocket,
     upstream: Any,
     permitted: Permitted | None = None,
-    seconds_left: float | None = None,
+    expires: float | None = None,
 ) -> None:
     """Run both directions until either side ends or the token does, then tear down."""
-    up = asyncio.create_task(_pump_upstream_to_cockpit(cockpit, upstream, permitted))
+    up = asyncio.create_task(_pump_upstream_to_cockpit(cockpit, upstream, permitted, expires))
     down = asyncio.create_task(_drain_cockpit(cockpit))
     try:
         done, _ = await asyncio.wait(
             {up, down},
-            timeout=None if seconds_left is None else max(seconds_left, 0),
+            timeout=None if expires is None else max(expires - time.time(), 0),
             return_when=asyncio.FIRST_COMPLETED,
         )
         if not done:
-            await _close(cockpit, 1008, "token expired")
+            await _close(cockpit, WS_POLICY, "token expired")
     finally:
         for task in (up, down):
             if not task.done():

@@ -23,15 +23,29 @@ from .cards import CardStore
 from .config import get_settings
 from .live_agent_proxy import ConnectFn, proxy_agent_console
 from .live_agents import (
+    LiveAgent,
     LiveAgentsResult,
     discover_live_agents,
     discover_tfactory_agents,
 )
 from .models import Service
-from .store import WorkItemStore, writer_id
-from .visibility import ConsoleGate, authorize_socket, visible_access_dep, visible_store_dep
+from .store import Reports, WorkItemStore, writer_id
+from .visibility import (
+    ConsoleGate,
+    authorize_socket,
+    visible_access_dep,
+    visible_store_dep,
+    with_report,
+)
 
 router = APIRouter(tags=["live-agents"])
+
+
+def _agent_visible(store: WorkItemStore, reports: Reports, agent: LiveAgent) -> bool:
+    """An agent shows only when its own task wrote the visible row, and the row
+    stays visible with what the task reports now (#636)."""
+    writer = writer_id(agent.service.value, agent.spec_id)
+    return writer in reports and store.allows(with_report(reports, writer, agent.repo))
 
 
 @router.get("/api/live-agents")
@@ -66,13 +80,8 @@ async def get_live_agents(
             adapter.close()
     agents = result.agents
     if access.restricted:
-        # #636: an agent shows only when its own task wrote the visible row.
-        writers = await run_in_threadpool(store.reports, [a.correlation_key for a in agents])
-        agents = [
-            a
-            for a in agents
-            if writer_id(a.service.value, a.spec_id) in writers.get(a.correlation_key, {})
-        ]
+        rows = await run_in_threadpool(store.reports, [a.correlation_key for a in agents])
+        agents = [a for a in agents if _agent_visible(store, rows.get(a.correlation_key, {}), a)]
     return {
         "rmux_enabled": result.rmux_enabled,
         "count": len(agents),
@@ -118,7 +127,7 @@ async def live_agent_ws(  # noqa: PLR0913 — FastAPI dependency declarations
             settings,
             connect=connect,
             allowed=None if gate is None else gate.allowed,
-            seconds_left=None if viewer is None else viewer.seconds_left(),
+            expires=None if viewer is None else viewer.identity.expires,
         )
     finally:
         for adapter in adapters:

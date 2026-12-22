@@ -181,6 +181,17 @@ def test_live_agents_lists_only_recorded_tasks_of_visible_items(env):
     assert _get(env, "/api/live-agents", "owner").json()["count"] == 4
 
 
+def test_a_task_now_reporting_another_repository_is_not_listed(env):
+    env.items()
+    task = {"id": "t-alpha-1", "status": "coding", "correlation_key": "alpha-1"}
+    _agents(env, task | {"repo": "acme/beta"})
+    assert _get(env, "/api/live-agents", "alice").json()["count"] == 0
+    assert _get(env, "/api/live-agents", "owner").json()["count"] == 1
+    _agents(env, task | {"repo": "acme/alpha"})
+    listed = _get(env, "/api/live-agents", "alice").json()
+    assert listed["count"] == 1 and "repo" not in listed["agents"][0]
+
+
 def test_the_copilot_reads_the_callers_board(env):
     env.items()
     seen: list[str] = []

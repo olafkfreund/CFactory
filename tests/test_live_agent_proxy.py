@@ -8,6 +8,7 @@ clean close on an unknown key.
 from __future__ import annotations
 
 import asyncio
+import time
 
 import httpx
 import pytest
@@ -215,7 +216,18 @@ def test_each_frame_asks_again_and_a_refusal_looks_like_no_agent():
 def test_the_session_ends_with_the_token():
     async def run():
         cockpit = _Cockpit()
-        await _bridge(cockpit, _QuietUpstream([]).__aiter__(), None, 0.05)
+        await _bridge(cockpit, _QuietUpstream([]).__aiter__(), None, time.time() + 0.05)
         return cockpit
 
     assert asyncio.run(run()).closed == (1008, "token expired")
+
+
+def test_no_frame_is_delivered_after_the_token_ran_out_during_setup():
+    async def run():
+        cockpit = _Cockpit()
+        await _bridge(cockpit, _FakeUpstream([PANE]).__aiter__(), None, time.time() - 1)
+        return cockpit
+
+    cockpit = asyncio.run(run())
+    assert cockpit.sent == []
+    assert cockpit.closed == (1008, "token expired")

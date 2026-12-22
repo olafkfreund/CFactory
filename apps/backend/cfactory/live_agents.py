@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .adapters.aifactory import AIFactoryAdapter
 from .adapters.base import AdapterError, BaseHTTPAdapter
@@ -43,6 +43,8 @@ class LiveAgent(BaseModel):
     # raw AIFactory URL, so no upstream token ever reaches the browser. Empty for
     # a non-streamable row.
     ws_path: str = ""
+    # #636: the repository the upstream reports now. Authorization input only.
+    repo: str | None = Field(default=None, exclude=True)
 
 
 class LiveAgentsResult(BaseModel):
@@ -74,6 +76,7 @@ def discover_live_agents(adapter: AIFactoryAdapter) -> LiveAgentsResult:
             phase=item.phase,
             status=item.status,
             ws_path=f"/api/live-agents/{quote(item.correlation_key, safe='')}/ws",
+            repo=item.repo,
         )
         for item in items
         if _is_active(item.status)
@@ -105,6 +108,7 @@ def discover_tfactory_agents(adapter: BaseHTTPAdapter) -> list[LiveAgent]:
             status=item.status,
             streamable=False,
             ws_path="",
+            repo=item.repo,
         )
         for item in items
         if _is_active(item.status)

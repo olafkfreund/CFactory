@@ -522,8 +522,12 @@ class WorkItemStore:
         view._visible = visible
         return view
 
+    def allows(self, reports: Reports) -> bool:
+        """Whether this view shows a row with these reports."""
+        return self._visible is None or self._visible(reports)
+
     def _sees(self, row: WorkItemRow) -> bool:
-        return self._visible is None or self._visible(_reports_of(row))
+        return self.allows(_reports_of(row))
 
     @contextmanager
     def _writing(self) -> Iterator[Session]:
@@ -831,15 +835,20 @@ class WorkItemStore:
             return {r.correlation_key: _reports_of(r) for r in rows if self._sees(r)}
 
     def record_writers(self, items: Iterable[AdapterItem]) -> dict[str, datetime]:
-        """Record every listed task on its existing row, owner or not, one locked
-        transaction each. Returns each found row's ``created_at``."""
-        created: dict[str, datetime] = {}
+        """Record every listed task on its existing row, owner or not: one locked
+        transaction per key, so the ``created_at`` returned for it is of the row
+        that took all of that key's writers."""
+        by_key: dict[str, list[AdapterItem]] = {}
         for item in items:
+            by_key.setdefault(item.correlation_key, []).append(item)
+        created: dict[str, datetime] = {}
+        for key, group in by_key.items():
             with self._writing() as session:
-                row = self._get_row(session, item.correlation_key, for_update=True)
+                row = self._get_row(session, key, for_update=True)
                 if row is not None:
-                    _record(row, writer_id(item.service.value, item.task_id), item.repo)
-                    created[item.correlation_key] = row.created_at
+                    for item in group:
+                        _record(row, writer_id(item.service.value, item.task_id), item.repo)
+                    created[key] = row.created_at
         return created
 
     def distrust_all(self, writer: str) -> int:

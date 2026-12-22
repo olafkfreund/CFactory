@@ -457,3 +457,11 @@ None yet: nothing is implemented.
 - codex r1 F7 import cycle through api_deps and eager repository reads => fixed (b5ead360d2)
 - codex r1 F8 /api/refresh counts disclose hidden activity => fixed (b5ead360d2)
 - codex r1 F9 the O5 check measured issue state, not isolation => fixed (b5ead360d2)
+- codex r2: 7 findings
+- codex r2 F1 [blocker] the delete version missed a new completion by a known writer => fixed (1c1ecfcc7c)
+- codex r2 F2 [blocker] progress was published before its report, and was not bound to the row => fixed (1c1ecfcc7c)
+- codex r2 F3 [blocker] a browser-key event sent before rollout became trusted data => fixed (1c1ecfcc7c)
+- codex r2 F4 [blocker] membership and proposal could read different rows => fixed (1c1ecfcc7c)
+- codex r2 F5 [blocker] a failing registry refresh kept old mappings => fixed (1c1ecfcc7c)
+- codex r2 F6 [blocker] the rollback step destroyed the writer history => fixed (1c1ecfcc7c)
+- codex r2 F7 a serialized event repo changed unrestricted payloads => fixed (1c1ecfcc7c)

@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, overload
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # The base token-usage shape (RFC-0001 v1.1 `usage` block) is the Factory hub's
 # GENERATED single source of truth, vendored + pinned at
@@ -288,6 +288,15 @@ class CompletionEvent(BaseModel):
     # ingests unchanged and the cockpit keeps today's behaviour until PFactory
     # starts sending it.
     review: dict[str, Any] | None = None
+    # #583: RFC-0001 chain block {issue_number, spec_id, branch, pr_number}. Free
+    # dict, not the vendored CorrelationBlock: a bad field must not 422 the event.
+    correlation: dict[str, Any] | None = None
+
+    @field_validator("correlation", mode="before")
+    @classmethod
+    def _correlation_dict_or_none(cls, value: Any) -> Any:
+        """A non-dict ``correlation`` is dropped, as it was before the field existed."""
+        return value if isinstance(value, dict) else None
 
     @model_validator(mode="after")
     def _reconcile_timestamps(self) -> CompletionEvent:

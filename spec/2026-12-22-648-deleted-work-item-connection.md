@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 648
 intent: intent/2026-12-22-648-deleted-work-item-connection.md
 ---

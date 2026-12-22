@@ -109,6 +109,285 @@ def test_propose_reject_review_defaults_reason(store):
     assert action.payload["reason"] == "Rejected from the cockpit."
 
 
+@pytest.mark.parametrize("reason", ["needs_input", "approval_rejected"])
+@pytest.mark.parametrize("kind", ["approve_review", "reject_review"])
+def test_paused_review_cannot_be_proposed(client, store, reason, kind):
+    _seed(store, service=Service.AIFACTORY, correlation_key="42", task_id="ai-7")
+    wi = store.get("42")
+    wi.aifactory.extra["reviewReason"] = reason
+    store.upsert_snapshot("42", Service.AIFACTORY, wi.aifactory)
+    resp = client.post("/api/actions/propose", json={"kind": kind, "correlation_key": "42"})
+    assert resp.status_code == 409
+    assert "answer in AIFactory" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize("reason", ["needs_input", "approval_rejected"])
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "/api/tasks/ai-7/worktree/create-pr",
+        "/api/tasks/ai-7/apply-correction",
+    ],
+)
+def test_execute_rechecks_live_pause_before_write(store, tmp_path, reason, endpoint):
+    paths = []
+
+    def handler(request):
+        paths.append((request.method, request.url.path))
+        return httpx.Response(200, json={"id": "ai-7", "reviewReason": reason})
+
+    app = create_app()
+    app.dependency_overrides[store_dep] = lambda: store
+    app.dependency_overrides[action_transport_dep] = lambda: httpx.MockTransport(handler)
+    app.dependency_overrides[audit_dep] = lambda: AuditStore(f"sqlite:///{tmp_path / 'audit.db'}")
+    _seed(store, service=Service.AIFACTORY, correlation_key="42", task_id="ai-7")
+    resp = TestClient(app).post(
+        "/api/actions/execute",
+        json={
+            "kind": "approve_review" if endpoint.endswith("create-pr") else "reject_review",
+            "correlation_key": "42",
+            "target_service": "aifactory",
+            "method": "POST",
+            "endpoint": endpoint,
+            "payload": {},
+            "rationale": "prepared earlier",
+        },
+    )
+    assert resp.json()["status_code"] == 409
+    assert resp.json()["ok"] is False
+    assert paths == [("GET", "/api/tasks/ai-7")]
+
+
+def test_execute_guards_apply_correction_even_with_other_action_kind(store, tmp_path):
+    paths = []
+
+    def handler(request):
+        paths.append((request.method, request.url.path))
+        return httpx.Response(200, json={"id": "ai-7", "reviewReason": "needs_input"})
+
+    app = create_app()
+    app.dependency_overrides[store_dep] = lambda: store
+    app.dependency_overrides[action_transport_dep] = lambda: httpx.MockTransport(handler)
+    app.dependency_overrides[audit_dep] = lambda: AuditStore(f"sqlite:///{tmp_path / 'audit.db'}")
+    resp = TestClient(app).post(
+        "/api/actions/execute",
+        json={
+            "kind": "recover",
+            "correlation_key": "42",
+            "target_service": "aifactory",
+            "method": "POST",
+            "endpoint": "/api/tasks/ai-7/apply-correction",
+            "payload": {},
+            "rationale": "prepared earlier",
+        },
+    )
+    assert resp.json()["status_code"] == 409
+    assert paths == [("GET", "/api/tasks/ai-7")]
+
+
+def _execute_against(store, tmp_path, task_body, endpoint, *, kind="recover", follow_ups=(), target="aifactory"):
+    """Run one prepared action; return the envelope and what reached AIFactory."""
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, request.url.path))
+        return httpx.Response(200, json=task_body if request.method == "GET" else {})
+
+    app = create_app()
+    app.dependency_overrides[store_dep] = lambda: store
+    app.dependency_overrides[action_transport_dep] = lambda: httpx.MockTransport(handler)
+    app.dependency_overrides[audit_dep] = lambda: AuditStore(f"sqlite:///{tmp_path / 'audit.db'}")
+    resp = TestClient(app).post(
+        "/api/actions/execute",
+        json={
+            "kind": kind,
+            "correlation_key": "42",
+            "target_service": target,
+            "method": "POST",
+            "endpoint": endpoint,
+            "payload": {},
+            "rationale": "prepared earlier",
+            "follow_ups": [{"method": "POST", "endpoint": e} for e in follow_ups],
+        },
+    )
+    return resp.json(), calls
+
+
+@pytest.mark.parametrize("kind", ["recover", "delete_task", "approve_plan"])
+@pytest.mark.parametrize("as_follow_up", [False, True])
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "/api/tasks/ai-7/worktree/create-pr",
+        "/api/tasks/ai-7/worktree/merge",
+        "/api/tasks/ai-7/apply-correction",
+        "/api/tasks/ai-7/worktree%2Fmerge/",
+    ],
+)
+def test_pause_check_follows_destination_not_kind(store, tmp_path, kind, as_follow_up, endpoint):
+    first = "/api/tasks/ai-7/recover" if as_follow_up else endpoint
+    body, calls = _execute_against(
+        store,
+        tmp_path,
+        {"id": "ai-7", "reviewReason": "needs_input"},
+        first,
+        kind=kind,
+        follow_ups=[endpoint] if as_follow_up else [],
+    )
+    assert body["status_code"] == 409
+    assert calls == [("GET", "/api/tasks/ai-7")]
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["/api/worktree/merge", "/api/tasks/a/b/worktree/merge", "/other/tasks/ai-7/apply-correction"],
+)
+def test_unrecognised_approval_path_is_refused(store, tmp_path, endpoint):
+    body, calls = _execute_against(store, tmp_path, {}, endpoint)
+    assert body["status_code"] == 409
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "task_body",
+    [
+        {},
+        {"success": False, "error": "nope"},
+        {"id": "ai-7"},
+        {"reviewReason": None},
+        {"id": "other", "reviewReason": None},
+        {"id": "ai-7", "reviewReason": False},
+        {"id": "ai-7", "reviewReason": ["needs_input"]},
+    ],
+)
+def test_pause_check_fails_closed_on_an_unproven_task_body(store, tmp_path, task_body):
+    body, calls = _execute_against(store, tmp_path, task_body, "/api/tasks/ai-7/worktree/merge")
+    assert body["status_code"] == 503
+    assert calls == [("GET", "/api/tasks/ai-7")]
+
+
+def test_doubly_encoded_destination_is_refused(store, tmp_path):
+    body, calls = _execute_against(store, tmp_path, {}, "/api/tasks/ai-7/worktree%252Fmerge")
+    assert body["status_code"] == 409
+    assert calls == []
+
+
+def test_refused_delete_keeps_the_card(store, tmp_path):
+    _seed(store, service=Service.AIFACTORY, correlation_key="42", task_id="ai-7")
+    body, _calls = _execute_against(
+        store,
+        tmp_path,
+        {"id": "ai-7", "reviewReason": "needs_input"},
+        "/api/tasks/ai-7/worktree/merge",
+        kind="delete_task",
+    )
+    assert body["status_code"] == 409
+    assert store.get("42") is not None
+
+
+def test_unpaused_task_is_written_after_the_check(store, tmp_path):
+    body, calls = _execute_against(
+        store,
+        tmp_path,
+        {"id": "ai-7", "reviewReason": None},
+        "/api/tasks/ai-7/worktree/create-pr",
+        kind="approve_review",
+        follow_ups=["/api/tasks/ai-7/worktree/merge"],
+    )
+    assert body["ok"] is True
+    assert [method for method, _ in calls] == ["GET", "POST", "GET", "POST"]
+
+
+@pytest.mark.parametrize(
+    ("second", "status"),
+    [
+        (httpx.Response(200, json={"id": "ai-7", "reviewReason": "needs_input"}), 409),
+        (httpx.Response(500), 503),
+    ],
+)
+def test_pause_is_rechecked_before_each_approval_write(store, tmp_path, second, status):
+    reads = [httpx.Response(200, json={"id": "ai-7", "reviewReason": None}), second]
+    calls = []
+
+    def handler(request):
+        calls.append(request.method)
+        return reads.pop(0) if request.method == "GET" else httpx.Response(200, json={})
+
+    app = create_app()
+    app.dependency_overrides[store_dep] = lambda: store
+    app.dependency_overrides[action_transport_dep] = lambda: httpx.MockTransport(handler)
+    app.dependency_overrides[audit_dep] = lambda: AuditStore(f"sqlite:///{tmp_path / 'audit.db'}")
+    _seed(store, service=Service.AIFACTORY, correlation_key="42", task_id="ai-7")
+    body = (
+        TestClient(app)
+        .post(
+            "/api/actions/execute",
+            json={
+                "kind": "delete_task",
+                "correlation_key": "42",
+                "target_service": "aifactory",
+                "method": "POST",
+                "endpoint": "/api/tasks/ai-7/worktree/create-pr",
+                "rationale": "prepared earlier",
+                "follow_ups": [{"method": "POST", "endpoint": "/api/tasks/ai-7/worktree/merge"}],
+            },
+        )
+        .json()
+    )
+    assert calls == ["GET", "POST", "GET"]
+    assert (body["ok"], body["status_code"]) == (False, status)
+    assert [s["endpoint"] for s in body["steps"]] == ["/api/tasks/ai-7/worktree/create-pr"]
+    assert "Already done: POST /api/tasks/ai-7/worktree/create-pr" in body["error"]
+    assert store.get("42") is not None
+
+
+@pytest.mark.parametrize("target", ["tfactory", "pfactory"])
+def test_target_sharing_the_aifactory_url_is_checked(store, tmp_path, monkeypatch, target):
+    shared = Settings(**{f"{target}_api_url": "HTTP://LOCALHOST:3101/"})
+    monkeypatch.setattr("cfactory.routes_actions.get_settings", lambda: shared)
+    body, calls = _execute_against(
+        store,
+        tmp_path,
+        {"id": "ai-7", "reviewReason": "needs_input"},
+        "/api/tasks/ai-7/worktree/merge",
+        target=target,
+    )
+    assert body["status_code"] == 409
+    assert calls == [("GET", "/api/tasks/ai-7")]
+
+
+def test_target_with_its_own_url_is_not_checked(store, tmp_path):
+    _body, calls = _execute_against(
+        store, tmp_path, {}, "/api/tasks/ai-7/worktree/merge", target="tfactory"
+    )
+    assert calls == [("POST", "/api/tasks/ai-7/worktree/merge")]
+
+
+@pytest.mark.parametrize("write", ["create-pr", "merge"])
+def test_plan_review_blocks_pr_and_merge(store, tmp_path, write):
+    body, calls = _execute_against(
+        store,
+        tmp_path,
+        {"id": "ai-7", "reviewReason": "plan_review"},
+        f"/api/tasks/ai-7/worktree/{write}",
+    )
+    assert body["status_code"] == 409
+    assert "plan" in body["error"]
+    assert calls == [("GET", "/api/tasks/ai-7")]
+
+
+@pytest.mark.parametrize("endpoint", ["approve-plan", "apply-correction"])
+def test_plan_review_leaves_other_writes_alone(store, tmp_path, endpoint):
+    body, calls = _execute_against(
+        store,
+        tmp_path,
+        {"id": "ai-7", "reviewReason": "plan_review"},
+        f"/api/tasks/ai-7/{endpoint}",
+    )
+    assert body["ok"] is True
+    assert calls[-1] == ("POST", f"/api/tasks/ai-7/{endpoint}")
+
+
 def test_propose_recover(store):
     _seed(store, service=Service.AIFACTORY, correlation_key="42", task_id="ai-7", status="in_progress")
     action = propose_recover(store, "42")

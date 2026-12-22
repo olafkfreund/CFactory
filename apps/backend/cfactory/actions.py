@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import posixpath
 import re
+from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
@@ -201,6 +202,8 @@ def propose_approve_review(store: WorkItemStore, correlation_key: str, note: str
     wi = store.get(correlation_key)
     if wi is None:
         return None
+    if wi.aifactory.extra.get("reviewReason") in ("needs_input", "approval_rejected"):
+        return None
     target = _review_target(wi)
     if target is None:
         return None
@@ -234,6 +237,8 @@ def propose_approve_review(store: WorkItemStore, correlation_key: str, note: str
 def propose_reject_review(store: WorkItemStore, correlation_key: str, note: str | None = None):
     wi = store.get(correlation_key)
     if wi is None:
+        return None
+    if wi.aifactory.extra.get("reviewReason") in ("needs_input", "approval_rejected"):
         return None
     target = _review_target(wi)
     if target is None:
@@ -365,6 +370,11 @@ def _nothing_to_act_on(kind: str, wi: WorkItem) -> str:
     use :func:`_review_target`, which skips terminal stages.
     """
     head = f"nothing to {kind} for {wi.correlation_key!r}"
+    if kind in ("approve_review", "reject_review") and wi.aifactory.extra.get("reviewReason") in (
+        "needs_input",
+        "approval_rejected",
+    ):
+        return f"{head}: answer in AIFactory"
     if kind == "approve_plan":
         return f"{head}: no pfactory plan task"
     if kind == "delete_task":
@@ -439,6 +449,7 @@ def execute_action(
     *,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
+    before_follow_up: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Perform a CONFIRMED action (primary step + any follow-ups) over HTTP.
 
@@ -491,7 +502,15 @@ def execute_action(
         with httpx.Client(
             base_url=base_url, timeout=10.0, transport=transport, headers=headers
         ) as client:
-            for method, endpoint, payload in steps:
+            for index, (method, endpoint, payload) in enumerate(steps):
+                if index and before_follow_up and (refusal := before_follow_up(endpoint)):
+                    done = ", ".join(f"{r['method']} {r['endpoint']}" for r in results)
+                    return {
+                        **refusal,
+                        "error": f"{refusal['error']}. Already done: {done}",
+                        "pause_refused": True,
+                        "steps": results,
+                    }
                 res = _do(client, method, endpoint, payload)
                 results.append(res)
                 if not res["ok"]:

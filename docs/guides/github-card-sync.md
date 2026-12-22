@@ -105,6 +105,13 @@ sets `repository_id` to another repository frees the card. A move to the same
 project on the same host keeps the pending attempt, and the next sync looks
 for the issue again; any other move clears it.
 
+This includes the work-item connection of a mixed connection: detach it, then
+delete it. While that connection still exists, detached or not, the card stays
+locked. Before moving the card, check the tracker: if the issue exists, send
+`issue_ref` in the same `PATCH`, with a `repository_id` that tracks that
+project. When you re-create a connection, keep the letter case of its host URL,
+or it counts as another host and the attempt is cleared.
+
 ## Enabling it
 
 Two halves, and since RFC-0020 section 3.3 they live in different places.

@@ -1859,6 +1859,11 @@ class CardStore:
                     )
                 if previous is not None:
                     previous["investigate_test_command"] = row.investigate_test_command
+                if (
+                    fields.get("aifactory_project_id", row.aifactory_project_id)
+                    != row.aifactory_project_id
+                ):
+                    row.source = "manual"  # an admin's re-point must outlive registry refreshes
                 for name, value in fields.items():
                     setattr(row, name, value)
                 row.updated_at = _now()

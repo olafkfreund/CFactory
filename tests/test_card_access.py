@@ -893,6 +893,58 @@ def test_grants_mode_locks_tracked_issue_target(board, patch):
     assert env.other_requests == []
 
 
+def _lost_issue_create(env: _Board, repository: str, project_id: str) -> Card:
+    """A card whose issue create lost its answer, pinned to *repository* (#646)."""
+    card = env.store.create(
+        CardCreate(title="lost", repository_id=env.repos[repository]), project_id=project_id
+    )
+    lost = httpx.MockTransport(lambda _request: httpx.Response(504))
+    assert not github_sync.sync_card(env.store, card, transport=lost)["ok"]
+    pending = env.store.get(card.card_key)
+    assert pending.issue_create_attempt
+    return pending
+
+
+@pytest.mark.parametrize(("destination", "status"), [("alternate", 200), ("visible", 403)])
+def test_grants_release_needs_membership_of_the_destination_project(
+    board: Any, destination: str, status: int
+) -> None:
+    env = board("release")
+    card = _lost_issue_create(env, "editable", "editable")
+    env.store.delete_repository(env.repos["editable"])
+
+    response = env.client.patch(
+        f"/api/cards/{card.card_key}",
+        json={"repository_id": env.repos[destination]},
+        headers=_person(),
+    )
+
+    assert response.status_code == status, response.text
+    after = env.store.get(card.card_key)
+    if status == 200:
+        assert (after.repository_id, after.issue_create_attempt) == (env.repos[destination], None)
+    else:
+        assert after == card
+
+
+@pytest.mark.parametrize(("pinned", "status"), [("editable", 409), ("private", 403)])
+def test_grants_retarget_on_existing_pinned_target_is_not_released(
+    board: Any, pinned: str, status: int
+) -> None:
+    """A caller who may not see the pinned target gets 403, not target_locked (#646)."""
+    env = board("pinned")
+    card = _lost_issue_create(env, pinned, "editable")
+
+    response = env.client.patch(
+        f"/api/cards/{card.card_key}",
+        json={"repository_id": env.repos["alternate"]},
+        headers=_person(),
+    )
+
+    assert response.status_code == status, response.text
+    assert env.store.get(card.card_key) == card
+
+
 def test_legacy_git_config_hides_default_project_in_rest_and_mcp(board):
     env = board("private-default")
     repo_id = env.repos["private"]

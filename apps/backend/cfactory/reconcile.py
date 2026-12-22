@@ -115,9 +115,23 @@ def reconcile_registry(
             select(GitRepositoryRow).where(GitRepositoryRow.tenant_id == tenant).with_for_update()
         )
     )
-    for project in projects:
-        if not project.archived and 0 < len(project.id) <= _PROJECT_ID_MAX:
-            _link_project(session, tenant, project, hosts, repositories)
+    active = [p for p in projects if not p.archived and 0 < len(p.id) <= _PROJECT_ID_MAX]
+    listed = {
+        p.id: {m for r in p.repositories if not isinstance(m := match_repository(r, hosts), str)}
+        for p in active
+    }
+    # Fail closed: a registry row its active project no longer lists (or lists but cannot
+    # match right now) is unlinked; the loop below relinks it where it now belongs.
+    for row in repositories.values():
+        if (
+            row is not None
+            and row.source == "registry"
+            and row.aifactory_project_id in listed
+            and (row.connection_id, row.project.casefold()) not in listed[row.aifactory_project_id]
+        ):
+            row.aifactory_project_id = None
+    for project in active:
+        _link_project(session, tenant, project, hosts, repositories)
 
 
 def _link_project(

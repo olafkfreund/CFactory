@@ -19,6 +19,7 @@ issue Factory#161):
   class rather than defining its own: `client_error()` gates on `isinstance`,
   so two same-named classes would silently downgrade a safe message to a
   correlation id (CFactory#414).
+- `factory_common.org_context` - the org context pack builder (Factory#3866). Not used in this repo; vendored because the drift gate compares the whole module set.
 
 It sits beside `cfactory/` rather than inside it because the modules use
 absolute imports (`from factory_common.http import ...`), so the package must be

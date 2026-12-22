@@ -44,6 +44,8 @@ files:
   - tests/test_ws_broadcast.py
   - tests/test_live_agent_proxy.py
   - tests/test_store.py
+  - tests/test_notes_publication_store.py  # sole-head pin
+  - tests/test_investigation_store.py  # sole-head pin
   - verify/ledger.tsv
   - verify/history.tsv
   - intent/2026-12-22-636-live-push-project-visibility.md
@@ -159,11 +161,25 @@ they receive today.
   fresh registry snapshot lists that repository under P** (the test
   `projects._registry_project_view` uses). Reconciliation moves only rows with
   `source == "registry"`, so a manually added row can keep an old project.
-  Manual links the registry does not list are admin-only.
+  Manual links the registry does not list are admin-only. The list and its
+  freshness are one observation: `registry_projects(..., fresh_only=True)`
+  returns `[]` for a stale snapshot from inside the snapshot lock, so an old
+  list cannot be paired with a newer refresh.
 - **D16. Every store method that reads a row and then writes or deletes it
   locks first** (`BEGIN IMMEDIATE` on SQLite, `with_for_update` on the read).
   Otherwise `distrust_all` or `retenant` can overwrite a new writer, and
-  pruning can delete a completion committed after its read.
+  pruning can delete a completion committed after its read. This includes
+  `delete` with or without `expected`. The lock makes each method decide on
+  the current row; it does not change what pruning discards. As today,
+  `prune_duplicate_stages` clears a re-keyed task's orphan stage and deletes
+  an emptied row, also when a completion for it committed just before. A
+  row's content and its reports go together, so a row created again later
+  holds only what was written afterwards, by the writers it records; D8, D9
+  and `distrust_all` therefore last for the life of the row.
+  `distrust_all` covers the rows present when it reads; a later insert comes
+  from new code, which records its writer (Rollback requires every old writer
+  gone first). The deployment is SQLite; PostgreSQL row locking is not
+  exercised by the tests.
 
 ## Done when
 
@@ -191,6 +207,9 @@ merge without step 3. Each heavy step starts with its failing test.
    - New migration `e1a6c3f0b636_work_items_repo_reports.py`,
      `down_revision = "4a9f3e6b21c8"`: add the nullable column; downgrade drops
      it.
+   - `tests/test_notes_publication_store.py` (98) and
+     `tests/test_investigation_store.py` (123) pin the sole alembic head: move
+     both to `e1a6c3f0b636`, keeping the single-head check.
    - `store.py`: helper `writer_id(service, task_id)` and
      `_record(row, writer, repo) -> bool`: `None` becomes `{"legacy": []}`
      (a newly constructed row starts at `{}`), add the writer, append a
@@ -212,7 +231,8 @@ merge without step 3. Each heavy step starts with its failing test.
    - `store.py`: `version(key) -> (created_at, updated_at, repo_reports) |
      None` (every content write moves `updated_at`) and
      `delete(key, expected=None)` (767-781): with `expected`, delete only if
-     the locked row still has that version, else return False.
+     the locked row still has that version, else return False. The read takes
+     the lock with or without `expected`.
    - `store.py`: `distrust_all(writer)` records `writer` with no repository on
      every row, keeping what is there (used by Rollback).
    - `store.py` (D16): `retenant` (742-765), `distrust_all`,
@@ -221,34 +241,40 @@ merge without step 3. Each heavy step starts with its failing test.
      each decides on the current row.
    - New `visibility.py`: `repo_table(cards, settings)` (when
      `settings.registry_binding(cards.tenant)`, call `registry_projects(...,
-     reconcile=cards.apply_registry)` first, as `projects.list_projects`
-     does; then `cards.repositories()` joined to `cards.connections()` for the
-     provider; an empty table when the registry is bound and
-     `registry_is_fresh(tenant)` is false, D13; when it is bound and fresh, a
-     row keeps its project only if the snapshot lists it under that project,
-     matched with `reconcile.match_repository`, D15), `project_of(reports,
+     reconcile=cards.apply_registry, fresh_only=True)` first; then `cards.repositories()` joined to `cards.connections()` for the
+     provider; when the registry is bound, a row keeps its project only if the
+     returned list has it under that project, matched with
+     `reconcile.match_repository`, D15; a stale snapshot returns `[]`, so the
+     table is empty, D13), `project_of(reports,
      table)`
      and `restrict(store, access,
      tenant, cards, settings)`: tenant mode and org admins get `store` itself,
      before any repository or registry read; everyone else gets
      `store.scoped(tenant).restricted(...)` (D11).
-   - `registry.py` (99-135): `registry_is_fresh(tenant) -> bool`, true only
-     when the tenant's snapshot exists and is not `stale`.
+   - `registry.py` (106-136): `registry_projects` gains `fresh_only: bool =
+     False`; when true it returns `[]` if `snapshot.stale`, decided under
+     `snapshot.lock` with the copy. Other callers are unchanged.
    -> verify by `tests/test_visibility.py`: no writers; `None`; `legacy`; one
    writer without a repo; unmatched; two projects; same path on two rows with
    different or no project; provider prefix match and mismatch; a URL-shaped
    value; `retenant` with the same path in both tenants is admin-only; a
    conditional delete after a new writer, and after a new completion from the
    same writer and repository, returns False and the completion survives; a
-   registry that succeeds and then fails past its TTL maps nothing;
+   registry that succeeds and then fails past its TTL maps nothing, and
+   `fresh_only` then returns `[]` while the default still returns the old list;
    `distrust_all` keeps the earlier reports and hides every row, also after
    later writes; a manually added row the registry moves from project A to B
-   maps to neither; an event committing during `distrust_all`, `retenant` and
-   each prune keeps both writers, and the completion is not deleted; a no-op poll records a writer and leaves `updated_at`; two
+   maps to neither; an event committing during `distrust_all` and `retenant`
+   keeps both writers; a completion committing before `prune_dead` takes its
+   lock survives; another service's stage committing during
+   `prune_duplicate_stages` keeps the row with both writers (the re-keyed
+   task's own orphan is still discarded, D16); a no-op poll records a writer and leaves `updated_at`; two
    concurrent writers both survive; `_ensure` guard on a pre-change SQLite
    table. `alembic upgrade head` and `downgrade -1` on a temp database.
-   Deps: none. Traps: `created_at`/`updated_at` read back naive; the deployed
-   store has no alembic step, so the guard is what runs in production.
+   Deps: none. Traps: `created_at`/`updated_at` read back naive; app startup
+   runs `bootstrap_schema()` (`db.py`), which upgrades a versioned database to
+   head but only stamps an unversioned one, so both the migration and the
+   guard are needed.
    Skills: none.
 
 2. **Report sources and trust.**
@@ -414,7 +440,9 @@ merge without step 3. Each heavy step starts with its failing test.
      (`docs/guides/planning-board.md`), commit `verify/ledger.tsv` and
      `history.tsv`.
    -> verify by `pytest tests/test_card_lifecycle_model.py` and the contract
-   `--check`.
+   `--check`; and once, rehearse Rollback in a temporary worktree: upgrade a
+   temp database with this branch, apply the partial revert, and
+   `bootstrap_schema()` on that database returns `upgraded`.
    Deps: 1-5. Traps: history is append-only. Skills: none.
 
 ## Post-merge
@@ -444,8 +472,13 @@ most 6 pytest workers. All must pass:
 ## Rollback
 
 Turn grants mode off first: old code has no work-item filter. Then revert the
-merge commit. Leave the column: old code ignores it, and dropping it
-(`downgrade`) loses the recorded reports, so do not.
+merge commit, but keep its three schema pieces: the migration file
+`e1a6c3f0b636_work_items_repo_reports.py`, the `repo_reports` column on
+`WorkItemRow`, and the two head pins. Without the migration file the old image
+cannot resolve the database's revision and fails at startup. Old code ignores
+the column; do not run `downgrade`, which loses the recorded reports. Run
+`pytest tests/test_schema_bootstrap.py` on the rollback branch before it is
+deployed.
 
 Old code writes content without recording a writer. After a rollback, or a
 period with mixed replicas, and before grants mode is turned on: confirm every
@@ -486,6 +519,9 @@ None yet: nothing is implemented.
 - codex r3 F1 [blocker] a manually added repository row could keep its old project after a successful registry refresh => fixed (f07755a8ef)
 - codex r3 F2 [blocker] bulk report changes could overwrite a concurrent writer => fixed (f07755a8ef)
 - codex r3 F3 [blocker] pruning could delete a completion committed after its read => fixed (f07755a8ef)
-
-The three round 3 fixes are not reviewed by Codex: three rounds were the
-limit. The plan stays draft for the owner.
+- codex r4: 5 findings
+- codex r4 F1 [blocker] the planned rollback would stop the old image at startup on an unknown revision => fixed (R4HASH)
+- codex r4 F2 [blocker] an old registry list could be paired with a newer freshness flag => fixed (R4HASH)
+- codex r4 F3 [blocker] the completion-survival test cannot hold for re-key pruning => fixed (R4HASH)
+- codex r4 F4 [blocker] two tests pin the old alembic head and were not listed => fixed (R4HASH)
+- codex r4 F5 the PostgreSQL lock boundary was not stated => fixed (R4HASH)

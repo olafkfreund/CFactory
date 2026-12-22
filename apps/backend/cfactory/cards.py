@@ -902,6 +902,38 @@ class CardStore:
         card._issue_create_started_at = _as_utc(row.issue_create_started_at)
         return card
 
+    def list_by_correlation_key(
+        self, correlation_key: str, *, include_deleted: bool = False
+    ) -> list[Card]:
+        """Every card joined to a work item, oldest first (#583).
+
+        Defined above :meth:`list` because inside this class, below it, the name
+        ``list`` in an annotation means that method to mypy.
+
+        The key is not unique across cards, and a soft-deleted card keeps its key
+        and its dispatch record, so attribution asks for the tombstones too.
+        """
+        stmt = self._select(include_deleted=include_deleted).where(
+            CardRow.correlation_key == correlation_key
+        )
+        stmt = stmt.order_by(CardRow.created_at.asc())
+        with self._session() as session:
+            return [self._card(row) for row in session.scalars(stmt)]
+
+    def joined_for_repository(self, repository_id: int, *, include_unassigned: bool) -> list[Card]:
+        """Cards joined to a work item that name ``repository_id``, oldest first (#583).
+
+        ``include_unassigned`` adds the cards that name no repository; the caller
+        decides which of those resolve to this one.
+        """
+        in_repository = CardRow.repository_id == repository_id
+        if include_unassigned:
+            in_repository = or_(in_repository, CardRow.repository_id.is_(None))
+        stmt = self._select().where(CardRow.correlation_key.is_not(None), in_repository)
+        stmt = stmt.order_by(CardRow.created_at.asc())
+        with self._session() as session:
+            return [self._card(row) for row in session.scalars(stmt)]
+
     def list(
         self,
         *,

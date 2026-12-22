@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 636
 intent: intent/2026-12-22-636-live-push-project-visibility.md
 ---

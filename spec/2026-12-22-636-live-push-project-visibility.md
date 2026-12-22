@@ -90,8 +90,8 @@ stay admin-only. The repository-to-project table is read from
 
 `WorkItemStore.restricted(predicate)` filters `list()` and `get()`, next to
 `scoped(tenant)`. One dependency, `visible_store_dep`, builds it from
-`store_dep` and `card_access_dep`. A hidden item is omitted from lists and is
-a 404 by key.
+`store_dep` and `card_access_dep`. A hidden item is omitted from lists, and by
+key it answers exactly like an unknown one.
 
 | Route | Change |
 | --- | --- |

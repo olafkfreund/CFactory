@@ -209,3 +209,6 @@ None yet.
 - codex-plan r1 F4 the sync assertion did not check the attempt right after the sync => fixed (1c32a67)
 - codex-plan r1 F5 rollback does not restore released cards => fixed (1c32a67)
 - codex-plan r1 F6 the full-suite command did not put the venv tools on PATH => fixed (1c32a67)
+- codex-plan r2: 2 findings
+- codex-plan r2 F1 the new tests did not assert the returned repository_id => fixed (92d6c6e)
+- codex-plan r2 F2 the guide wording implied a trailing slash matters => fixed (92d6c6e)

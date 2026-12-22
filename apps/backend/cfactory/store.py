@@ -7,18 +7,21 @@ events upsert the matching slice and append to the timeline.
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import cache
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from factory_common.logsafe import sanitize_log
-from sqlalchemy import DateTime, Integer, Select, String, select
+from sqlalchemy import DateTime, Integer, Select, String, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.types import JSON
 
 from .config import DEFAULT_TENANT, get_settings
@@ -26,6 +29,9 @@ from .db import Base, add_column_ddl, make_engine
 from .models import CompletionEvent, Liveness, Service, ServiceState, WorkItem, as_utc
 from .status_taxonomy import is_dead_stage, is_done, is_terminal as _is_terminal
 from .usage import add_usage, empty_bucket
+
+if TYPE_CHECKING:
+    from .adapters.base import AdapterItem
 
 logger = logging.getLogger(__name__)
 
@@ -365,6 +371,43 @@ def _attach_access_verification(slice_dict: dict, event: CompletionEvent) -> dic
     return slice_dict
 
 
+# Who wrote a row, and the repositories each writer reported (#636). Writer ids are
+# "<service>:<task_id>"; the markers below have no ":" and never gain a repository,
+# so a row carrying one stays admin-only.
+Reports = dict[str, list[str]]
+UNAUTHENTICATED_WRITER = "unauthenticated"
+_LEGACY_WRITER = "legacy"  # written before reports were recorded (SQL NULL)
+_RETENANT_WRITER = "retenant"
+RowVersion = tuple[datetime, datetime, Reports]
+
+
+def writer_id(service: str, task_id: str | None) -> str:
+    return f"{service}:{task_id or ''}"
+
+
+def _reports_of(row: WorkItemRow) -> Reports:
+    return row.repo_reports if row.repo_reports is not None else {_LEGACY_WRITER: []}
+
+
+def _record(row: WorkItemRow, writer: str, repo: str | None = None) -> None:
+    """Add ``writer`` (and ``repo``, if it reported one) to the row. Only ever adds."""
+    reports = {w: list(repos) for w, repos in _reports_of(row).items()}
+    repos = reports.setdefault(writer, [])
+    if isinstance(repo, str) and repo and repo not in repos:
+        repos.append(repo)
+    if reports == row.repo_reports:
+        return
+    row.repo_reports = reports
+    if inspect(row).persistent:
+        # Keep updated_at: onupdate would restart the stall clock (#105).
+        flag_modified(row, "updated_at")
+
+
+def _version_of(row: WorkItemRow) -> RowVersion:
+    # Every content write moves updated_at; reports change without it.
+    return row.created_at, row.updated_at, _reports_of(row)
+
+
 class WorkItemRow(Base):
     __tablename__ = "work_items"
 
@@ -385,6 +428,8 @@ class WorkItemRow(Base):
     timeline: Mapped[list] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+    # #636: authorization input only, never part of the WorkItem model.
+    repo_reports: Mapped[Reports | None] = mapped_column(JSON, nullable=True)
 
     def to_model(self) -> WorkItem:
         return WorkItem(
@@ -411,8 +456,6 @@ def _ensure_tenant_column(engine: Engine) -> None:
     exists too; this guard covers deploys that don't run it. The DEFAULT
     backfills existing rows to the single ``default`` tenant.
     """
-    from sqlalchemy import inspect, text  # noqa: PLC0415 — init-time only
-
     if "tenant_id" in {c["name"] for c in inspect(engine).get_columns("work_items")}:
         return
     # The type comes off the model, not a literal beside it (#316). It happens to
@@ -427,6 +470,15 @@ def _ensure_tenant_column(engine: Engine) -> None:
         conn.execute(
             text("CREATE INDEX IF NOT EXISTS ix_work_items_tenant_id ON work_items (tenant_id)")
         )
+
+
+def _ensure_reports_column(engine: Engine) -> None:
+    """The same live-DB guard for the #636 ``repo_reports`` column."""
+    if "repo_reports" in {c["name"] for c in inspect(engine).get_columns("work_items")}:
+        return
+    ddl = add_column_ddl(WorkItemRow, "repo_reports", "", engine.dialect)
+    with engine.begin() as conn:
+        conn.execute(text(f"ALTER TABLE work_items ADD COLUMN {ddl}"))
 
 
 class WorkItemStore:
@@ -446,25 +498,49 @@ class WorkItemStore:
         self._engine = make_engine(url)
         self._session = sessionmaker(self._engine, expire_on_commit=False)
         self._tenant: str | None = None  # None = unscoped (single-tenant mode)
+        self._visible: Callable[[Reports], bool] | None = None  # None = every row
         if create:
             Base.metadata.create_all(self._engine)
             _ensure_tenant_column(self._engine)
+            _ensure_reports_column(self._engine)
 
     def scoped(self, tenant: str) -> WorkItemStore:
         """A tenant-scoped view sharing this store's engine/session factory."""
-        import copy  # noqa: PLC0415 — trivial stdlib, scoped-view only
-
         view = copy.copy(self)
         view._tenant = tenant
         return view
 
     def unscoped(self) -> WorkItemStore:
         """A view with no tenant filter, as the background poll loop uses (#521)."""
-        import copy  # noqa: PLC0415 — trivial stdlib, view-only
-
         view = copy.copy(self)
         view._tenant = None
         return view
+
+    def restricted(self, visible: Callable[[Reports], bool]) -> WorkItemStore:
+        """A view whose reads drop rows ``visible`` refuses (#636). Writes are not filtered."""
+        view = copy.copy(self)
+        view._visible = visible
+        return view
+
+    def allows(self, reports: Reports) -> bool:
+        """Whether this view shows a row with these reports."""
+        return self._visible is None or self._visible(reports)
+
+    def _sees(self, row: WorkItemRow) -> bool:
+        return self.allows(_reports_of(row))
+
+    @contextmanager
+    def _writing(self) -> Iterator[Session]:
+        """A transaction that claims the writer before it reads, so it decides on
+        the current row and no concurrent writer's report is lost."""
+        with self._session.begin() as session:
+            if self._engine.dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            yield session
+
+    def _locked_rows(self, session: Session) -> list[WorkItemRow]:
+        # _select() is typed as a tuple Select; the rows are WorkItemRow.
+        return cast("list[WorkItemRow]", session.scalars(self._select().with_for_update()).all())
 
     def _select(self) -> Select[tuple[WorkItemRow]]:
         """Base SELECT honouring the tenant scope (no filter when unscoped)."""
@@ -473,7 +549,9 @@ class WorkItemStore:
             stmt = stmt.where(WorkItemRow.tenant_id == self._tenant)
         return stmt
 
-    def upsert_from_event(self, event: CompletionEvent) -> tuple[WorkItem, bool]:
+    def upsert_from_event(
+        self, event: CompletionEvent, *, trusted: bool = True
+    ) -> tuple[WorkItem, bool]:
         """Thread a completion event into its WorkItem.
 
         Idempotent by the envelope ``id`` (#471 cutover; see
@@ -483,16 +561,16 @@ class WorkItemStore:
         A non-worker event without an ``id`` is logged as an ingest anomaly and
         recorded without id-dedup rather than collapsed onto the removed legacy
         key. Returns ``(work_item, applied)``.
+
+        ``trusted=False`` (an event no factory key vouches for) records its writer
+        without a repository, plus :data:`UNAUTHENTICATED_WRITER`.
         """
         # Two writers (poll loop + event ingest) can both miss the row and race
         # to INSERT the same key. On the resulting IntegrityError, retry once —
         # the row now exists, so the second pass takes the update path.
         for attempt in range(2):
             try:
-                with self._session.begin() as session:
-                    if self._engine.dialect.name == "sqlite":
-                        # Claim the writer before reading the JSON timeline.
-                        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                with self._writing() as session:
                     row = self._get_row(session, event.correlation_key, for_update=True)
                     if row is not None and _already_recorded(row.timeline, event):
                         return row.to_model(), False
@@ -502,8 +580,14 @@ class WorkItemStore:
                             correlation_key=event.correlation_key,
                             timeline=[],
                             tenant_id=self._tenant or DEFAULT_TENANT,
+                            repo_reports={},
                         )
                         session.add(row)
+
+                    writer = writer_id(event.service.value, event.task_id)
+                    _record(row, writer, event.repo if trusted else None)
+                    if not trusted:
+                        _record(row, UNAUTHENTICATED_WRITER)
 
                     prev = getattr(row, event.service.value) or {}
                     if _is_worker_progress_event(event):
@@ -552,8 +636,8 @@ class WorkItemStore:
         # Same INSERT race as upsert_from_event — retry once on collision.
         for attempt in range(2):
             try:
-                with self._session.begin() as session:
-                    row = self._get_row(session, correlation_key)
+                with self._writing() as session:
+                    row = self._get_row(session, correlation_key, for_update=True)
                     new_slice = state.model_dump()
                     existing = (getattr(row, service.value) if row is not None else None) or {}
                     # A polled snapshot is built from the upstream's LIST row: it
@@ -613,15 +697,17 @@ class WorkItemStore:
                         and existing.get("task_id") != new_slice.get("task_id")
                         and is_dead_stage(new_slice.get("status"))
                     )
-                    if (unchanged or superseded) and row is not None:
-                        return row.to_model()
                     if row is None:
                         row = WorkItemRow(
                             correlation_key=correlation_key,
                             timeline=[],
                             tenant_id=self._tenant or DEFAULT_TENANT,
+                            repo_reports={},
                         )
                         session.add(row)
+                    _record(row, writer_id(service.value, state.task_id), state.repo)
+                    if unchanged or superseded:  # never true for a new row
+                        return row.to_model()
                     setattr(row, service.value, new_slice)
                     if title and not row.title:
                         row.title = title
@@ -645,9 +731,8 @@ class WorkItemStore:
         of stages cleared. Call ONLY after a successful fetch (never on error, or a
         transient outage would wipe live state)."""
         cleared = 0
-        with self._session.begin() as session:
-            rows = session.scalars(self._select()).all()
-            for row in rows:
+        with self._writing() as session:
+            for row in self._locked_rows(session):
                 data = getattr(row, service.value) or {}
                 status = data.get("status")
                 task_id = data.get("task_id")
@@ -676,10 +761,8 @@ class WorkItemStore:
         now = now or _now()
         limit = stalled_prune_seconds() if max_age_seconds is None else max_age_seconds
         deleted = 0
-        with self._session.begin() as session:
-            # _select() is typed as a tuple Select; the rows are WorkItemRow.
-            rows = cast("list[WorkItemRow]", session.scalars(self._select()).all())
-            for row in rows:
+        with self._writing() as session:
+            for row in self._locked_rows(session):
                 frontier = next(
                     (
                         data
@@ -713,9 +796,8 @@ class WorkItemStore:
         row entirely if no stage data remains. Returns rows affected. Call only
         after a successful poll (``task_id_to_key`` from the same fetch)."""
         affected = 0
-        with self._session.begin() as session:
-            rows = session.scalars(self._select()).all()
-            for row in rows:
+        with self._writing() as session:
+            for row in self._locked_rows(session):
                 data = getattr(row, service.value) or {}
                 tid = data.get("task_id")
                 if tid is None:
@@ -732,12 +814,51 @@ class WorkItemStore:
     def get(self, correlation_key: str) -> WorkItem | None:
         with self._session() as session:
             row = self._get_row(session, correlation_key)
-            return row.to_model() if row else None
+            return row.to_model() if row and self._sees(row) else None
 
     def list(self) -> list[WorkItem]:
         with self._session() as session:
             rows = session.scalars(self._select().order_by(WorkItemRow.updated_at.desc()))
-            return [r.to_model() for r in rows]
+            return [r.to_model() for r in rows if self._sees(r)]
+
+    def version(self, correlation_key: str) -> RowVersion | None:
+        """``(created_at, updated_at, reports)`` of the row, None when absent or hidden."""
+        with self._session() as session:
+            row = self._get_row(session, correlation_key)
+            return _version_of(row) if row and self._sees(row) else None
+
+    def reports(self, keys: Iterable[str]) -> dict[str, Reports]:
+        """Who wrote each of ``keys``; absent and hidden rows are left out."""
+        stmt = self._select().where(WorkItemRow.correlation_key.in_(list(keys)))
+        with self._session() as session:
+            rows = cast("list[WorkItemRow]", session.scalars(stmt).all())
+            return {r.correlation_key: _reports_of(r) for r in rows if self._sees(r)}
+
+    def record_writers(self, items: Iterable[AdapterItem]) -> dict[str, datetime]:
+        """Record every listed task on its existing row, owner or not: one locked
+        transaction per key, so the ``created_at`` returned for it is of the row
+        that took all of that key's writers."""
+        by_key: dict[str, list[AdapterItem]] = {}
+        for item in items:
+            by_key.setdefault(item.correlation_key, []).append(item)
+        created: dict[str, datetime] = {}
+        for key, group in by_key.items():
+            with self._writing() as session:
+                row = self._get_row(session, key, for_update=True)
+                if row is not None:
+                    for item in group:
+                        _record(row, writer_id(item.service.value, item.task_id), item.repo)
+                    created[key] = row.created_at
+        return created
+
+    def distrust_all(self, writer: str) -> int:
+        """Record ``writer`` with no repository on every row (rollback recovery):
+        those rows stay admin-only for good. Returns the number of rows."""
+        with self._writing() as session:
+            rows = self._locked_rows(session)
+            for row in rows:
+                _record(row, writer)
+            return len(rows)
 
     def retenant(
         self,
@@ -755,16 +876,18 @@ class WorkItemStore:
         if self._tenant is not None:
             raise ValueError("retenant needs the unscoped store")
         moved = 0
-        with self._session.begin() as session:
+        with self._writing() as session:
             for key in keys:
-                row = self._get_row(session, key)
+                row = self._get_row(session, key, for_update=True)
                 if row is not None and row.tenant_id == from_tenant:
                     if not dry_run:
                         row.tenant_id = tenant
+                        # Its reports were never matched against this tenant's repositories.
+                        _record(row, _RETENANT_WRITER)
                     moved += 1
         return moved
 
-    def delete(self, correlation_key: str) -> bool:
+    def delete(self, correlation_key: str, expected: RowVersion | None = None) -> bool:
         """Remove a work item entirely from the cockpit store.
 
         Returns True if a row was deleted, False if none matched. Backs the HITL
@@ -772,10 +895,13 @@ class WorkItemStore:
         from the board. The upstream-factory delete is best-effort and separate:
         an orphaned card whose upstream task is already gone (e.g. a planner that
         failed before the task ever materialized) must still be removable here.
+
+        With ``expected`` (from :meth:`version`), a row changed or replaced since
+        then survives.
         """
-        with self._session.begin() as session:
-            row = self._get_row(session, correlation_key)
-            if row is None:
+        with self._writing() as session:
+            row = self._get_row(session, correlation_key, for_update=True)
+            if row is None or (expected is not None and _version_of(row) != expected):
                 return False
             session.delete(row)
             return True

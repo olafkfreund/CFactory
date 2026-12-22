@@ -97,6 +97,46 @@ cockpit key is refused at `/api/connect/token`, `/connect/vscode` and `/mcp`;
 give editor and MCP users their own keys without `cockpit`. Those key-only
 callers stay tenant-wide, limited by their scopes.
 
+#### Work items, live pushes and consoles (CFactory#636)
+
+A work item belongs to project P only when every writer (poll, upstream feed or
+event, per service task) reported a repository, every reported repository is
+connected to a project, and all of them give the same P. Everything else has no
+project and only org admins see it. Rows written before the reports were
+recorded, events accepted without a factory key, and rows moved between tenants
+stay admin-only for good. `repo_reports` is only ever added to.
+
+Under grants, a caller who is not an org admin gets their projects' items only,
+from: the work-item, search, needs-you, rollup, token, cost, anomaly, activity
+and progress reads; `POST /api/copilot/ask`; `propose` and `execute` (execute
+needs `member` on the item's project and must equal what `propose` would return
+now); `/api/live-agents` and its console socket; and `/api/ws`. `/api/refresh`
+gives them no counts, `/api/audit*` is org admin only, and `POST /api/events`
+refuses a `cockpit` key. A hidden item answers like an unknown one. Tenants
+without a grants binding, org admins and key-only callers are unaffected.
+
+A browser socket is identified by `X-Forwarded-Id-Token` on the upgrade, closes
+when the token expires, and a `cockpit`-key upgrade needs an `Origin` whose host
+is the request's `Host` or is on the CORS allow list.
+
+Before enabling grants mode, check:
+
+- PFactory#1224, TFactory#1828 and AIFactory#2364 are done; until factories
+  report repositories, items map to no project and members see none of them.
+- The backend logs no `unauthenticated ... accepted in warn mode` for factory
+  events: such an event leaves its item admin-only for good.
+- Behind the auth proxy, the forwarded ID token is still unexpired on socket
+  upgrades and REST calls, and the browser's `Origin` passes.
+
+To roll back, turn grants mode off first. Keep the `repo_reports` column, its
+migration and its column guard. Before grants mode is turned on again after old
+code (or mixed replicas) has written rows, run once in a backend pod, after every
+replica runs the new code:
+
+```
+python -c "from cfactory.store import get_store; get_store().distrust_all('rollback')"
+```
+
 ### 2. Stage 1 — inject, keystore still open
 Give the **frontend** the bare key so nginx injects it. Helm:
 `frontend.apiKey.enabled=true`. Raw manifest — add to the frontend container env:

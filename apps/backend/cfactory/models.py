@@ -291,6 +291,21 @@ class CompletionEvent(BaseModel):
     # #583: RFC-0001 chain block {issue_number, spec_id, branch, pr_number}. Free
     # dict, not the vendored CorrelationBlock: a bad field must not 422 the event.
     correlation: dict[str, Any] | None = None
+    # #636: the repository the work is on. Input only, so no timeline entry or
+    # payload changes; WorkItemStore keeps it apart, for authorization.
+    repo: str | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _repo_from_input(cls, data: Any) -> Any:
+        """``repo``, else ``correlation.repo``; a non-string is dropped, never a 422."""
+        if not isinstance(data, dict):
+            return data
+        correlation = data.get("correlation")
+        repo = data.get("repo")
+        if not isinstance(repo, str) or not repo:
+            repo = correlation.get("repo") if isinstance(correlation, dict) else None
+        return {**data, "repo": repo if isinstance(repo, str) else None}
 
     @field_validator("correlation", mode="before")
     @classmethod

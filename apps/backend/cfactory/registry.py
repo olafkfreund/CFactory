@@ -109,7 +109,10 @@ def registry_projects(
     *,
     reconcile: RegistryRefresh | None = None,
     transport: httpx.BaseTransport | None = None,
+    fresh_only: bool = False,
 ) -> list[RegistryProject]:
+    """The tenant's registry snapshot, refreshed past its TTL. On failure the last
+    good one is returned, or ``[]`` with ``fresh_only`` (#636)."""
     binding = settings.registry_binding(tenant)
     if binding is None:
         return []
@@ -131,6 +134,9 @@ def registry_projects(
             if projects is not None:
                 snapshot.projects = projects
             snapshot.refresh_after = monotonic() + _TTL
+        # Decided under the lock, so an old list is never paired with a newer refresh.
+        if fresh_only and snapshot.stale:
+            return []
         return list(snapshot.projects)
 
 

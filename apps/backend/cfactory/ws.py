@@ -2,11 +2,32 @@
 
 from __future__ import annotations
 
+import time
 from functools import cache
-from typing import Any
+from typing import Any, Protocol
 
 from fastapi import WebSocket
 from starlette.concurrency import run_in_threadpool
+
+# How long one batch's filtering decision is used before a viewer is judged again.
+# shortcut: a batch slower than this filters each viewer again, one at a time;
+# batch the second pass if large boards make that slow.
+_DECISION_SECONDS = 1.0
+# The grants lifetime. A second pass slower than this may carry a role removed
+# since it was read, so its result is dropped.
+_RETRY_SECONDS = 60.0
+
+
+class Viewer(Protocol):
+    """A filtered client (:class:`cfactory.visibility.Viewer`). Declared here so
+    the hub never imports the filter, which sits above it."""
+
+    @property
+    def expired(self) -> bool: ...
+
+    async def filter_batch(
+        self, viewers: list[Any], message: dict[str, Any], progress: Any
+    ) -> list[dict[str, Any] | None]: ...
 
 
 class ConnectionManager:
@@ -14,30 +35,81 @@ class ConnectionManager:
 
     def __init__(self) -> None:
         self._active: dict[WebSocket, str | None] = {}
+        # #636: the clients whose pushes are filtered by project grants.
+        self._viewers: dict[WebSocket, Viewer] = {}
 
-    async def connect(self, websocket: WebSocket, tenant: str | None = None) -> None:
+    async def connect(
+        self, websocket: WebSocket, tenant: str | None = None, viewer: Viewer | None = None
+    ) -> None:
         await websocket.accept()
         self._active[websocket] = tenant
+        if viewer is not None:
+            self._viewers[websocket] = viewer
 
     def disconnect(self, websocket: WebSocket) -> None:
         self._active.pop(websocket, None)
+        self._viewers.pop(websocket, None)
 
     @property
     def count(self) -> int:
         return len(self._active)
 
-    async def broadcast(self, message: dict[str, Any], tenant: str | None = None) -> None:
-        """Fan out to every client, or only to clients of ``tenant`` when it is set."""
-        dead: list[WebSocket] = []
-        for ws, ws_tenant in list(self._active.items()):
-            if tenant is not None and ws_tenant != tenant:
-                continue
-            try:
-                await ws.send_json(message)
-            except Exception:  # noqa: BLE001 — a broken client must not break the fan-out
-                dead.append(ws)
-        for ws in dead:
-            self.disconnect(ws)
+    async def send(self, websocket: WebSocket, message: dict[str, Any]) -> None:
+        """Send one client ``message``, filtered as a broadcast to it would be."""
+        await self._deliver([websocket], message, None)
+
+    async def broadcast(
+        self,
+        message: dict[str, Any],
+        tenant: str | None = None,
+        progress: Any = None,
+    ) -> None:
+        """Fan out to every client, or only to clients of ``tenant`` when it is set.
+
+        ``progress`` is the record behind a progress message: filtered clients are
+        judged by it.
+        """
+        targets = [
+            ws
+            for ws, ws_tenant in list(self._active.items())
+            if tenant is None or ws_tenant == tenant
+        ]
+        await self._deliver(targets, message, progress)
+
+    async def _deliver(
+        self,
+        targets: list[WebSocket],
+        message: dict[str, Any],
+        progress: Any,
+    ) -> None:
+        # Split before any await, so a client leaving mid-push stays filtered.
+        plain = [ws for ws in targets if ws not in self._viewers]
+        filtered = {ws: self._viewers[ws] for ws in targets if ws in self._viewers}
+        for ws in plain:
+            await self._send_one(ws, message)
+        if not filtered:
+            return
+        viewers = list(filtered.values())
+        # Taken before filtering: a stall inside it must count against the decision.
+        decided = time.monotonic()
+        payloads = await viewers[0].filter_batch(viewers, message, progress)
+        for (ws, viewer), batched in zip(filtered.items(), payloads, strict=True):
+            # An earlier, slow send can also outlast a role: judge this viewer again.
+            payload = batched
+            if time.monotonic() - decided > _DECISION_SECONDS:
+                started = time.monotonic()
+                payload = (await viewer.filter_batch([viewer], message, progress))[0]
+                if time.monotonic() - started > _RETRY_SECONDS:
+                    payload = None
+            # Rechecked per send: an earlier, slow send can outlast a token.
+            if payload is not None and not viewer.expired:
+                await self._send_one(ws, payload)
+
+    async def _send_one(self, websocket: WebSocket, message: dict[str, Any]) -> None:
+        try:
+            await websocket.send_json(message)
+        except Exception:  # noqa: BLE001 — a broken client must not break the fan-out
+            self.disconnect(websocket)
 
     async def broadcast_snapshot(self, store: Any, multi_tenant: bool) -> None:
         """Push the board: one unscoped list, or one list per connected tenant (#521).

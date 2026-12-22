@@ -67,6 +67,7 @@ from .auth import READ, WRITE, authorize_headers, get_keystore
 from .cards import get_cards_store
 from .config import (
     check_audit_secret,
+    cors_origins,
     get_settings,
     load_copilot_overrides,
     load_service_overrides,
@@ -148,7 +149,7 @@ def create_app() -> FastAPI:
     # Allow the Vite dev server (default :3110) to call the API during development.
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[f"http://localhost:{settings.frontend_port}", "http://localhost:3110"],
+        allow_origins=cors_origins(settings),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -180,6 +181,8 @@ def create_app() -> FastAPI:
                 )
             except HTTPException as exc:
                 if events and get_settings().events_auth_mode.strip().lower() == "warn":
+                    # #636: what it reports about its repository is not trusted.
+                    request.state.unauthenticated_event = True
                     _unauthenticated_events[exc.status_code] += 1
                     logger.warning(
                         "unauthenticated %r accepted in warn mode (would be %d); total=%d",

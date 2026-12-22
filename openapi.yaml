@@ -1678,6 +1678,14 @@ components:
         usage:
           allOf: [{ $ref: "#/components/schemas/TokenUsage" }]
           nullable: true
+        repo:
+          type: string
+          nullable: true
+          writeOnly: true
+          description: >-
+            Repository the work is on, "owner/name" or "provider:owner/name"
+            (else correlation.repo). Decides which project may see the item (#636);
+            never returned.
     ServiceState:
       type: object
       properties:

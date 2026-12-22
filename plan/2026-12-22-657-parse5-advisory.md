@@ -74,6 +74,9 @@ None yet.
 ## Evidence
 
 - 1 red: `Build both Dockerfiles`, run 51070289370 → CVE-2026-133245
+- 1: npm 11.19.1 lockfile diff changed only parse5 (8.1.1) and entities (9.0.0)
+- 1: `npm ci`, build, typecheck, lint (0 errors, 238 warnings), format:check → exit 0; `npm test` → 329 passed on Node 22.23.0 and Node 26.15.1
+- 1: local `trivy fs` on the lockfile → 0 findings
 
 ## Review triage
 

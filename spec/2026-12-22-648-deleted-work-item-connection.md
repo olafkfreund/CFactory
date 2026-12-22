@@ -50,8 +50,8 @@ repository).
   its answer": the deleted connection includes the work-item connection of a
   mixed connection; while it still exists the card stays locked; before moving,
   check the tracker and, if the issue exists, send `issue_ref` in the same
-  write; a re-created connection counts as the same host only when its URL is
-  spelled the same, letter case included.
+  write; keep the host's letter case when re-creating a connection, or it
+  counts as another host.
 
 ## Alternatives rejected
 

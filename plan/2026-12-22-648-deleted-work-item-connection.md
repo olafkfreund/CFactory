@@ -102,15 +102,16 @@ uv pip install --python $V/bin/python -r apps/backend/requirements.txt \
    - `_age_create_attempt`, snapshot `_create_attempt`, then
      `github_sync.sync_card` with a transport that records methods: `ok` is
      false, no `POST`, and the attempt equals the snapshot (O3);
-   - PATCH `repository_id: second.id` answers 200 and `_create_attempt` is
-     `(None, None, None)` (O1).
+   - PATCH `repository_id: second.id` answers 200 with that `repository_id`,
+     and `_create_attempt` is `(None, None, None)` (O1).
 
    (b) `test_rest_retarget_repins_attempt_when_pinned_work_item_connection_is_recreated`:
    - detach and delete `work`; create a new `github` connection at
      `https://pinned.test` with a credential (assert its id differs), and a
      repository on it with `project="Acme/One"`;
-   - PATCH `repository_id` to it: 200, attempt id and started time kept, the
-     pin's `connection_id` is the new one and `project` is `Acme/One`;
+   - PATCH `repository_id` to it: 200 with that `repository_id`, attempt id
+     and started time kept, the pin's `connection_id` is the new one and
+     `project` is `Acme/One`;
    - age the attempt and sync with a handler that returns the issue carrying
      the attempt marker (as in `test_rest_retarget_repins_attempt_for_the_same_project`):
      no `POST`, `issue_ref` is `Acme/One#17`.
@@ -161,9 +162,9 @@ uv pip install --python $V/bin/python -r apps/backend/requirements.txt \
    includes the work-item connection of a mixed connection (detach it, then
    delete it; while it exists the card stays locked); and that before moving,
    check the tracker and, if the issue exists, send `issue_ref` in the same
-   `PATCH` with a `repository_id` that tracks that project; and that a
-   re-created connection counts as the same host only when its URL is spelled
-   the same, letter case included. Verify: read it; no emojis.
+   `PATCH` with a `repository_id` that tracks that project; and to keep the
+   host's letter case when re-creating a connection, or it counts as another
+   host. Verify: read it; no emojis.
    Deps: 1
    Traps: none
    Skills: none

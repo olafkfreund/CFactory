@@ -40,6 +40,9 @@ Approved decisions:
   clears it.
 - While the pinned connection exists (detached or changed) the card stays
   locked. MCP stays refused. Sync never clears the attempt.
+- "Same host" is the #646 pin fingerprint, which keeps the URL's letter case.
+  A host re-created in another case releases; #646 spec D6 accepts that. The
+  identity rule and the stored pin are not changed; the guide warns.
 - No schema change, no new endpoint, no change to grant checks.
 
 Work in a checkout of branch `fix/648-unresolved-work-item-side` (base `dev`).
@@ -83,20 +86,22 @@ uv pip install --python $V/bin/python -r apps/backend/requirements.txt \
      the pin's `(connection_id, repository_id) == (work.id, repository.id)`.
 
    (a) `test_rest_retarget_releases_attempt_when_pinned_work_item_connection_is_deleted`,
-   in this order, asserting the attempt is unchanged after each refusal:
+   in this order, asserting `_create_attempt` is unchanged after each PATCH and
+   MCP call before the last:
    - second repository on `code` (`project="acme/two"`,
      `work_item_project="acme/other"`);
    - `store.update_connection(code.id,
      GitConnectionUpdate(work_item_connection_id=None))`: PATCH
      `repository_id: second.id` is `_locked` (O2);
    - `store.delete_connection(work.id)`: PATCH `issue_ref: "acme/one#5"` alone
-     is `_locked`, and PATCH `repository_id: <the pinned repository>` is
-     `_locked`;
+     is `_locked`; PATCH `repository_id: <the pinned repository>` is not a
+     move and answers 200 with the attempt unchanged (2a);
    - the MCP `cfactory_update_card` call of
      `test_mcp_retarget_stays_locked_when_pinned_repository_is_deleted` with
      `repository_id: second.id` answers `target_locked` (O3);
-   - `_age_create_attempt`, then `github_sync.sync_card` with a transport that
-     records methods: `ok` is false, no `POST` (O3);
+   - `_age_create_attempt`, snapshot `_create_attempt`, then
+     `github_sync.sync_card` with a transport that records methods: `ok` is
+     false, no `POST`, and the attempt equals the snapshot (O3);
    - PATCH `repository_id: second.id` answers 200 and `_create_attempt` is
      `(None, None, None)` (O1).
 
@@ -111,7 +116,8 @@ uv pip install --python $V/bin/python -r apps/backend/requirements.txt \
      no `POST`, `issue_ref` is `Acme/One#17`.
 
    Run (a) and (b) before the code change and keep the failing output: both
-   must fail with `409 target_locked` on the final or first 200 assertion.
+   must fail with `409 target_locked`, (a) on its last PATCH and (b) on its
+   move.
 
    Code. In `cards.py`, `git_target_for_issue_create` (about line 2063), move
    the existing connection check above the branch:
@@ -140,14 +146,14 @@ uv pip install --python $V/bin/python -r apps/backend/requirements.txt \
 2. Refresh the card model evidence, after step 1 is committed:
    `PATH=$V/bin:$PATH factory verify run model-cfactory-card-lifecycle --note 'cards.py: a deleted pinned work-item connection is not found (CFactory#648); no lifecycle rule changed'`,
    then commit `verify/ledger.tsv` and `verify/history.tsv`. Verify:
-   `PATH=$V/bin:$PATH HOME=$(mktemp -d) python -m pytest -q tests/test_card_lifecycle_model.py`
-   passes and `python3 -P -m factory_cli.verification check --root . --base-sha "$(git merge-base origin/dev HEAD)" --head-sha "$(git rev-parse HEAD)"`
-   with the venv python passes.
+   `PATH=$V/bin:$PATH HOME=$(mktemp -d) PYTHONPATH=apps/backend $V/bin/python -m pytest -q -p no:cacheprovider tests/test_card_lifecycle_model.py`
+   passes, and so does
+   `$V/bin/python -P -m factory_cli.verification check --root . --base-sha "$(git merge-base origin/dev HEAD)" --head-sha "$(git rev-parse HEAD)"`.
    Deps: 1
    Traps: `history.tsv` is append-only; never edit or drop a row. Any later
    change to a covered file (including by merging `dev`) makes the row stale:
-   run this step again after merging. `HOME` may be temporary for pytest, but
-   `factory` itself is found on the normal `PATH` or in `$V/bin`.
+   run this step again after merging. `factory` is the one installed in
+   `$V/bin`, so it runs the model with the venv's `python3`.
    Skills: none
 
 3. `docs/guides/github-card-sync.md`, the paragraph at about line 102
@@ -155,8 +161,9 @@ uv pip install --python $V/bin/python -r apps/backend/requirements.txt \
    includes the work-item connection of a mixed connection (detach it, then
    delete it; while it exists the card stays locked); and that before moving,
    check the tracker and, if the issue exists, send `issue_ref` in the same
-   `PATCH` with a `repository_id` that tracks that project. Verify: read it;
-   no emojis.
+   `PATCH` with a `repository_id` that tracks that project; and that a
+   re-created connection counts as the same host only when its URL is spelled
+   the same, letter case included. Verify: read it; no emojis.
    Deps: 1
    Traps: none
    Skills: none
@@ -170,7 +177,7 @@ None.
 From `$W`, after the last step and after merging `dev`:
 
 ```sh
-HOME=$(mktemp -d) PYTHONPATH=apps/backend $V/bin/python -m pytest -q -p no:cacheprovider -n 8 tests/
+PATH=$V/bin:$PATH HOME=$(mktemp -d) PYTHONPATH=apps/backend $V/bin/python -m pytest -q -p no:cacheprovider -n 8 tests/
 PATH=$V/bin:$PATH $V/bin/python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package scripts
 PATH=$V/bin:$PATH $V/bin/python scripts/ratchet_lint.py --tool mypy --base origin/dev --package apps/backend --package scripts
 $V/bin/ruff check --config ruff.toml apps/backend scripts
@@ -184,7 +191,8 @@ All pass. The frontend is not touched.
 
 Revert the code, test and guide changes. Do not revert `verify/`: history is
 append-only, so run step 2 again on the reverted `cards.py` and commit the new
-rows. No schema or data change.
+rows. No schema change. A revert restores the lock for later cards only: a card
+already released or re-pinned keeps its new attempt fields and repository.
 
 ## Deviations
 

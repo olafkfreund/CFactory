@@ -30,8 +30,9 @@ repository).
   changed, the lookup still raises "changed" and the card answers
   `409 target_locked`. After the delete, these also still answer
   `target_locked`: MCP `cfactory_update_card`, REST `issue_ref` without a new
-  `repository_id`, `repository_id: null`, and a `PATCH` naming the card's
-  current repository (2a: there is no in-place re-pin).
+  `repository_id`, and `repository_id: null`. A `PATCH` naming the card's
+  current repository is not a move: it answers 200 and keeps the attempt
+  (2a: there is no in-place re-pin).
 - **D4 Other callers of the lookup keep their outcome.** `issue_create_recoverable`
   and `_adopt_pending_issue` catch both error types. The sync resume path
   catches every exception, records the same "provider call failed" text, and
@@ -49,7 +50,8 @@ repository).
   its answer": the deleted connection includes the work-item connection of a
   mixed connection; while it still exists the card stays locked; before moving,
   check the tracker and, if the issue exists, send `issue_ref` in the same
-  write.
+  write; a re-created connection counts as the same host only when its URL is
+  spelled the same, letter case included.
 
 ## Alternatives rejected
 
@@ -75,7 +77,13 @@ repository).
 - SQLite can give a deleted row's id to the next insert. A re-created
   connection with the reused id is then treated as the pinned one: it recovers
   if host and project match, and stays `target_locked` if not. Never a release.
-- The host's letter case is not normalised (known from #646).
+- **Host spelling.** "Same host" is the #646 rule the approved intent names:
+  the pin's fingerprint of provider and base URL, which keeps letter case. A
+  connection re-created with the host typed in another case counts as another
+  host: the move clears the attempt although the first issue is in that
+  tracker, so a duplicate is possible. The #646 spec (D6) records this as
+  known and accepted. Changing it would change the identity rule and the
+  stored pin, which this task does not do. The guide tells the user (D7).
 
 ## Verification
 

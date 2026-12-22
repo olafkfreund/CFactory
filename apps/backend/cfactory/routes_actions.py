@@ -38,21 +38,22 @@ def _pause_refusal(
     # Decided by destination alone: ``kind`` is whatever the client says it is.
     task_ids = set()
     for endpoint in [action.endpoint, *(step.endpoint for step in action.follow_ups)]:
-        path = urlsplit(endpoint).path
-        while (decoded := unquote(path)) != path:
-            path = decoded
-        path = posixpath.normpath(re.sub(r"/+", "/", path))
-        if path.rsplit("/", 1)[-1].lower() not in _APPROVAL_WRITES:
-            continue
+        # The server decodes once. A path still encoded after that is ambiguous.
+        decoded = unquote(urlsplit(endpoint).path)
+        path = posixpath.normpath(re.sub(r"/+", "/", decoded))
         match = _APPROVAL_PATH.fullmatch(path)
-        if match is None:
-            return {
-                "status_code": 409,
-                "ok": False,
-                "error": "cannot verify AIFactory review task",
-                "steps": [],
-            }
-        task_ids.add(match.group(1))
+        if unquote(decoded) == decoded:
+            if path.rsplit("/", 1)[-1].lower() not in _APPROVAL_WRITES:
+                continue
+            if match is not None:
+                task_ids.add(match.group(1))
+                continue
+        return {
+            "status_code": 409,
+            "ok": False,
+            "error": "cannot verify AIFactory review task",
+            "steps": [],
+        }
     if not task_ids:
         return None
     settings = get_settings()
@@ -69,7 +70,9 @@ def _pause_refusal(
                 task = response.json()
                 # Unpaused is only proven by this task's own body saying so.
                 if not (
-                    isinstance(task, dict) and task.get("id") == task_id and "reviewReason" in task
+                    isinstance(task, dict)
+                    and task.get("id") == task_id
+                    and isinstance(task.get("reviewReason", False), str | None)
                 ):
                     raise ValueError("invalid AIFactory task response")
                 if task.get("reviewReason") in (
@@ -151,7 +154,12 @@ async def execute_prepared_action(
     # upstream factory. The upstream DELETE is best-effort: an orphaned/failed
     # task whose upstream is already gone (404) must STILL leave the cockpit, so
     # prune the local work item regardless of the upstream result.
-    if action.kind == "delete_task" and result.get("reason") != "investigations_via_executor":
+    # A paused task stays on the board: its refused delete changes nothing.
+    if (
+        refusal is None
+        and action.kind == "delete_task"
+        and result.get("reason") != "investigations_via_executor"
+    ):
         removed = await run_in_threadpool(store.delete, action.correlation_key)
         result["work_item_removed"] = bool(removed)
         # A 404 from the upstream means the task is ALREADY gone (e.g. an orphaned

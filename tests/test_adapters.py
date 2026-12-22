@@ -191,6 +191,12 @@ def test_question_matching_the_pause_reason_wins(reason, expected):
     assert item.question["id"] == expected
 
 
+def test_open_question_is_not_shown_as_the_rejected_one():
+    body = {"questions": [{"id": "q-open", "status": "open"}]}
+    item = _paused_row("approval_rejected", httpx.Response(200, json=body))
+    assert item.question is None
+
+
 def test_question_arriving_without_status_change_updates_snapshot(store):
     adapter = AIFactoryAdapter("http://x", transport=_transport({"tasks": []}))
     first = adapter._normalize({"id": "t1", "status": "human_review"})

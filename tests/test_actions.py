@@ -256,12 +256,33 @@ def test_unrecognised_approval_path_is_refused(store, tmp_path, endpoint):
         {"id": "ai-7"},
         {"reviewReason": None},
         {"id": "other", "reviewReason": None},
+        {"id": "ai-7", "reviewReason": False},
+        {"id": "ai-7", "reviewReason": ["needs_input"]},
     ],
 )
 def test_pause_check_fails_closed_on_an_unproven_task_body(store, tmp_path, task_body):
     body, calls = _execute_against(store, tmp_path, task_body, "/api/tasks/ai-7/worktree/merge")
     assert body["status_code"] == 503
     assert calls == [("GET", "/api/tasks/ai-7")]
+
+
+def test_doubly_encoded_destination_is_refused(store, tmp_path):
+    body, calls = _execute_against(store, tmp_path, {}, "/api/tasks/ai-7/worktree%252Fmerge")
+    assert body["status_code"] == 409
+    assert calls == []
+
+
+def test_refused_delete_keeps_the_card(store, tmp_path):
+    _seed(store, service=Service.AIFACTORY, correlation_key="42", task_id="ai-7")
+    body, _calls = _execute_against(
+        store,
+        tmp_path,
+        {"id": "ai-7", "reviewReason": "needs_input"},
+        "/api/tasks/ai-7/worktree/merge",
+        kind="delete_task",
+    )
+    assert body["status_code"] == 409
+    assert store.get("42") is not None
 
 
 def test_unpaused_task_is_written_after_the_check(store, tmp_path):

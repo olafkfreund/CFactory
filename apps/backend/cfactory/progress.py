@@ -20,7 +20,7 @@ from functools import cache
 from typing import Any
 
 from factory_common.logsafe import sanitize_log
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .adapters import (
@@ -34,7 +34,7 @@ from .adapters import (
 from .config import Settings, get_settings
 from .models import Service
 from .status_taxonomy import is_dead_stage as _is_dead_stage
-from .store import WorkItemStore, get_store
+from .store import WorkItemStore, get_store, writer_id
 from .ws import ConnectionManager
 
 logger = logging.getLogger(__name__)
@@ -51,6 +51,10 @@ class LiveProgress(BaseModel):
     percent: float | None = None  # 0..100 when known (AIFactory); else None = indeterminate
     subtask: str | None = None
     updated_at: datetime
+    # #636: whose report this is and which row it was recorded on. Never
+    # serialized; a record missing either is shown to org admins only.
+    writer: str | None = Field(default=None, exclude=True)
+    row: datetime | None = Field(default=None, exclude=True)
 
 
 def progress_from_item(item: AdapterItem) -> LiveProgress:
@@ -61,6 +65,7 @@ def progress_from_item(item: AdapterItem) -> LiveProgress:
         phase=item.phase or item.status,
         percent=None,
         updated_at=_now(),
+        writer=writer_id(item.service.value, item.task_id),
     )
 
 
@@ -133,12 +138,8 @@ def poll_progress_once(
             # own watchdog gave up. Keep it out of the live feed so it never reads
             # as "running"; it stays in the store, stored as stalled.
             stuck_ids = {i.task_id for i in items if _is_dead_stage(i.status)}
-            for item in items:
-                if item.task_id in stuck_ids:
-                    continue
-                lp = progress_from_item(item)
-                hub.update(lp)
-                changed.append(lp)
+            running = [i for i in items if i.task_id not in stuck_ids]
+            rows: dict[str, datetime] = {}
             if store is not None:
                 # Tasks sharing a key share one row. When every task on a key has
                 # a creation time, the newest one owns the row, dead or alive
@@ -176,6 +177,9 @@ def poll_progress_once(
                     if _current_task(store, o) in {i.task_id for i in groups[o.correlation_key]}
                 )
                 hydrate(store, live, newest_ids=newest_ids)
+                # #636: every listed task, not only the hydrated ones, writes
+                # progress under its key.
+                rows = store.record_writers(items)
                 # Factory#3702/#517: extra org keys are listed too, so reconcile sees
                 # every org; if one cannot be listed, skip it this cycle.
                 all_ids = live_ids_all_orgs(
@@ -189,6 +193,12 @@ def poll_progress_once(
                 store.prune_duplicate_stages(
                     adapter.service, {i.task_id: i.correlation_key for i in live}
                 )
+            # Published after the write above, so a record never precedes its report.
+            for item in running:
+                lp = progress_from_item(item)
+                lp.row = rows.get(item.correlation_key)
+                hub.update(lp)
+                changed.append(lp)
         except AdapterError as exc:
             # Best-effort per docstring: a down service is skipped and never
             # reconciled this cycle rather than taking the whole poll down.
@@ -216,7 +226,9 @@ async def _poll_loop(
                 poll_progress_once, hub, build_adapters(settings), store
             )
             for lp in changed:
-                await manager.broadcast({"type": "progress", "item": lp.model_dump(mode="json")})
+                await manager.broadcast(
+                    {"type": "progress", "item": lp.model_dump(mode="json")}, progress=lp
+                )
             # Push the reconciled board so cleared/updated stages reach the cockpit
             # live (stale "running" ghosts disappear without a manual refresh).
             await manager.broadcast_snapshot(store, settings.multi_tenant)

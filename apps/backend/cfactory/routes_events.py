@@ -11,19 +11,22 @@ from functools import partial
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
 from . import card_ops
+from .access import CardAccess, grants_on
 from .adapters import AdapterError, BaseHTTPAdapter, hydrate, live_ids_all_orgs
 from .api_deps import action_transport_dep, adapters_dep, audit_dep, cards_store_dep, store_dep
 from .audit import AuditStore
+from .auth import COCKPIT, KeyStore, extract_key, keystore_dep
 from .card_intake import apply_status
 from .cards import CardStore
-from .config import get_settings
+from .config import get_settings, resolve_tenant
 from .error_ref import error_reference
 from .models import CompletionEvent
 from .store import WorkItemStore
+from .visibility import visible_access_dep
 from .ws import get_manager
 
 logger = logging.getLogger(__name__)
@@ -33,12 +36,14 @@ router = APIRouter(tags=["events"])
 
 @router.post("/api/events")
 @router.post("/api/events/completion")
-async def ingest_event(
+async def ingest_event(  # noqa: PLR0913 — FastAPI dependency and header declarations
     event: CompletionEvent,
+    request: Request,
     store: Annotated[WorkItemStore, Depends(store_dep)],
     cards: Annotated[CardStore, Depends(cards_store_dep)],
     audit: Annotated[AuditStore, Depends(audit_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
+    keystore: Annotated[KeyStore, Depends(keystore_dep)],
 ) -> dict[str, str]:
     """Ingest an RFC-0001 completion event. Idempotent by the CloudEvents
     ``id`` (#471 cutover): a re-delivery of the same ``id`` is accepted but is
@@ -53,7 +58,19 @@ async def ingest_event(
     finished is settled and the next queued one dispatched, which is why the
     transport and the audit chain are threaded in here rather than a second
     orchestrator existing to do it."""
-    work_item, applied = await run_in_threadpool(store.upsert_from_event, event)
+    key = extract_key(request.headers.get("authorization"), request.headers.get("x-api-key"))
+    browser_key = COCKPIT in (keystore.scopes_for(key) or set())
+    settings = get_settings()
+    tenant = resolve_tenant(request.headers.get("x-tenant-id"), settings)
+    if browser_key and grants_on(settings, keystore, tenant):
+        raise HTTPException(status_code=403, detail="Factory key required")
+    # #636: only a factory key's report says which project the work is in.
+    trusted = not (
+        browser_key or keystore.open or getattr(request.state, "unauthenticated_event", False)
+    )
+    work_item, applied = await run_in_threadpool(
+        partial(store.upsert_from_event, event, trusted=trusted)
+    )
     if applied:
         ctx = card_ops.AuditContext(audit, card_ops.SEQUENCE_ACTOR, endpoint="/api/events")
         await run_in_threadpool(
@@ -77,6 +94,7 @@ async def ingest_event(
 @router.post("/api/refresh")
 async def refresh(
     store: Annotated[WorkItemStore, Depends(store_dep)],
+    access: Annotated[CardAccess, Depends(visible_access_dep)],
     adapters: Annotated[list[BaseHTTPAdapter], Depends(adapters_dep)],
 ) -> dict[str, object]:
     """Poll every upstream service and hydrate the store. Best-effort:
@@ -116,4 +134,5 @@ async def refresh(
         finally:
             adapter.close()
     await get_manager().broadcast_snapshot(store, get_settings().multi_tenant)
-    return {"refreshed": result}
+    # The per-service counts describe items a restricted caller may not see (#636).
+    return {"refreshed": {} if access.restricted else result}

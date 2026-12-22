@@ -11,9 +11,10 @@ from typing import Annotated, Any
 from urllib.parse import unquote, urlsplit
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from starlette.concurrency import run_in_threadpool
 
+from .access import CardAccess
 from .actions import (
     PreparedAction,
     _base_url_for,
@@ -21,13 +22,27 @@ from .actions import (
     execute_action,
     propose,
 )
-from .api_deps import ProposeRequest, action_transport_dep, audit_dep, store_dep
+from .api_deps import (
+    ProposeRequest,
+    action_transport_dep,
+    audit_dep,
+    cards_store_dep,
+    store_dep,
+)
 from .audit import AuditStore, ChainReport
 from .auth import require_scope
-from .config import Settings, get_settings
+from .cards import CardStore
+from .config import Settings, get_settings, resolve_tenant
 from .enterprise import identity_dep
 from .models import WorkItem
-from .store import WorkItemStore
+from .store import RowVersion, WorkItemStore
+from .visibility import (
+    RepoTable,
+    project_of,
+    repo_table,
+    visible_access_dep,
+    visible_store_dep,
+)
 
 router = APIRouter(tags=["actions"])
 
@@ -122,7 +137,7 @@ def _pause_refusal(
 @router.post("/api/actions/propose")
 async def propose_action(
     req: ProposeRequest,
-    store: Annotated[WorkItemStore, Depends(store_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
 ) -> PreparedAction:
     """Build (but do NOT execute) a PreparedAction for the given work item.
 
@@ -146,14 +161,40 @@ async def propose_action(
     raise HTTPException(status_code=409, detail=_nothing_to_act_on(req.kind, wi))
 
 
+def _authorize_execute(
+    action: PreparedAction, visible: WorkItemStore, access: CardAccess, table: RepoTable
+) -> RowVersion:
+    """A restricted caller runs only what would be proposed now, on an item of a
+    project they are ``member`` of (#636): the endpoint is sent with the service
+    token. Returns the row version that was judged."""
+    seen = visible.version(action.correlation_key)
+    if seen is None:
+        raise HTTPException(status_code=404, detail=f"no work item for {action.correlation_key!r}")
+    access.require_project(project_of(seen[2], table), "member")
+    note = action.payload.get("feedback") or action.payload.get("reason")
+    proposed = propose(
+        visible, action.kind, action.correlation_key, note if isinstance(note, str) else None
+    )
+    if visible.version(action.correlation_key) != seen:
+        raise HTTPException(status_code=409, detail="The work item changed; propose again")
+    sent = ("target_service", "method", "endpoint", "payload", "follow_ups")
+    if proposed is None or any(getattr(proposed, f) != getattr(action, f) for f in sent):
+        raise HTTPException(status_code=403, detail="Not the proposed action for this work item")
+    return seen
+
+
 @router.post("/api/actions/execute")
-async def execute_prepared_action(
+async def execute_prepared_action(  # noqa: PLR0913 — FastAPI dependency declarations
     action: PreparedAction,
     store: Annotated[WorkItemStore, Depends(store_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
     audit: Annotated[AuditStore, Depends(audit_dep)],
     _scope: Annotated[str | None, Depends(require_scope("write"))],
     actor: Annotated[str, Depends(identity_dep)],
+    access: Annotated[CardAccess, Depends(visible_access_dep)],
+    visible: Annotated[WorkItemStore, Depends(visible_store_dep)],
+    cards: Annotated[CardStore, Depends(cards_store_dep)],
+    x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-Id")] = None,
 ) -> dict[str, object]:
     """Run a CONFIRMED PreparedAction against its target service. This is the
     explicit write step — the caller has already reviewed the action.
@@ -167,6 +208,12 @@ async def execute_prepared_action(
     Requires the ``write`` scope when API keys are configured; in local
     single-user mode (no keys) it is open."""
     settings = get_settings()
+    seen: RowVersion | None = None
+    if access.restricted:
+        tenant = resolve_tenant(x_tenant_id, settings)
+        table = await run_in_threadpool(repo_table, cards.scoped(tenant), settings)
+        seen = await run_in_threadpool(_authorize_execute, action, visible, access, table)
+        store = visible
     endpoints = [action.endpoint, *(step.endpoint for step in action.follow_ups)]
     refusal = await run_in_threadpool(_pause_refusal, action.target_service, endpoints, transport)
     if refusal is not None:
@@ -193,7 +240,8 @@ async def execute_prepared_action(
         and action.kind == "delete_task"
         and result.get("reason") != "investigations_via_executor"
     ):
-        removed = await run_in_threadpool(store.delete, action.correlation_key)
+        # ``seen`` keeps a row changed or replaced during the upstream call.
+        removed = await run_in_threadpool(store.delete, action.correlation_key, seen)
         result["work_item_removed"] = bool(removed)
         # A 404 from the upstream means the task is ALREADY gone (e.g. an orphaned
         # duplicate keyed by a bare spec_id with no live factory task). Combined
@@ -231,6 +279,7 @@ async def execute_prepared_action(
 @router.get("/api/audit")
 def list_audit(
     audit: Annotated[AuditStore, Depends(audit_dep)],
+    access: Annotated[CardAccess, Depends(visible_access_dep)],
     after_id: Annotated[int | None, Query(ge=0)] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> dict[str, object]:
@@ -263,6 +312,7 @@ def list_audit(
     residual — issuer set but verification failing — is visible anyway, because
     the reader has been told to expect ``user:`` actors and sees none.
     """
+    access.require_org_admin()  # entries name work items of every project (#636)
     entries = audit.list(limit=limit, after_id=after_id)
     return {
         "count": len(entries),
@@ -272,7 +322,10 @@ def list_audit(
 
 
 @router.get("/api/audit/chain")
-def audit_chain(audit: Annotated[AuditStore, Depends(audit_dep)]) -> ChainReport:
+def audit_chain(
+    audit: Annotated[AuditStore, Depends(audit_dep)],
+    access: Annotated[CardAccess, Depends(visible_access_dep)],
+) -> ChainReport:
     """The tamper-evidence verdict for the whole trail (#309).
 
     Deliberately NOT folded into ``GET /api/audit``, which the Audit view polls:
@@ -286,13 +339,16 @@ def audit_chain(audit: Annotated[AuditStore, Depends(audit_dep)]) -> ChainReport
     that serves whole entries with their full hashes, this serves counts, ids,
     kinds and hash prefixes. The HMAC secret is never an input to the response
     and never appears in it.
+
+    Under project grants both are for org admins only (#636).
     """
+    access.require_org_admin()
     return audit.report()
 
 
 @router.get("/api/activity")
 def list_activity(
-    store: Annotated[WorkItemStore, Depends(store_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
     limit: int = 50,
 ) -> dict[str, object]:
     """Live activity feed: completion events flattened across all work items,

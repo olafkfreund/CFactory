@@ -4,11 +4,22 @@ from __future__ import annotations
 
 from typing import Annotated
 
+import httpx
 from fastapi import APIRouter, Depends, WebSocket
 from starlette.concurrency import run_in_threadpool
 
+from .access import CardAccess
 from .adapters import AIFactoryAdapter, BaseHTTPAdapter
-from .api_deps import adapters_dep, live_agent_connect_dep, reject_unauthorized_ws
+from .api_deps import (
+    action_transport_dep,
+    adapters_dep,
+    cards_store_dep,
+    live_agent_connect_dep,
+    reject_unauthorized_ws,
+    store_dep,
+)
+from .auth import KeyStore, keystore_dep
+from .cards import CardStore
 from .config import get_settings
 from .live_agent_proxy import ConnectFn, proxy_agent_console
 from .live_agents import (
@@ -17,12 +28,17 @@ from .live_agents import (
     discover_tfactory_agents,
 )
 from .models import Service
+from .store import WorkItemStore, writer_id
+from .visibility import ConsoleGate, authorize_socket, visible_access_dep, visible_store_dep
 
 router = APIRouter(tags=["live-agents"])
 
 
 @router.get("/api/live-agents")
 async def get_live_agents(
+    # Ahead of the adapters, so a refused caller opens no upstream client.
+    access: Annotated[CardAccess, Depends(visible_access_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
     adapters: Annotated[list[BaseHTTPAdapter], Depends(adapters_dep)],
 ) -> dict[str, object]:
     """Currently-active AIFactory agent sessions the cockpit can stream (#33).
@@ -48,19 +64,32 @@ async def get_live_agents(
     finally:
         for adapter in adapters:
             adapter.close()
+    agents = result.agents
+    if access.restricted:
+        # #636: an agent shows only when its own task wrote the visible row.
+        writers = await run_in_threadpool(store.reports, [a.correlation_key for a in agents])
+        agents = [
+            a
+            for a in agents
+            if writer_id(a.service.value, a.spec_id) in writers.get(a.correlation_key, {})
+        ]
     return {
         "rmux_enabled": result.rmux_enabled,
-        "count": len(result.agents),
-        "agents": [a.model_dump(mode="json") for a in result.agents],
+        "count": len(agents),
+        "agents": [a.model_dump(mode="json") for a in agents],
     }
 
 
 @router.websocket("/api/live-agents/{correlation_key:path}/ws")
-async def live_agent_ws(
+async def live_agent_ws(  # noqa: PLR0913 — FastAPI dependency declarations
     websocket: WebSocket,
     correlation_key: str,
     adapters: Annotated[list[BaseHTTPAdapter], Depends(adapters_dep)],
     connect: Annotated[ConnectFn, Depends(live_agent_connect_dep)],
+    store: Annotated[WorkItemStore, Depends(store_dep)],
+    cards: Annotated[CardStore, Depends(cards_store_dep)],
+    keystore: Annotated[KeyStore, Depends(keystore_dep)],
+    transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
 ) -> None:
     """Stream one AIFactory agent's rmux console to the cockpit (#34).
 
@@ -71,12 +100,26 @@ async def live_agent_ws(
         return
     ai = next((a for a in adapters if isinstance(a, AIFactoryAdapter)), None)
     try:
+        rejected, viewer = await authorize_socket(
+            websocket, store=store, cards=cards, keystore=keystore, transport=transport
+        )
+        if rejected:
+            return
         if ai is None:
             await websocket.accept()
             await websocket.close(code=4404, reason="aifactory adapter unavailable")
             return
         settings = get_settings()
-        await proxy_agent_console(websocket, correlation_key, ai, settings, connect=connect)
+        gate = None if viewer is None else ConsoleGate(viewer, correlation_key)
+        await proxy_agent_console(
+            websocket,
+            correlation_key,
+            ai,
+            settings,
+            connect=connect,
+            allowed=None if gate is None else gate.allowed,
+            seconds_left=None if viewer is None else viewer.seconds_left(),
+        )
     finally:
         for adapter in adapters:
             adapter.close()

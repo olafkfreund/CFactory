@@ -23,6 +23,7 @@ import contextlib
 import json
 import logging
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 from urllib.parse import quote
 
@@ -90,11 +91,16 @@ def is_control_frame(raw: str | bytes) -> bool:
     return isinstance(data, dict) and data.get("type") == "connected"
 
 
-async def _pump_upstream_to_cockpit(cockpit: WebSocket, upstream: Any) -> None:
+async def _pump_upstream_to_cockpit(
+    cockpit: WebSocket, upstream: Any, permitted: Callable[[], Any] | None
+) -> None:
     """Forward upstream pane frames to the cockpit, dropping control frames."""
     async for raw in upstream:
         if is_control_frame(raw):
             continue
+        if permitted is not None and not await permitted():
+            await _close(cockpit, WS_NO_AGENT, "no live agent for key")
+            return
         if isinstance(raw, (bytes, bytearray)):
             await cockpit.send_bytes(bytes(raw))
         else:
@@ -110,15 +116,22 @@ async def _drain_cockpit(cockpit: WebSocket) -> None:
         return
 
 
-async def proxy_agent_console(
+async def proxy_agent_console(  # noqa: PLR0913 — flat params for the one proxy entry point
     cockpit: WebSocket,
     correlation_key: str,
     adapter: AIFactoryAdapter,
     settings: Settings,
     *,
     connect: ConnectFn = websockets.connect,
+    allowed: Callable[[str], bool] | None = None,
+    seconds_left: float | None = None,
 ) -> None:
-    """Accept the cockpit socket and bridge it to the upstream rmux console."""
+    """Accept the cockpit socket and bridge it to the upstream rmux console.
+
+    ``allowed(spec_id)`` gates a grants viewer (#636): asked before connecting and
+    before each frame. A refusal looks like no agent at all. ``seconds_left`` ends
+    the session when the viewer's token does.
+    """
     await cockpit.accept()
 
     if not adapter.rmux_enabled():
@@ -128,14 +141,17 @@ async def proxy_agent_console(
         spec_id = await run_in_threadpool(resolve_spec_id, adapter, correlation_key)
     except AdapterError:
         spec_id = None
-    if spec_id is None:
+    permitted = None
+    if allowed is not None and spec_id is not None:
+        permitted = partial(run_in_threadpool, allowed, spec_id)
+    if spec_id is None or (permitted is not None and not await permitted()):
         await _close(cockpit, WS_NO_AGENT, "no live agent for key")
         return
 
     url = upstream_ws_url(settings, spec_id)
     try:
         async with connect(url, additional_headers=_auth_headers(settings)) as upstream:
-            await _bridge(cockpit, upstream)
+            await _bridge(cockpit, upstream, permitted, seconds_left)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — upstream down/closed is expected, not fatal
@@ -143,12 +159,23 @@ async def proxy_agent_console(
         await _close(cockpit, WS_UPSTREAM_DOWN, "upstream console closed")
 
 
-async def _bridge(cockpit: WebSocket, upstream: Any) -> None:
-    """Run both directions until either side ends, then tear down."""
-    up = asyncio.create_task(_pump_upstream_to_cockpit(cockpit, upstream))
+async def _bridge(
+    cockpit: WebSocket,
+    upstream: Any,
+    permitted: Callable[[], Any] | None = None,
+    seconds_left: float | None = None,
+) -> None:
+    """Run both directions until either side ends or the token does, then tear down."""
+    up = asyncio.create_task(_pump_upstream_to_cockpit(cockpit, upstream, permitted))
     down = asyncio.create_task(_drain_cockpit(cockpit))
     try:
-        await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(
+            {up, down},
+            timeout=None if seconds_left is None else max(seconds_left, 0),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            await _close(cockpit, 1008, "token expired")
     finally:
         for task in (up, down):
             if not task.done():

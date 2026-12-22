@@ -10,9 +10,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
+from .access import CardAccess
 from .adapters import BaseHTTPAdapter
 from .adapters.tfactory import TFactoryAdapter
-from .api_deps import adapters_dep, progress_hub_dep, store_dep
+from .api_deps import adapters_dep, progress_hub_dep
 from .copilot.anomalies import detect_anomalies
 from .copilot.tools import (
     cost_routing,
@@ -27,12 +28,15 @@ from .progress import LiveProgressHub
 from .search import search_workitems
 from .store import WorkItemStore, compute_liveness
 from .task_process import build_process_detail
+from .visibility import progress_visible, visible_access_dep, visible_store_dep
 
 router = APIRouter(tags=["workitems"])
 
 
 @router.get("/api/workitems")
-def list_workitems(store: Annotated[WorkItemStore, Depends(store_dep)]) -> dict[str, object]:
+def list_workitems(
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
+) -> dict[str, object]:
     items = store.list()
     # Attach a request-time liveness signal per item (#105): last-activity
     # age + a `stalled` flag for a task hung in a non-terminal stage, so the
@@ -51,7 +55,7 @@ def list_workitems(store: Annotated[WorkItemStore, Depends(store_dep)]) -> dict[
 
 @router.get("/api/search")
 def search(
-    store: Annotated[WorkItemStore, Depends(store_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
     q: str = "",
     limit: int = 20,
 ) -> dict[str, object]:
@@ -66,7 +70,7 @@ def search(
 
 
 @router.get("/api/needs-you/count")
-def needs_you(store: Annotated[WorkItemStore, Depends(store_dep)]) -> dict[str, int]:
+def needs_you(store: Annotated[WorkItemStore, Depends(visible_store_dep)]) -> dict[str, int]:
     """Fleet count of work items blocked on a human (review gates + stalls, #148).
 
     Surfaced as a badge in every portal's shared top bar; the forks proxy this so
@@ -76,18 +80,18 @@ def needs_you(store: Annotated[WorkItemStore, Depends(store_dep)]) -> dict[str, 
 
 
 @router.get("/api/rollups")
-def get_rollups(store: Annotated[WorkItemStore, Depends(store_dep)]) -> dict[str, object]:
+def get_rollups(store: Annotated[WorkItemStore, Depends(visible_store_dep)]) -> dict[str, object]:
     return compute_rollups(store)
 
 
 @router.get("/api/tokens")
-def get_tokens(store: Annotated[WorkItemStore, Depends(store_dep)]) -> dict[str, object]:
+def get_tokens(store: Annotated[WorkItemStore, Depends(visible_store_dep)]) -> dict[str, object]:
     return token_totals(store)
 
 
 @router.get("/api/tokens/by_worker")
 def get_tokens_by_worker(
-    store: Annotated[WorkItemStore, Depends(store_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
 ) -> dict[str, object]:
     """Per-worker / per-provider / per-model breakdown (RFC-0001 v1.3).
 
@@ -100,7 +104,7 @@ def get_tokens_by_worker(
 @router.get("/api/tasks/{correlation_key:path}/worker-progress")
 def get_worker_progress(
     correlation_key: str,
-    store: Annotated[WorkItemStore, Depends(store_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
 ) -> dict[str, object]:
     """Rolling per-worker progress series for a running task (Tier 1.5).
 
@@ -116,7 +120,7 @@ def get_worker_progress(
 @router.get("/api/tasks/{correlation_key:path}/cost-routing")
 def get_cost_routing(
     correlation_key: str,
-    store: Annotated[WorkItemStore, Depends(store_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
 ) -> dict[str, object]:
     """Pre-execution routing estimate vs actual rolled-up spend (RFC-0014 #124).
 
@@ -135,13 +139,17 @@ def get_cost_routing(
 @router.get("/api/progress")
 def get_progress(
     hub: Annotated[LiveProgressHub, Depends(progress_hub_dep)],
+    access: Annotated[CardAccess, Depends(visible_access_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
 ) -> dict[str, object]:
     items = hub.snapshot()
+    if access.restricted:
+        items = [p for p in items if progress_visible(store, p)]
     return {"count": len(items), "items": [p.model_dump(mode="json") for p in items]}
 
 
 @router.get("/api/anomalies")
-def get_anomalies(store: Annotated[WorkItemStore, Depends(store_dep)]) -> dict[str, object]:
+def get_anomalies(store: Annotated[WorkItemStore, Depends(visible_store_dep)]) -> dict[str, object]:
     found = detect_anomalies(store)
     return {"count": len(found), "anomalies": found}
 
@@ -153,7 +161,7 @@ async def get_evidence_media(
     correlation_key: str,
     kind: str,
     name: str,
-    store: Annotated[WorkItemStore, Depends(store_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
     adapters: Annotated[list[BaseHTTPAdapter], Depends(adapters_dep)],
 ) -> Response:
     """Proxy one browser-lane screenshot/recording from TFactory.
@@ -190,7 +198,7 @@ async def get_evidence_media(
 @router.get("/api/workitems/{correlation_key:path}/timeline")
 def get_timeline(
     correlation_key: str,
-    store: Annotated[WorkItemStore, Depends(store_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
 ) -> dict[str, object]:
     summary = summarize_timeline(store, correlation_key)
     if summary is None:
@@ -201,7 +209,7 @@ def get_timeline(
 @router.get("/api/workitems/{correlation_key:path}/process")
 async def get_process(
     correlation_key: str,
-    store: Annotated[WorkItemStore, Depends(store_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
     adapters: Annotated[list[BaseHTTPAdapter], Depends(adapters_dep)],
 ) -> dict[str, object]:
     """Rich live process detail for the work item's code task (#45).
@@ -220,7 +228,7 @@ async def get_process(
 @router.get("/api/workitems/{correlation_key:path}")
 def get_workitem(
     correlation_key: str,
-    store: Annotated[WorkItemStore, Depends(store_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
 ) -> dict[str, object]:
     wi = store.get(correlation_key)
     if wi is None:

@@ -107,6 +107,7 @@ def parse_upstream_message(service: Service, raw: str | bytes) -> CompletionEven
         phase=first(data, "phase", "payload.phase"),
         updated_at=ts,
         review=review,
+        repo=first(data, "repo", "correlation.repo", "payload.repo", "payload.correlation.repo"),
     )
 
 

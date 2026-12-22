@@ -7,16 +7,19 @@ clean close on an unknown key.
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from cfactory.adapters import AIFactoryAdapter
 from cfactory.app import adapters_dep, create_app, live_agent_connect_dep
 from cfactory.config import Settings
 from cfactory.live_agent_proxy import (
     _auth_headers,
+    _bridge,
     is_control_frame,
     resolve_spec_id,
     upstream_ws_url,
@@ -163,3 +166,56 @@ def test_proxy_closes_when_rmux_disabled():
         with pytest.raises(WebSocketDisconnect) as exc:
             ws.receive_bytes()
     assert exc.value.code == 4404
+
+
+# --- grants viewers (#636) --------------------------------------------------
+
+
+class _Cockpit:
+    """The server side of a cockpit socket that never says anything."""
+
+    application_state = WebSocketState.CONNECTED
+
+    def __init__(self):
+        self.sent = []
+        self.closed = None
+
+    async def receive(self):
+        await asyncio.sleep(3600)
+
+    async def send_bytes(self, data):
+        self.sent.append(data)
+
+    async def close(self, code, reason):
+        self.closed = (code, reason)
+        self.application_state = WebSocketState.DISCONNECTED
+
+
+class _QuietUpstream(_FakeUpstream):
+    async def __anext__(self):
+        await asyncio.sleep(3600)
+
+
+def test_each_frame_asks_again_and_a_refusal_looks_like_no_agent():
+    answers = iter([True, False])
+
+    async def permitted():
+        return next(answers)
+
+    async def run():
+        cockpit = _Cockpit()
+        await _bridge(cockpit, _FakeUpstream([PANE, PANE, PANE]).__aiter__(), permitted)
+        return cockpit
+
+    cockpit = asyncio.run(run())
+    assert cockpit.sent == [PANE]
+    assert cockpit.closed == (4404, "no live agent for key")
+
+
+def test_the_session_ends_with_the_token():
+    async def run():
+        cockpit = _Cockpit()
+        await _bridge(cockpit, _QuietUpstream([]).__aiter__(), None, 0.05)
+        return cockpit
+
+    assert asyncio.run(run()).closed == (1008, "token expired")

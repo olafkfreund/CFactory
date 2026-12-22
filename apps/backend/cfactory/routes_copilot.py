@@ -8,11 +8,14 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, HTTPException
 from starlette.concurrency import run_in_threadpool
 
+from .access import CardAccess
 from .api_deps import AskRequest, CopilotSettingsUpdate, copilot_dep
 from .auth import require_scope
 from .config import COPILOT_PROVIDERS, get_settings, resolve_tenant, set_copilot_settings
 from .copilot import Copilot, provider_status, reset_copilot
 from .error_ref import InputRejectedError, client_error
+from .store import WorkItemStore
+from .visibility import visible_access_dep, visible_store_dep
 
 logger = logging.getLogger(__name__)
 
@@ -29,8 +32,12 @@ def _settings_payload() -> dict[str, object]:
 async def copilot_ask(
     req: AskRequest,
     copilot: Annotated[Copilot, Depends(copilot_dep)],
+    access: Annotated[CardAccess, Depends(visible_access_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
 ) -> dict[str, object]:
-    result = await run_in_threadpool(copilot.ask, req.question)
+    # #636: under grants the board is the caller's; elsewhere the copilot's own.
+    board = store if access.mode == "grants" else None
+    result = await run_in_threadpool(copilot.ask, req.question, board)
     return {"answer": result.answer, "work_items_considered": result.work_items_considered}
 
 

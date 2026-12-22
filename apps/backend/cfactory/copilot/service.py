@@ -222,12 +222,14 @@ class Copilot:
         self._settings = settings or get_settings()
         self._runner = runner or make_runner(self._settings)
 
-    def ask(self, question: str) -> CopilotAnswer:
-        items = self._store.list()
+    def ask(self, question: str, store: WorkItemStore | None = None) -> CopilotAnswer:
+        """``store`` is the board to answer from, the copilot's own by default."""
+        board = self._store if store is None else store
+        items = board.list()
         context = (
-            f"{rollups_summary_line(self._store)}\n"
-            f"{anomalies_summary_line(self._store)}\n\n"
-            f"{build_board_snapshot(self._store)}"
+            f"{rollups_summary_line(board)}\n"
+            f"{anomalies_summary_line(board)}\n\n"
+            f"{build_board_snapshot(board)}"
         )
         answer = self._runner(question, context, SYSTEM_PROMPT)
         return CopilotAnswer(answer=answer, work_items_considered=len(items))

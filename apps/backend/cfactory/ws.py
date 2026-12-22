@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from functools import cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import WebSocket
 from starlette.concurrency import run_in_threadpool
+
+if TYPE_CHECKING:
+    from .progress import LiveProgress
+    from .visibility import Viewer
 
 
 class ConnectionManager:
@@ -14,30 +18,72 @@ class ConnectionManager:
 
     def __init__(self) -> None:
         self._active: dict[WebSocket, str | None] = {}
+        # #636: the clients whose pushes are filtered by project grants.
+        self._viewers: dict[WebSocket, Viewer] = {}
 
-    async def connect(self, websocket: WebSocket, tenant: str | None = None) -> None:
+    async def connect(
+        self, websocket: WebSocket, tenant: str | None = None, viewer: Viewer | None = None
+    ) -> None:
         await websocket.accept()
         self._active[websocket] = tenant
+        if viewer is not None:
+            self._viewers[websocket] = viewer
 
     def disconnect(self, websocket: WebSocket) -> None:
         self._active.pop(websocket, None)
+        self._viewers.pop(websocket, None)
 
     @property
     def count(self) -> int:
         return len(self._active)
 
-    async def broadcast(self, message: dict[str, Any], tenant: str | None = None) -> None:
-        """Fan out to every client, or only to clients of ``tenant`` when it is set."""
-        dead: list[WebSocket] = []
-        for ws, ws_tenant in list(self._active.items()):
-            if tenant is not None and ws_tenant != tenant:
-                continue
-            try:
-                await ws.send_json(message)
-            except Exception:  # noqa: BLE001 — a broken client must not break the fan-out
-                dead.append(ws)
-        for ws in dead:
-            self.disconnect(ws)
+    async def send(self, websocket: WebSocket, message: dict[str, Any]) -> None:
+        """Send one client ``message``, filtered as a broadcast to it would be."""
+        await self._deliver([websocket], message, None)
+
+    async def broadcast(
+        self,
+        message: dict[str, Any],
+        tenant: str | None = None,
+        progress: LiveProgress | None = None,
+    ) -> None:
+        """Fan out to every client, or only to clients of ``tenant`` when it is set.
+
+        ``progress`` is the record behind a progress message: filtered clients are
+        judged by it.
+        """
+        targets = [
+            ws
+            for ws, ws_tenant in list(self._active.items())
+            if tenant is None or ws_tenant == tenant
+        ]
+        await self._deliver(targets, message, progress)
+
+    async def _deliver(
+        self,
+        targets: list[WebSocket],
+        message: dict[str, Any],
+        progress: LiveProgress | None,
+    ) -> None:
+        # Split before any await, so a client leaving mid-push stays filtered.
+        plain = [ws for ws in targets if ws not in self._viewers]
+        filtered = {ws: self._viewers[ws] for ws in targets if ws in self._viewers}
+        for ws in plain:
+            await self._send_one(ws, message)
+        if not filtered:
+            return
+        from .visibility import filter_for  # noqa: PLC0415 — visibility imports this module
+
+        payloads = await filter_for(list(filtered.values()), message, progress)
+        for ws, payload in zip(filtered, payloads, strict=True):
+            if payload is not None:
+                await self._send_one(ws, payload)
+
+    async def _send_one(self, websocket: WebSocket, message: dict[str, Any]) -> None:
+        try:
+            await websocket.send_json(message)
+        except Exception:  # noqa: BLE001 — a broken client must not break the fan-out
+            self.disconnect(websocket)
 
     async def broadcast_snapshot(self, store: Any, multi_tenant: bool) -> None:
         """Push the board: one unscoped list, or one list per connected tenant (#521).

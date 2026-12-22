@@ -183,6 +183,9 @@ The round-2 fixes were not re-reviewed (round limit). The diff review after impl
 ## Evidence
 
 - `just test`: 1640 passed, 1 skipped. `dump_api_contract.py --check`: 0 (only `"correlation": null` added). ruff format/check clean; ratchet (ruff and mypy) PASSED.
+- After merging dev (2026-12-22; one import conflict in `mcp.py`), with a temporary HOME and `authlib<1.10`: `pytest -n 8` 1951 passed, 1 skipped; ruff check and format clean; ruff and mypy ratchets PASSED; `dump_api_contract.py --check` 0; frontend lint, format check, typecheck and tests (329 passed) 0; `git diff --check` 0.
+- The merge brought in two gates. Card lifecycle model (CFactory#617): re-recorded with `factory verify run model-cfactory-card-lifecycle`, status `holds`. mypy ratchet: `summarize_item` now returns `dict[str, Any]`.
+- gitleaks flagged a test card/correlation key in commit 33ae54a (false positive); its fingerprint is in `.gitleaksignore`.
 
 ## Review triage
 

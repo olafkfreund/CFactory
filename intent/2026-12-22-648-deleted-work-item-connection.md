@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 648
 author: olafkfreund
 ---
@@ -74,3 +74,5 @@ access and mixed-connection test files pass (121 tests).
      exists, sends `issue_ref` together with the move. **Recommended** (smallest).
    - b. Yes: a `PATCH` naming the current repository re-pins when project and host
      match, and never clears. More code and a second release rule.
+
+Decided by the owner on 2026-12-22 (comment on CFactory#648): 1a and 2a.

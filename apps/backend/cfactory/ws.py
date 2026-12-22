@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 from functools import cache
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 from fastapi import WebSocket
 from starlette.concurrency import run_in_threadpool
 
-if TYPE_CHECKING:
-    from .visibility import Viewer
+
+class Viewer(Protocol):
+    """A filtered client (:class:`cfactory.visibility.Viewer`). Declared here so
+    the hub never imports the filter, which sits above it."""
+
+    async def filter_batch(
+        self, viewers: list[Any], message: dict[str, Any], progress: Any
+    ) -> list[dict[str, Any] | None]: ...
 
 
 class ConnectionManager:
@@ -71,9 +77,8 @@ class ConnectionManager:
             await self._send_one(ws, message)
         if not filtered:
             return
-        from .visibility import filter_for  # noqa: PLC0415 — visibility imports this module
-
-        payloads = await filter_for(list(filtered.values()), message, progress)
+        viewers = list(filtered.values())
+        payloads = await viewers[0].filter_batch(viewers, message, progress)
         for ws, payload in zip(filtered, payloads, strict=True):
             if payload is not None:
                 await self._send_one(ws, payload)

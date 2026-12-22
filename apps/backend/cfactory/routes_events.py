@@ -65,12 +65,13 @@ async def ingest_event(  # noqa: PLR0913 — FastAPI dependency and header decla
     if browser_key and grants_on(settings, keystore, tenant):
         raise HTTPException(status_code=403, detail="Factory key required")
     # #636: only a factory key's report says which project the work is in.
-    trusted = not (
-        browser_key or keystore.open or getattr(request.state, "unauthenticated_event", False)
+    unauthenticated = getattr(request.state, "unauthenticated_event", False)
+    upsert = partial(
+        store.upsert_from_event,
+        event,
+        trusted=not (browser_key or keystore.open or unauthenticated),
     )
-    work_item, applied = await run_in_threadpool(
-        partial(store.upsert_from_event, event, trusted=trusted)
-    )
+    work_item, applied = await run_in_threadpool(upsert)
     if applied:
         ctx = card_ops.AuditContext(audit, card_ops.SEQUENCE_ACTOR, endpoint="/api/events")
         await run_in_threadpool(

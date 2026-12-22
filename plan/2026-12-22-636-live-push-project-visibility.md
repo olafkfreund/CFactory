@@ -508,6 +508,8 @@ Implemented by the manager's implementer agent (Claude Sonnet 5.6), all steps.
   own tenant's board.
 - `ConnectionManager.broadcast(progress=)` is typed `Any`: the mypy ratchet
   checks a temp copy, which made `LiveProgress` two different types.
+- `ws.py` never imports `visibility.py`: it calls `viewers[0].filter_batch`, so
+  there is no import cycle (CodeQL).
 - `tests/test_copilot.py`, `test_progress.py`, `test_upstream_ws.py`,
   `test_ws_broadcast.py` and `test_store.py` needed no change; their new cases
   are in the three `test_visibility*.py` files.
@@ -517,7 +519,7 @@ Implemented by the manager's implementer agent (Claude Sonnet 5.6), all steps.
 
 ## Evidence
 
-At `a1f12cb` plus the evidence commit, temporary `HOME`, `authlib` 1.9:
+At `a1f12cb` plus the evidence commit, and again after the CodeQL fixes, temporary `HOME`, `authlib` 1.9:
 
 - `PYTHONPATH=apps/backend pytest -q -n 6`: 2136 passed, 1 skipped.
 - `ruff check` and `ruff format --check`: clean. `ratchet_lint.py --base

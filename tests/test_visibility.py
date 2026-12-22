@@ -253,9 +253,11 @@ def test_a_conditional_delete_spares_a_changed_row(env, change):
         env.event("alpha-1", "acme/alpha", task_id="other")
     else:
         env.event("alpha-1", "acme/alpha", status="done", id="second")
-    assert env.store.delete("alpha-1", seen) is False
+    stale = env.store.delete("alpha-1", seen)
+    assert stale is False
     assert env.store.get("alpha-1") is not None
-    assert env.store.delete("alpha-1", env.store.version("alpha-1")) is True
+    current = env.store.delete("alpha-1", env.store.version("alpha-1"))
+    assert current is True
 
 
 def test_retenant_leaves_the_row_admin_only(env):

@@ -195,6 +195,12 @@ class Viewer:
     def expired(self) -> bool:
         return self.seconds_left() <= 0
 
+    async def filter_batch(
+        self, viewers: list[Viewer], message: dict[str, Any], progress: LiveProgress | None
+    ) -> list[dict[str, Any] | None]:
+        """:func:`filter_for`, reached from the hub without it importing this module."""
+        return await filter_for(viewers, message, progress)
+
 
 def _origin_allowed(origin: str | None, host: str | None, settings: Settings) -> bool:
     """A browser sends ``Origin`` on every upgrade; it must be this host or a CORS one."""

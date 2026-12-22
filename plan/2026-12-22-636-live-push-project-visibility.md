@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 636
 spec: spec/2026-12-22-636-live-push-project-visibility.md
 tiers:

@@ -527,8 +527,8 @@ None yet: nothing is implemented.
 - codex r4 F4 [blocker] two tests pin the old alembic head and were not listed => fixed (8a7ae3b9ce)
 - codex r4 F5 the PostgreSQL lock boundary was not stated => fixed (8a7ae3b9ce)
 - codex r5: 2 findings
-- codex r5 F1 the partial revert dropped the column guard => fixed (R5HASH)
-- codex r5 F2 the re-key test did not fix the commit order => fixed (R5HASH)
+- codex r5 F1 the partial revert dropped the column guard => fixed (f8ad27a56e)
+- codex r5 F2 the re-key test did not fix the commit order => fixed (f8ad27a56e)
 
 Codex r5 verdict: READY, no blocking finding (read-only, on a6692b7; its
 two non-blocking notes are folded above). The plan stays draft: its approval

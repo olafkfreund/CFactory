@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 657
 tiers:
   1: "standard - lockfile change to a new major of a transitive package, covered by build, tests and the Trivy lockfile gate"

@@ -482,3 +482,10 @@ None yet: nothing is implemented.
 - codex r2 F5 [blocker] a failing registry refresh kept old mappings => fixed (1c1ecfcc7c)
 - codex r2 F6 [blocker] the rollback step destroyed the writer history => fixed (1c1ecfcc7c)
 - codex r2 F7 a serialized event repo changed unrestricted payloads => fixed (1c1ecfcc7c)
+- codex r3: 3 findings
+- codex r3 F1 [blocker] a manually added repository row could keep its old project after a successful registry refresh => fixed (f07755a8ef)
+- codex r3 F2 [blocker] bulk report changes could overwrite a concurrent writer => fixed (f07755a8ef)
+- codex r3 F3 [blocker] pruning could delete a completion committed after its read => fixed (f07755a8ef)
+
+The three round 3 fixes are not reviewed by Codex: three rounds were the
+limit. The plan stays draft for the owner.

@@ -22,8 +22,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Callable
-from functools import partial
+from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import quote
 
@@ -43,6 +42,8 @@ WS_UPSTREAM_DOWN = 1011  # upstream console unreachable / errored
 
 # Injectable so tests can supply a fake upstream instead of a real socket.
 ConnectFn = Callable[..., Any]
+# "May this viewer still watch?" (#636), asked before each frame.
+Permitted = Callable[[], Awaitable[bool]]
 
 
 def resolve_spec_id(adapter: AIFactoryAdapter, correlation_key: str) -> str | None:
@@ -92,7 +93,7 @@ def is_control_frame(raw: str | bytes) -> bool:
 
 
 async def _pump_upstream_to_cockpit(
-    cockpit: WebSocket, upstream: Any, permitted: Callable[[], Any] | None
+    cockpit: WebSocket, upstream: Any, permitted: Permitted | None
 ) -> None:
     """Forward upstream pane frames to the cockpit, dropping control frames."""
     async for raw in upstream:
@@ -141,9 +142,12 @@ async def proxy_agent_console(  # noqa: PLR0913 — flat params for the one prox
         spec_id = await run_in_threadpool(resolve_spec_id, adapter, correlation_key)
     except AdapterError:
         spec_id = None
-    permitted = None
+    permitted: Permitted | None = None
     if allowed is not None and spec_id is not None:
-        permitted = partial(run_in_threadpool, allowed, spec_id)
+
+        async def permitted() -> bool:
+            return await run_in_threadpool(allowed, spec_id)
+
     if spec_id is None or (permitted is not None and not await permitted()):
         await _close(cockpit, WS_NO_AGENT, "no live agent for key")
         return
@@ -162,7 +166,7 @@ async def proxy_agent_console(  # noqa: PLR0913 — flat params for the one prox
 async def _bridge(
     cockpit: WebSocket,
     upstream: Any,
-    permitted: Callable[[], Any] | None = None,
+    permitted: Permitted | None = None,
     seconds_left: float | None = None,
 ) -> None:
     """Run both directions until either side ends or the token does, then tear down."""

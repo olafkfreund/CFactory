@@ -9,7 +9,6 @@ from fastapi import WebSocket
 from starlette.concurrency import run_in_threadpool
 
 if TYPE_CHECKING:
-    from .progress import LiveProgress
     from .visibility import Viewer
 
 
@@ -45,7 +44,7 @@ class ConnectionManager:
         self,
         message: dict[str, Any],
         tenant: str | None = None,
-        progress: LiveProgress | None = None,
+        progress: Any = None,
     ) -> None:
         """Fan out to every client, or only to clients of ``tenant`` when it is set.
 
@@ -63,7 +62,7 @@ class ConnectionManager:
         self,
         targets: list[WebSocket],
         message: dict[str, Any],
-        progress: LiveProgress | None,
+        progress: Any,
     ) -> None:
         # Split before any await, so a client leaving mid-push stays filtered.
         plain = [ws for ws in targets if ws not in self._viewers]

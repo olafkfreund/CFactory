@@ -33,6 +33,7 @@ files:
   - apps/backend/cfactory/routes_ws.py
   - apps/backend/cfactory/routes_live_agents.py
   - apps/backend/cfactory/live_agent_proxy.py
+  - apps/backend/cfactory/live_agents.py
   - openapi.yaml
   - docs/guides/token-gated-api.md
   - tests/test_visibility.py  # new
@@ -494,13 +495,16 @@ Implemented by the manager's implementer agent (Claude Sonnet 5.6), all steps.
 
 - Tests were written after the code, not failing first. Checked instead: with
   `restrict` made a no-op, 22 route and socket tests fail.
-- `apps/backend/cfactory/live_agents.py` is not in `files:`: `LiveAgent.repo`
-  (input only) carries what the upstream reports now.
+- `apps/backend/cfactory/live_agents.py` was added to `files:` after the diff
+  review: `LiveAgent.repo` (input only) carries what the upstream reports now.
 - D15, stricter: a repository two registry projects list (whatever state or
   archive flag the second entry has) has no project.
 - D4, stricter: the agent list and the console also judge the repository the
-  task reports now, not only the recorded ones. Task process detail and
-  evidence media are still judged by the row's recorded reports alone.
+  task reports now, not only the recorded ones. The console reads that live
+  repository once, when the socket opens; a later change closes it only after a
+  poll records it (then within the 5 s gate). Task process detail and evidence
+  media are still judged by the row's recorded reports alone, so a change
+  upstream takes effect there at the next successful poll.
 - `record_writers` uses one transaction per key, not per item.
 - The console takes the token's absolute expiry and checks it before each frame.
 - The copilot gets the request's store only under grants, so it is unchanged
@@ -528,6 +532,11 @@ At `a1f12cb` plus the evidence commit, and again after the CodeQL fixes, tempora
 - `apps/frontend-web`: `npm run typecheck` clean, `vitest` 333 passed (before the
   review fixes, which touch no frontend file).
 - `factory verify run model-cfactory-card-lifecycle`: holds; recorded.
+- At `2bda188` (tests only, after the second diff review): `pytest -q -n 6` 2137
+  passed, 1 skipped; `ratchet_lint.py` (ruff and mypy), `dump_api_contract.py
+  --check` and `openapi-spec-validator` passed. Swapping `visible_store_dep` for
+  `store_dep` on rollups, worker progress or evidence media, one at a time, now
+  fails one visibility test each. Model not re-run: no model input changed.
 - Rollback rehearsal: branch bootstrap on a temp database `created`; with the
   partial revert `upgraded`; `test_schema_bootstrap.py` and both head-pin test
   files: 29 passed.
@@ -579,4 +588,14 @@ two non-blocking notes are folded above).
 Codex diff review (read-only, model not reported, run `da140554`, on
 `31f2ca2..d10bea4` plus the type fix): NOT READY for the four findings above, all
 confirmed against the code and fixed with a test each. Codex could not run tests.
-The fixes were not reviewed again.
+The fixes were not reviewed again by that run.
+
+- codex-diff r2: 4 findings
+- codex-diff r2 F1 the rollups, worker progress and evidence media filters had no test that fails without them => fixed (2bda188)
+- codex-diff r2 F2 an open console sees a repository change only after a poll records it => accepted, no change: the approved re-check of recorded writers and project holds, and the live repository check is extra (D4 stricter, see Deviations)
+- codex-diff r2 F3 process detail and evidence media are judged by recorded reports only => accepted, no change: the recorded-report design, see Deviations
+- codex-diff r2 F4 `live_agents.py` was not in `files:` => fixed (added with this entry)
+
+Codex r2 diff review verdict: NOT READY for F1, a test gap; it reported no
+fail-open path on the recorded-report policy and no lost-data bug. F2 and F3
+were judged not blocking. The F1 tests were not reviewed again.

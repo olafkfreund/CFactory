@@ -10,6 +10,8 @@ from fastapi import WebSocket
 from starlette.concurrency import run_in_threadpool
 
 # How long one batch's filtering decision is used before a viewer is judged again.
+# shortcut: a batch slower than this filters each viewer again, one at a time;
+# batch the second pass if large boards make that slow.
 _DECISION_SECONDS = 1.0
 
 
@@ -85,8 +87,9 @@ class ConnectionManager:
         if not filtered:
             return
         viewers = list(filtered.values())
-        payloads = await viewers[0].filter_batch(viewers, message, progress)
+        # Taken before filtering: a stall inside it must count against the decision.
         decided = time.monotonic()
+        payloads = await viewers[0].filter_batch(viewers, message, progress)
         for (ws, viewer), batched in zip(filtered.items(), payloads, strict=True):
             # An earlier, slow send can also outlast a role: judge this viewer again.
             stale = time.monotonic() - decided > _DECISION_SECONDS

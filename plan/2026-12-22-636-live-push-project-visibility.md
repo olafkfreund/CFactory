@@ -523,6 +523,10 @@ Implemented by the manager's implementer agent (Claude Sonnet 5.6), all steps.
 - `origin/dev` with #659 was merged first: it changed `cards.py`,
   `card_intake.py` and `models.py`. MCP stays unchanged (its callers are
   key-only).
+- A batch's decision is timed from before filtering. A viewer judged again is
+  sent that result without a third look, so one filtering pass still separates
+  its grants read from its send; and when a batch takes over a second to filter,
+  every viewer is filtered again, one at a time.
 
 ## Evidence
 
@@ -555,6 +559,11 @@ At `a1f12cb` plus the evidence commit, and again after the CodeQL fixes, tempora
   `ratchet_lint.py` (ruff and mypy), `dump_api_contract.py --check` and
   `openapi-spec-validator` passed. With the re-judge or the failure-entry
   removal taken out, its test fails. Model not re-run: no model input changed.
+- After the fifth diff review (decision timed from before filtering; no board
+  read for a filtered socket): `pytest -q -n 6` 2141 passed, 1 skipped;
+  `ruff check`, `ruff format --check`, `ratchet_lint.py` (ruff and mypy),
+  `dump_api_contract.py --check` and `openapi-spec-validator` passed. Both new
+  tests fail on the sources of `650b9ab`. Model not re-run: no model input changed.
 - Not run: PostgreSQL, a browser against a real auth proxy.
 
 ## Review triage
@@ -624,3 +633,12 @@ were judged not blocking. The F1 tests were not reviewed again.
 - codex-diff r4 F1 one batch's grants decision could be used after a role was removed, for as long as an earlier send stalled => fixed (a viewer is judged again when more than a second has passed, with a test that failed without it)
 - codex-diff r4 F2 the close-at-expiry timer starts only after the first snapshot send returns => accepted, no change: every send rechecks expiry, so no data goes out after it; a stalled send only delays the 1008 close
 - codex-diff r4 F3 remembered grants failures were never removed => fixed (an entry is dropped once that identity's grants are read again)
+
+- codex-diff r5: 4 findings
+- codex-diff r5 F1 [blocker] a role removed while a batch was being filtered did not stop that batch, because the decision was timed from after filtering => fixed (timed from before it, with a test that failed without the change)
+- codex-diff r5 F2 a filtered socket's first snapshot read and serialised the whole board only to discard it => fixed (no board read for a filtered socket, with a test that failed without the change)
+- codex-diff r5 F3 the close-at-expiry timer also waits for a stalled snapshot query or grants lookup => accepted, no change: as r4 F2, nothing is sent after expiry
+- codex-diff r5 F4 an identity that never returns after an outage keeps its failure entry => accepted, no change: one small entry each, and a later successful read removes it
+
+Codex r5 diff review (read-only, on `650b9ab`) was NOT READY for F1 and F2.
+Codex ran no tests; the fixes were not reviewed again by that run.

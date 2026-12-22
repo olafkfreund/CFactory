@@ -241,6 +241,38 @@ def test_a_role_removed_during_a_slow_send_is_honoured(env, clock):
     assert removed.got == []
 
 
+def test_a_role_removed_during_slow_filtering_is_honoured(env, clock, monkeypatch):
+    env.items()
+    render = visibility._render_all
+
+    def slow_render(*args):
+        out = render(*args)
+        env.people["alice"] = (False, {})
+        clock.now += 120
+        return out
+
+    monkeypatch.setattr(visibility, "_render_all", slow_render)
+    removed, kept = _connect(env, "alice", "owner")
+    _push(_workitem(env, "alpha-1"))
+    assert removed.got == []
+    assert len(kept.got) == 1
+
+
+def test_a_filtered_socket_is_never_handed_the_whole_board(env, monkeypatch):
+    env.items()
+    manager, handed = get_manager(), []
+    send = manager.send
+
+    async def spy(websocket, message):
+        handed.append(len(message["items"]))
+        await send(websocket, message)
+
+    monkeypatch.setattr(manager, "send", spy)
+    with env.client.websocket_connect("/api/ws", headers=headers("alice")) as alice:
+        assert _keys(alice.receive_json()) == {"alpha-1"}
+    assert handed == [0]
+
+
 def test_a_viewer_gets_nothing_of_another_tenant(make_env):
     env = make_env(MULTI_TENANT="true")
     with (

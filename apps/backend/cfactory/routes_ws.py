@@ -56,10 +56,11 @@ async def cockpit_feed(
         # Push the current state immediately so a fresh or *reconnecting*
         # client is up to date at once, rather than waiting for the next
         # poll-loop broadcast (which is what made reconnects look stale).
-        snapshot = await run_in_threadpool(store.list)
+        # A filtered client's snapshot is rebuilt from its own store: hand it none.
+        items = [] if viewer is not None else await run_in_threadpool(store.list)
         await manager.send(
             websocket,
-            {"type": "snapshot", "items": [wi.model_dump(mode="json") for wi in snapshot]},
+            {"type": "snapshot", "items": [wi.model_dump(mode="json") for wi in items]},
         )
         if viewer is None:
             await drain()

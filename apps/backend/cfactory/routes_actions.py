@@ -25,28 +25,36 @@ from .store import WorkItemStore
 
 router = APIRouter(tags=["actions"])
 
+# AIFactory writes that accept work, so must not run on a paused task (Factory#3906).
+_APPROVAL_WRITES = ("create-pr", "merge", "apply-correction")
+_APPROVAL_PATH = re.compile(r"/api/tasks/([^/]+)/(?:worktree/(?:create-pr|merge)|apply-correction)")
+
 
 def _pause_refusal(
     action: PreparedAction, transport: httpx.BaseTransport | None
 ) -> dict[str, Any] | None:
     if action.target_service != "aifactory":
         return None
-    paths = [action.endpoint, *(step.endpoint for step in action.follow_ups)]
+    # Decided by destination alone: ``kind`` is whatever the client says it is.
     task_ids = set()
-    for endpoint in paths:
-        path = posixpath.normpath(re.sub(r"/+", "/", unquote(urlsplit(endpoint).path)))
-        match = re.match(r"/api/tasks/([^/]+)/", path)
-        if match and (
-            action.kind in ("approve_review", "reject_review") or path.endswith("/apply-correction")
-        ):
-            task_ids.add(match.group(1))
-    if not task_ids and action.kind in ("approve_review", "reject_review"):
-        return {
-            "status_code": 409,
-            "ok": False,
-            "error": "cannot verify AIFactory review task",
-            "steps": [],
-        }
+    for endpoint in [action.endpoint, *(step.endpoint for step in action.follow_ups)]:
+        path = urlsplit(endpoint).path
+        while (decoded := unquote(path)) != path:
+            path = decoded
+        path = posixpath.normpath(re.sub(r"/+", "/", path))
+        if path.rsplit("/", 1)[-1].lower() not in _APPROVAL_WRITES:
+            continue
+        match = _APPROVAL_PATH.fullmatch(path)
+        if match is None:
+            return {
+                "status_code": 409,
+                "ok": False,
+                "error": "cannot verify AIFactory review task",
+                "steps": [],
+            }
+        task_ids.add(match.group(1))
+    if not task_ids:
+        return None
     settings = get_settings()
     headers = (
         {"Authorization": f"Bearer {token}"} if (token := settings.token_for("aifactory")) else {}
@@ -59,7 +67,10 @@ def _pause_refusal(
                 response = client.get(f"/api/tasks/{task_id}")
                 response.raise_for_status()
                 task = response.json()
-                if not isinstance(task, dict):
+                # Unpaused is only proven by this task's own body saying so.
+                if not (
+                    isinstance(task, dict) and task.get("id") == task_id and "reviewReason" in task
+                ):
                     raise ValueError("invalid AIFactory task response")
                 if task.get("reviewReason") in (
                     "needs_input",

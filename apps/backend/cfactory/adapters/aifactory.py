@@ -48,14 +48,14 @@ class AIFactoryAdapter(BaseHTTPAdapter):
                 body = self._get_json(f"/api/tasks/{task_id}/questions")
                 questions = body.get("questions") if isinstance(body, dict) else None
                 if isinstance(questions, list):
-                    pending = next(
-                        (
-                            q
-                            for q in questions
-                            if isinstance(q, dict)
-                            and q.get("status") in ("open", "expired", "rejected")
-                        ),
-                        None,
+                    # The record that explains this pause comes first.
+                    wanted = ["open", "expired", "rejected"]
+                    if reason == "approval_rejected":
+                        wanted = ["rejected", "open", "expired"]
+                    pending = min(
+                        (q for q in questions if isinstance(q, dict) and q.get("status") in wanted),
+                        key=lambda q: wanted.index(q["status"]),
+                        default=None,
                     )
                     if pending:
                         question = {

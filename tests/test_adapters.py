@@ -166,6 +166,31 @@ def test_aifactory_carries_question_and_reason_to_state():
     assert state.extra["project_slug"] == "p1"
 
 
+def _paused_row(reason, questions_response):
+    def handler(_request):
+        return questions_response
+
+    adapter = AIFactoryAdapter("http://x", transport=httpx.MockTransport(handler))
+    return adapter._normalize({"id": "t1", "status": "human_review", "reviewReason": reason})
+
+
+def test_non_json_questions_body_keeps_the_pause():
+    item = _paused_row("needs_input", httpx.Response(200, text="<html>"))
+    assert item.review_reason == "needs_input"
+    assert item.question is None
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"), [("approval_rejected", "q-no"), ("needs_input", "q-open")]
+)
+def test_question_matching_the_pause_reason_wins(reason, expected):
+    questions = [{"id": "q-open", "status": "open"}, {"id": "q-no", "status": "rejected"}]
+    if reason == "needs_input":
+        questions.reverse()
+    item = _paused_row(reason, httpx.Response(200, json={"questions": questions}))
+    assert item.question["id"] == expected
+
+
 def test_question_arriving_without_status_change_updates_snapshot(store):
     adapter = AIFactoryAdapter("http://x", transport=_transport({"tasks": []}))
     first = adapter._normalize({"id": "t1", "status": "human_review"})

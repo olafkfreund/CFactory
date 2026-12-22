@@ -190,7 +190,7 @@ class BaseHTTPAdapter:
                 raise _refusal(self.service.value, "GET", path, resp)
             resp.raise_for_status()
             return resp.json()
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             raise AdapterError(f"{self.service.value}: GET {path} failed: {exc}") from exc
 
     def _get_detail(self, path: str) -> dict[str, Any] | None:

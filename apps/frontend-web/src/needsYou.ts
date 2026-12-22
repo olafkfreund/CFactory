@@ -178,7 +178,9 @@ export function attentionFor(
         wi.aifactory.extra.question?.question ?? "A question is waiting for your answer in AIFactory.");
     }
     if (wi.aifactory.extra?.reviewReason === "approval_rejected") {
-      return build("review", meta.stage, meta.service, "Approval was rejected in AIFactory.");
+      const asked = wi.aifactory.extra.question?.question;
+      return build("review", meta.stage, meta.service,
+        asked ? `Approval was rejected in AIFactory: ${asked}` : "Approval was rejected in AIFactory.");
     }
     return build("review", meta.stage, meta.service, gate ?? "Build is awaiting your review.");
   }

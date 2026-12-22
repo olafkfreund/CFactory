@@ -145,6 +145,18 @@ describe("needsYou", () => {
     expect(actions).toContain('aria-disabled="true"');
   });
 
+  it("shows the rejected question", () => {
+    const item = wi({ a: "human_review" });
+    item.aifactory.extra = {
+      reviewReason: "approval_rejected",
+      question: {
+        id: "q1", question: "Drop the table?", choices: null, needs_approval: true,
+        status: "rejected", asked_at: "2026-11-25T10:00:00Z", timeout_minutes: 30,
+      },
+    };
+    expect(attentionFor(item)?.reason).toBe("Approval was rejected in AIFactory: Drop the table?");
+  });
+
   it("does not name a gate on a clean scan / passing dependency review", () => {
     const item = wi({ p: "done", a: "done", t: "human_review" });
     item.tfactory.extra = {

@@ -8,7 +8,6 @@ from cfactory.access import CardAccess, card_access_dep
 from cfactory.cards import CardCreate, CardStore
 from cfactory.config import Settings
 from cfactory.models import Stage
-from test_card_stage_actions import _relay_done, act, act_mcp, call_mcp
 from test_mcp_board_tools import payload
 
 audit = stage_actions.audit
@@ -179,8 +178,8 @@ def test_no_ops_do_not_return_existing_attempts(cards, settings, upstream):
 
 def _stage_reply(client, card_key, action, surface, status=200):
     if surface == "mcp":
-        return act_mcp(client, card_key, action)
-    response = act(client, card_key, action)
+        return stage_actions.act_mcp(client, card_key, action)
+    response = stage_actions.act(client, card_key, action)
     assert response.status_code == status, response.text
     body = response.json()
     return body if status == 200 else body["detail"]
@@ -270,14 +269,16 @@ def test_card_write_receipt_is_only_on_mcp_write_replies(client, cards, action, 
     assert stored.dispatch_receipt is None
     assert "dispatch_receipt" not in stored.model_dump()
     assert "dispatch_receipt" not in client.get(f"/api/cards/{key}").json()
-    assert "dispatch_receipt" not in call_mcp(client, "cfactory_get_card", {"card_key": key})
+    assert "dispatch_receipt" not in stage_actions.call_mcp(
+        client, "cfactory_get_card", {"card_key": key}
+    )
 
 
 @pytest.mark.parametrize("action", ["code", "run"])
 def test_round_trip_stops_only_the_attempt_named_in_the_receipt(client, cards, upstream, action):
     card = cards.create(CardCreate(title="Stop this attempt", tier="hard"))
     key = card.card_key
-    reply = act_mcp(client, key, action)
+    reply = stage_actions.act_mcp(client, key, action)
     item = next(item for item in reply["dispatch_receipt"] if item["stage"] == "code")
     args = {
         "card_key": key,
@@ -287,7 +288,7 @@ def test_round_trip_stops_only_the_attempt_named_in_the_receipt(client, cards, u
         "expected_revision": item["revision"],
     }
 
-    answer = call_mcp(client, "cfactory_stop_card_stage", args)
+    answer = stage_actions.call_mcp(client, "cfactory_stop_card_stage", args)
 
     assert answer["outcome"] in ({"stopped", "stop_accepted"} if action == "code" else {"stopped"})
     assert answer["run_id"] == item["run_id"]
@@ -296,12 +297,12 @@ def test_round_trip_stops_only_the_attempt_named_in_the_receipt(client, cards, u
     for stage in reply["card"]["stage_runs"].keys() - {"code"}:
         assert settled.stage_runs[stage] == reply["card"]["stage_runs"][stage]
 
-    _relay_done(cards, key)
+    stage_actions._relay_done(cards, key)
     later = card_intake._write_runs(
         cards, cards.get(key), {"code": {"run_id": "later-code", "status": "queued"}}
     )
     calls = list(upstream.paths)
-    call_mcp(client, "cfactory_stop_card_stage", args)
+    stage_actions.call_mcp(client, "cfactory_stop_card_stage", args)
     assert cards.get(key).stage_runs == later.stage_runs
     assert cards.get(key).stage_runs["code"]["run_id"] == "later-code"
     assert upstream.paths == calls
@@ -320,8 +321,10 @@ def test_run_refusal_exposes_a_receipt_only_when_it_queued_stages(  # noqa: PLR0
 
     reply = _stage_reply(client, card.card_key, "run", surface, status=409)
 
-    assert reply.pop("reason") == ("no_intake_project" if queued else "no_tier")
-    assert reply.pop("error" if surface == "mcp" else "message")
+    reason = reply.pop("reason")
+    detail = reply.pop("error" if surface == "mcp" else "message")
+    assert reason == ("no_intake_project" if queued else "no_tier")
+    assert detail
     expected = cards.get(card.card_key).stage_runs
     assert reply == (
         {"dispatch_receipt": _expected_receipt(expected, "code", "test")} if queued else {}
@@ -355,13 +358,14 @@ def test_receipt_withheld_when_card_is_no_longer_visible(  # noqa: PLR0913 — f
         if key == card.card_key and current.stage_runs and not queued_runs:
             queued_runs.update(current.stage_runs)
             if change == "deletion":
-                assert cards.delete(key)
+                changed = cards.delete(key)
             else:
-                assert cards.update(key, {"project_id": "other-project"})
+                changed = cards.update(key, {"project_id": "other-project"})
+            assert changed
         return original_get(key)
 
     monkeypatch.setattr(cards, "get", changing_get)
-    response = act(client, card.card_key, "run")
+    response = stage_actions.act(client, card.card_key, "run")
 
     assert set(queued_runs) == {"plan", "code", "test"}
     for entry in queued_runs.values():

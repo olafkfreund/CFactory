@@ -137,6 +137,16 @@ Revert the commit. No data or schema change.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_tenant_live.py` with only the test file added to dev → 12 failed, 12 passed
+- 1: the whole suite, in three parts → 2243 passed, 1 skipped, 1 failed; the failure (`test_run_refuses_cfactory_from_outside_the_snapshot`) also happens on plain dev in this environment
+- 1: `ruff check`, `ruff format --check`, both ratchets and `dump_api_contract.py --check` → passed
+- 1: each guard removed alone on a copy → at least one test fails
+- O1: `pytest tests/test_tenant_live.py -k "push and multi"` → 5 passed, 19 deselected
+- O2: `pytest tests/test_tenant_live.py -k "multi and (list or console or mcp or copilot or snapshot)"` → 6 passed, 18 deselected
+- O3: `pytest tests/test_tenant_live.py -k "multi and (poll_loop or progress_list or live_agent)"` → 4 passed, 20 deselected
+- O4: `pytest tests/test_tenant_live.py -k "single"` → 12 passed, 12 deselected
+- O5: `pytest tests/test_tenant_live.py -k "claim and multi"` → 2 passed, 22 deselected
+
 ## Review triage
 
 - agy-plan r1: 4 findings

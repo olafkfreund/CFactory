@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 667
 intent: intent/2026-12-23-667-dispatch-receipt.md
 ---

@@ -510,7 +510,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "the attempt as stored (read them with cfactory_get_card_stage_run or off the "
             "card's stage_runs). A stale identity stops nothing: the answer is outcome "
             "'refused' with a reason (run_not_found, revision_mismatch, already_terminal, "
-            "stop_in_progress, not_stoppable). Otherwise outcome is 'stopped', or "
+            "stop_in_progress, not_stoppable, or upstream_refused when the factory "
+            "answered 409, with its sentence in 'detail'). Otherwise outcome is 'stopped', or "
             "'stop_accepted' when the upstream has not confirmed the stop (see reason)."
         ),
         "inputSchema": {

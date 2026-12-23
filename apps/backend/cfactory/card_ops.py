@@ -998,7 +998,9 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
     answer is ``outcome: "refused"`` with a ``reason`` code, nothing is written,
     nothing is sent upstream and nothing is audited. Otherwise the outcome is
     ``stopped`` (confirmed) or ``stop_accepted`` (reserved; the upstream has not
-    confirmed, see ``reason``), and the call is audited.
+    confirmed, see ``reason``), and the call is audited. When the upstream itself
+    refuses (409) the answer is ``refused`` / ``upstream_refused`` with its sentence
+    in ``detail``: the stage is left as it was, and the call is audited.
     """
     card, parsed = _stage_card(store, card_key, stage, access, "member")
     pending_audit_id: int | None = None
@@ -1046,6 +1048,8 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
         "revision": result["revision"],
         "outcome": result["outcome"],
         "reason": result["reason"],
+        # #675: only a refusal by the factory carries its sentence.
+        **({"detail": result["detail"]} if result.get("detail") else {}),
     }
 
 

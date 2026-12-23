@@ -1243,3 +1243,161 @@ def test_a_completion_does_not_settle_an_attempt_it_never_saw(client, cards, ups
     card_intake._settle(cards, saw_a, _plan_event())
 
     assert _entry(cards, key, "plan")["status"] == "dispatched"
+
+
+REFUSAL = "The verify Job is being started; it cannot be stopped"
+
+
+def _testing(client, cards, upstream) -> str:
+    """A card whose test stage is dispatched, with TFactory set to refuse a stop."""
+    key, _ = _coded(client, cards)
+    complete(client, "aifactory", "ev-code")
+    act(client, key, "test")
+    upstream.overrides[STOP_PATH] = (409, {"detail": REFUSAL})
+    return key
+
+
+def test_a_refused_stop_leaves_the_run_as_it_was(client, cards, upstream):
+    key = _testing(client, cards, upstream)
+    entry = {**_entry(cards, key, "test"), "detail": "sent"}
+    # A status the release would not derive itself, so a needless write shows.
+    stage_runs = {**cards.get(key).stage_runs, "test": entry}
+    cards.update(key, {"status": "blocked", "stage_runs": stage_runs})
+    before = ("blocked", entry["status"])
+
+    answer = stop(client, key, entry, "test")
+
+    after = _entry(cards, key, "test")
+    assert (answer["outcome"], answer["reason"]) == ("refused", "upstream_refused")
+    assert answer["detail"] == REFUSAL
+    assert answer["revision"] == after["revision"] > entry["revision"]
+    assert (cards.get(key).status, after["status"]) == before
+    assert after["detail"] == "sent"
+    complete(client, "tfactory", "ev-test")
+    assert (cards.get(key).status, _entry(cards, key, "test")["status"]) == ("done", "done")
+
+
+def test_a_refused_stop_is_reported_over_mcp(client, cards, upstream):
+    key = _testing(client, cards, upstream)
+    upstream.overrides[STOP_PATH] = (409, {"detail": "x" * 600})
+    arguments = {"card_key": key, **_identity(_entry(cards, key, "test"), "test")}
+
+    answer = call_mcp(client, "cfactory_stop_card_stage", arguments)
+
+    assert (answer["outcome"], answer["reason"]) == ("refused", "upstream_refused")
+    assert answer["detail"] == "x" * 500
+
+
+@pytest.mark.parametrize("case", [("completed", "done", "done"), ("failed", "failed", "blocked")])
+def test_a_verdict_during_a_refused_stop_is_restored(client, cards, upstream, monkeypatch, case):
+    verdict, stage_is, card_is = case
+    key = _testing(client, cards, upstream)
+    real = card_intake.execute_action
+
+    def verdict_first(action, **kwargs):
+        complete(client, "tfactory", "ev-test", status=verdict)
+        return real(action, **kwargs)
+
+    monkeypatch.setattr(card_intake, "execute_action", verdict_first)
+
+    answer = stop(client, key, _entry(cards, key, "test"), "test")
+
+    entry = _entry(cards, key, "test")
+    assert (answer["outcome"], answer["revision"]) == ("refused", entry["revision"])
+    assert (entry["status"], cards.get(key).status) == (stage_is, card_is)
+
+
+def test_a_refused_retry_leaves_an_unconfirmed_stop_stopping(client, cards, upstream):
+    key = _testing(client, cards, upstream)
+    upstream.overrides[STOP_PATH] = (500, {"error": "boom"})
+    stop(client, key, _entry(cards, key, "test"), "test")
+    _relay_done(cards, key, "test")
+    upstream.overrides[STOP_PATH] = (409, {"detail": REFUSAL})
+
+    answer = stop(client, key, _entry(cards, key, "test"), "test")
+
+    assert answer["outcome"] == "refused"
+    assert _entry(cards, key, "test")["status"] == "stopping"
+
+
+@pytest.mark.parametrize("case", [(False, "queued", "in_progress"), (True, "stopped", "blocked")])
+def test_a_refused_stop_settles_the_card_by_its_other_stages(
+    client, cards, upstream, monkeypatch, case
+):
+    stop_test, test_is, card_is = case
+    key = _card(client, tier="hard")["card_key"]
+    act(client, key, "run")
+    complete(client, "pfactory", "ev-plan")
+    if stop_test:
+        stop(client, key, _entry(cards, key, "test"), "test")
+    upstream.overrides[STOP_PATH] = (409, {"detail": REFUSAL})
+    real = card_intake.execute_action
+
+    def verdict_first(action, **kwargs):
+        complete(client, "aifactory", "ev-code")
+        return real(action, **kwargs)
+
+    monkeypatch.setattr(card_intake, "execute_action", verdict_first)
+
+    stop(client, key, _entry(cards, key))
+
+    assert (_entry(cards, key)["status"], cards.get(key).status) == ("done", card_is)
+    assert _entry(cards, key, "test")["status"] == test_is
+
+
+def test_a_late_refusal_does_not_release_a_newer_reservation(client, cards, upstream, monkeypatch):
+    key = _testing(client, cards, upstream)
+    real = card_intake.execute_action
+    calls = []
+
+    def second_stop_first(action, **kwargs):
+        calls.append(action)
+        if len(calls) == 1:
+            # Another call takes the reservation over while the first relay is out.
+            _relay_done(cards, key, "test")
+            stop(client, key, _entry(cards, key, "test"), "test")
+        return real(action, **kwargs)
+
+    monkeypatch.setattr(card_intake, "execute_action", second_stop_first)
+
+    answer = stop(client, key, _entry(cards, key, "test"), "test")
+
+    assert len(calls) == 2
+    assert answer["outcome"] == "refused"
+    assert _entry(cards, key, "test")["status"] == "stopping"
+
+
+def test_a_stop_confirmed_during_a_refusal_is_a_stop(client, cards, upstream, monkeypatch):
+    key = _testing(client, cards, upstream)
+    real = card_intake.execute_action
+    calls = []
+
+    def confirmed_first(action, **kwargs):
+        calls.append(action)
+        if len(calls) == 1:
+            _relay_done(cards, key, "test")
+            del upstream.overrides[STOP_PATH]
+            stop(client, key, _entry(cards, key, "test"), "test")
+            upstream.overrides[STOP_PATH] = (409, {"detail": REFUSAL})
+        return real(action, **kwargs)
+
+    monkeypatch.setattr(card_intake, "execute_action", confirmed_first)
+
+    answer = stop(client, key, _entry(cards, key, "test"), "test")
+
+    assert len(calls) == 2
+    assert answer["outcome"] == "stopped"
+    assert "detail" not in answer
+    assert _entry(cards, key, "test")["status"] == "stopped"
+
+
+@pytest.mark.parametrize("body", ["busy", {"detail": ["busy"]}, {"detail": ""}])
+def test_a_refusal_without_a_sentence_has_no_detail(client, cards, upstream, audit, body):
+    key = _testing(client, cards, upstream)
+    upstream.overrides[STOP_PATH] = (409, body)
+
+    answer = stop(client, key, _entry(cards, key, "test"), "test")
+
+    assert (answer["outcome"], answer["reason"]) == ("refused", "upstream_refused")
+    assert "detail" not in answer
+    assert audit.verify() == []

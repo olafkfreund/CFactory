@@ -53,7 +53,7 @@ from factory_common.logsafe import sanitize_log
 from sqlalchemy.orm import Session
 
 from . import card_scope
-from .actions import STOP_TASK_ENDPOINT, PreparedAction, execute_action
+from .actions import STOP_TASK_ENDPOINT, PreparedAction, execute_action, task_ref
 from .cards import Card, CardStore
 from .config import Settings, get_settings
 from .git_config import clone_url, qualify_repo
@@ -781,6 +781,10 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
     correlation_key = card.correlation_key or ref or card.card_key
     body = result.get("body")
     task_id = body.get("task_id") if isinstance(body, dict) else None
+    # TFactory's intake names its own project; `project_id` there is AIFactory's (#672).
+    project = None
+    if action.target_service == Service.TFACTORY.value and isinstance(body, dict):
+        project = body.get("workspace_project_id") or body.get("workspaceProjectId")
     applied_names: list[str] = []
     written = _write_runs(
         store,
@@ -792,6 +796,7 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
                 "dispatched_at": datetime.now(UTC).isoformat(),
                 "ref": ref,
                 "upstream_id": str(task_id) if task_id else None,
+                "upstream_project": project if isinstance(project, str) and project else None,
                 "detail": None,
                 **identity,
             }
@@ -1132,12 +1137,13 @@ def _relay_stop(
         return False, "upstream_stop_unsupported", None  # plan sessions have no stop route
     if not upstream_id:
         return False, "no_upstream_id", None
+    ref = task_ref(str(upstream_id), entry.get("upstream_project"))
     action = PreparedAction(
         kind="stop_stage",
         correlation_key=card.correlation_key or card.card_key,
         target_service=service,
         method="POST",
-        endpoint=STOP_TASK_ENDPOINT.format(task_id=quote(str(upstream_id), safe=":")),
+        endpoint=STOP_TASK_ENDPOINT.format(task_id=quote(ref, safe=":")),
         rationale=f"Stop run {entry.get('run_id')} of {card.card_key}",
     )
     relay = execute_action(action, settings=settings, transport=transport)

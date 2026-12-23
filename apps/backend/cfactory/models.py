@@ -231,6 +231,8 @@ class CompletionEvent(BaseModel):
     correlation_key: str
     service: Service
     task_id: str
+    # TFactory sends the project that holds the task; kept for actions on it (#672).
+    project_id: str | None = None
     status: str
     phase: str | None = None
     # #471 cutover: CloudEvents ``time`` is the canonical event timestamp; the
@@ -306,6 +308,12 @@ class CompletionEvent(BaseModel):
         if not isinstance(repo, str) or not repo:
             repo = correlation.get("repo") if isinstance(correlation, dict) else None
         return {**data, "repo": repo if isinstance(repo, str) else None}
+
+    @field_validator("project_id", mode="before")
+    @classmethod
+    def _project_str_or_none(cls, value: Any) -> Any:
+        """Anything but a non-empty string is dropped, never a 422 (#672)."""
+        return value if isinstance(value, str) and value else None
 
     @field_validator("correlation", mode="before")
     @classmethod

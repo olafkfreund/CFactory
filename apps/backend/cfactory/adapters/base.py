@@ -40,6 +40,7 @@ class AdapterItem(BaseModel):
     review_reason: str | None = None
     question: dict[str, Any] | None = None
     project_slug: str | None = None
+    project_id: str | None = None  # TFactory's own project of the task (#672)
 
     def to_state(self) -> ServiceState:
         return ServiceState(
@@ -54,6 +55,7 @@ class AdapterItem(BaseModel):
                 **({"reviewReason": self.review_reason} if self.review_reason else {}),
                 **({"question": self.question} if self.question else {}),
                 **({"project_slug": self.project_slug} if self.project_slug else {}),
+                **({"project_id": self.project_id} if self.project_id else {}),
             },
         )
 

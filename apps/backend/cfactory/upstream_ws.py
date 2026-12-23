@@ -103,6 +103,9 @@ def parse_upstream_message(service: Service, raw: str | bytes) -> CompletionEven
         correlation_key=str(key),
         service=service,
         task_id=str(task_id),
+        project_id=first(
+            data, "project_id", "projectId", "payload.project_id", "payload.projectId"
+        ),
         status=str(status),
         phase=first(data, "phase", "payload.phase"),
         updated_at=ts,

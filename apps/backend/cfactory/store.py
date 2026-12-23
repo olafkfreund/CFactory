@@ -604,6 +604,12 @@ class WorkItemStore:
                     else:
                         slice_dict = _apply_terminal_or_scalar(prev, event)
                     slice_dict = _attach_access_verification(slice_dict, event)
+                    if event.service == Service.TFACTORY and slice_dict["task_id"] == event.task_id:
+                        known = prev.get("extra") if prev.get("task_id") == event.task_id else None
+                        project = event.project_id or (known or {}).get("project_id")
+                        if project:
+                            extra = slice_dict.get("extra") or {}
+                            slice_dict["extra"] = {**extra, "project_id": project}
                     setattr(row, event.service.value, slice_dict)
 
                     # Reassign (not .append) so SQLAlchemy detects the JSON column change.
@@ -667,6 +673,16 @@ class WorkItemStore:
                             },
                             **new_slice["extra"],
                         }
+                    # A TFactory poll owns only the project (#672): a changed one must
+                    # reach the row without dropping what events put beside it.
+                    project_changed = False
+                    if service == Service.TFACTORY and all(
+                        existing.get(k) == new_slice.get(k) for k in ("task_id", "status", "phase")
+                    ):
+                        kept = dict(existing.get("extra") or {})
+                        old_project = kept.pop("project_id", None)
+                        new_slice["extra"] = {**kept, **new_slice["extra"]}
+                        project_changed = old_project != new_slice["extra"].get("project_id")
                     # A poll that re-reports the SAME status/phase must NOT reset
                     # the liveness clock (#105). updated_at (onupdate=_now) drives
                     # the stall age, so re-stamping it on every no-op poll makes a
@@ -679,6 +695,11 @@ class WorkItemStore:
                     unchanged = (
                         row is not None
                         and not title_needed
+                        # A replacement TFactory task restarts the stall clock (#672).
+                        and (
+                            service != Service.TFACTORY
+                            or existing.get("task_id") == new_slice.get("task_id")
+                        )
                         and existing.get("status") == new_slice.get("status")
                         and existing.get("phase") == new_slice.get("phase")
                         and (existing.get("usage") or None) == (new_slice.get("usage") or None)
@@ -706,12 +727,17 @@ class WorkItemStore:
                         )
                         session.add(row)
                     _record(row, writer_id(service.value, state.task_id), state.repo)
-                    if unchanged or superseded:  # never true for a new row
+                    if (
+                        unchanged and not project_changed
+                    ) or superseded:  # never true for a new row
                         return row.to_model()
                     setattr(row, service.value, new_slice)
                     if title and not row.title:
                         row.title = title
-                    row.updated_at = _now()
+                    if unchanged:  # only the project: keep the stall clock (#105)
+                        flag_modified(row, "updated_at")
+                    else:
+                        row.updated_at = _now()
                     session.flush()
                     return row.to_model()
             except IntegrityError:

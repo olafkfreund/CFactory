@@ -143,6 +143,11 @@ class PreparedAction(_MethodEndpointModel):
     rationale: str  # human-readable "why", shown in the confirm dialog
 
 
+def task_ref(task_id: str, project_id: str | None) -> str:
+    """``project_id:task_id``, how TFactory keys a task (#672); bare when unknown."""
+    return f"{project_id}:{task_id}" if project_id and ":" not in task_id else task_id
+
+
 def _review_target(wi: WorkItem) -> tuple[str, str] | None:
     """The (service, task_id) of the furthest non-terminal stage holding a task.
 
@@ -179,7 +184,7 @@ def _delete_target(wi: WorkItem) -> tuple[str, str] | None:
     ):
         slice_ = getattr(wi, attr)
         if slice_.task_id:
-            return svc.value, slice_.task_id
+            return svc.value, task_ref(slice_.task_id, slice_.extra.get("project_id"))
     return None
 
 
@@ -300,6 +305,8 @@ def propose_recover(store: WorkItemStore, correlation_key: str, _note: str | Non
             payload={},
             rationale=f"Re-process the plan session {correlation_key!r} to unstick it.",
         )
+    # Not for approve: naming the project there would start a push and merge (#672).
+    task_id = task_ref(task_id, getattr(wi, service).extra.get("project_id"))
     return PreparedAction(
         kind="recover",
         correlation_key=correlation_key,

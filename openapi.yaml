@@ -1672,6 +1672,7 @@ components:
         correlation_key: { type: string }
         service: { type: string, enum: [pfactory, aifactory, tfactory] }
         task_id: { type: string }
+        project_id: { type: string, nullable: true }
         status: { type: string }
         phase: { type: string, nullable: true }
         updated_at: { type: string, format: date-time }

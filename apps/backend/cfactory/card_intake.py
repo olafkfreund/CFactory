@@ -52,11 +52,12 @@ import httpx
 from factory_common.logsafe import sanitize_log
 from sqlalchemy.orm import Session
 
+from . import card_scope
 from .actions import STOP_TASK_ENDPOINT, PreparedAction, execute_action
 from .cards import Card, CardStore
 from .config import Settings, get_settings
 from .git_config import clone_url, qualify_repo
-from .models import Service, Stage, WorkItem
+from .models import CompletionEvent, Service, Stage, WorkItem
 from .status_taxonomy import is_done, is_failure_or_stuck, is_terminal
 
 logger = logging.getLogger(__name__)
@@ -586,6 +587,7 @@ def _write_runs(
     updates: dict[str, dict[str, Any]],
     *,
     all_or_nothing: bool = False,
+    applied_names: list[str] | None = None,
     **card_fields: Any,
 ) -> Card:
     """Merge ``updates`` into the card's dispatch records (plus any card fields).
@@ -597,10 +599,13 @@ def _write_runs(
     card. While any stage is ``stopping``/``stopped`` the card status can only
     become ``blocked``: one stage's dispatch must not hide another stage's stop.
     With ``all_or_nothing`` a single dropped update writes nothing at all.
+    If supplied, ``applied_names`` is filled with the stages this write updated.
     """
     seen = _runs(card)
 
     def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        if applied_names is not None:
+            applied_names.clear()
         applied = dropped = False
         for name, fields in updates.items():
             stored = _entry(runs, name)
@@ -615,8 +620,14 @@ def _write_runs(
             else:
                 runs[name] = merged
                 applied = True
+                if applied_names is not None:
+                    applied_names.append(name)
         if dropped:
-            return (runs, {}) if applied and not all_or_nothing else None
+            if applied and not all_or_nothing:
+                return runs, {}
+            if applied_names is not None:
+                applied_names.clear()
+            return None
         fields = dict(card_fields)
         if fields.get("status") != "blocked" and any(
             isinstance(run, dict) and run.get("status") in _STOP_STATES for run in runs.values()
@@ -624,7 +635,31 @@ def _write_runs(
             fields.pop("status", None)
         return runs, fields
 
-    return store.update_stage_runs(card.card_key, mutate) or card
+    written = store.update_stage_runs(card.card_key, mutate)
+    if written is None and applied_names is not None:
+        applied_names.clear()
+    return written or card
+
+
+def _dispatch_receipt(card: Card, applied_names: list[str]) -> list[dict[str, Any]]:
+    runs = _runs(card)
+    receipt: list[dict[str, Any]] = []
+    for stage in SEQUENCE:
+        if stage.value not in applied_names:
+            continue
+        entry = _entry(runs, stage.value)
+        status, run_id, revision = entry.get("status"), entry.get("run_id"), entry.get("revision")
+        if status in _PENDING and isinstance(run_id, str) and type(revision) is int:
+            receipt.append(
+                {
+                    "stage": stage.value,
+                    "run_id": run_id,
+                    "revision": revision,
+                    "repository_id": entry.get("repository_id"),
+                    "status": status,
+                }
+            )
+    return receipt
 
 
 def _refused(refusal: StageRefusal, stage: Stage) -> dict[str, Any]:
@@ -746,6 +781,7 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
     correlation_key = card.correlation_key or ref or card.card_key
     body = result.get("body")
     task_id = body.get("task_id") if isinstance(body, dict) else None
+    applied_names: list[str] = []
     written = _write_runs(
         store,
         card,
@@ -760,12 +796,17 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
                 **identity,
             }
         },
+        applied_names=applied_names,
         correlation_key=correlation_key,
         status="in_progress",
     )
     stored = _runs(written).get(stage.value, {})
-    if stored.get("run_id") != identity["run_id"] or stored.get("status") != DISPATCHED:
-        # The record was dropped: the stage was stopped or replaced meanwhile (#584).
+    if (
+        stage.value not in applied_names
+        or stored.get("run_id") != identity["run_id"]
+        or stored.get("status") != DISPATCHED
+    ):
+        # A concurrent dispatch, stop or replacement can make this write stale.
         return {
             "dispatched": False,
             "ok": False,
@@ -774,6 +815,8 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             "status_code": result.get("status_code", 0),
             "reason": "superseded: the stage changed while it was being dispatched",
         }
+    if receipt := _dispatch_receipt(written, applied_names):
+        result["receipt"] = receipt
     return {
         "dispatched": True,
         "stage": stage.value,
@@ -988,7 +1031,8 @@ def start_sequence(
         }
         for s in todo
     }
-    card = _write_runs(store, card, queued, all_or_nothing=True)
+    applied_names: list[str] = []
+    card = _write_runs(store, card, queued, all_or_nothing=True, applied_names=applied_names)
     stored = _runs(card)
     changed = next(
         (s for s in todo if stored.get(s.value, {}).get("run_id") != queued[s.value]["run_id"]),
@@ -1005,7 +1049,13 @@ def start_sequence(
             ),
             changed,
         )
+    queued_receipt = _dispatch_receipt(card, applied_names)
     result = dispatch_stage(store, card, todo[0], settings=settings, transport=transport)
+    receipt = result.pop("receipt", []) + [
+        item for item in queued_receipt if item["stage"] != todo[0].value or result.get("refused")
+    ]
+    if receipt:
+        result["receipt"] = receipt
     return {"sequence": [s.value for s in todo], **result}
 
 
@@ -1284,10 +1334,39 @@ def card_status_for(item: WorkItem, *, remaining: bool = False) -> str | None:
     return None
 
 
-def apply_status(
+def _card_for_event(cards: CardStore, key: str, event: CompletionEvent | None) -> Card | None:
+    """The card an event settles (#583 D4), or None when it cannot be told.
+
+    Cards in different repositories can share one key. A live card that owns the
+    event (its dispatch ref matches and no claimant elsewhere matches too) wins;
+    with no live match the oldest live card is chosen only when every claimant
+    sits in one verifiable repository (or is alone), as before.
+    """
+    live = cards.list_by_correlation_key(key)
+    if not live:
+        return None
+    every = card_scope.claimants(cards, key)
+    # The two reads are separate queries: a card re-keyed between them is still judged.
+    every += [c for c in live if c.card_key not in {e.card_key for e in every}]
+    repos = {c.card_key: card_scope.effective_repository_id(cards, c) for c in every}
+    if event is not None and any(card_scope.matches_event(c, event) for c in live):
+        for card in live:
+            others = [(o, repos[o.card_key]) for o in every if o.card_key != card.card_key]
+            if card_scope.owns_event(card, event, others, repos[card.card_key]):
+                return card
+    else:
+        shared = set(repos.values())
+        if len(every) == 1 or (len(shared) == 1 and None not in shared):
+            return live[0]
+    logger.warning("no card settled for shared correlation key %s", sanitize_log(key))
+    return None
+
+
+def apply_status(  # noqa: PLR0913
     cards: CardStore,
     item: WorkItem,
     *,
+    event: CompletionEvent | None = None,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
     on_dispatch: Callable[[str, dict[str, Any]], None] | None = None,
@@ -1300,11 +1379,14 @@ def apply_status(
     write-back keeps working across a sequence instead of only for a single stage.
 
     A no-op when no card is joined to this correlation key (the ordinary
-    GitHub-issue case) and nothing changed.
+    GitHub-issue case) and nothing changed. ``event`` picks the card when several
+    share the key (``_card_for_event``); the card is then settled against its own
+    scoped view of the item, never the runs of another repository's card.
     """
-    card = cards.get_by_correlation_key(item.correlation_key)
+    card = _card_for_event(cards, item.correlation_key, event)
     if card is None or card.is_investigation:
         return None
+    item = card_scope.scoped_item(cards, card, item)[0]
     settled = _settle(cards, card, item)
     advanced = _advance(
         cards, settled, settings=settings, transport=transport, on_dispatch=on_dispatch

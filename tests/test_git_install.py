@@ -766,6 +766,43 @@ def test_the_gitlab_authorize_url_carries_the_registered_redirect(cards, ctx):
     assert "gl-client-secret" not in str(url)
 
 
+def test_gitlab_mounted_oauth_urls_strip_api_suffix(cards, ctx):
+    connection_id = cards.create_connection(
+        GitConnectionCreate(provider=GITLAB, base_url="https://gitlab.example.com/mount/api/v4")
+    ).id
+    cards.create_repository(
+        connection_id, GitRepositoryCreate(project="acme/gl-widgets", make_default=True)
+    )
+    url = httpx.URL(
+        str(git_config_ops.start_git_install(cards, ctx, connection_id)["authorize_url"])
+    )
+    assert str(url).startswith("https://gitlab.example.com/mount/oauth/authorize?")
+    state = str(url.params.get("state"))
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith("/oauth/token"):
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": _GL_ACCESS,
+                    "refresh_token": _GL_REFRESH,
+                    "expires_in": 7200,
+                    "token_type": "bearer",
+                },
+            )
+        return httpx.Response(200, json={"path_with_namespace": "acme/gl-widgets"})
+
+    git_config_ops.complete_git_install(
+        cards,
+        CallbackClaim(state, None, "gl-code"),
+        transport=httpx.MockTransport(handler),
+    )
+    assert requests[0].url == httpx.URL("https://gitlab.example.com/mount/oauth/token")
+
+
 def test_the_app_jwt_is_refused_when_the_key_is_not_a_pem(settings):
     settings.github_app_private_key = "not a pem"
     with pytest.raises(InstallError, match="not a usable PEM"):

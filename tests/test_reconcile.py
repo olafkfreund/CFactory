@@ -6,10 +6,11 @@ from __future__ import annotations
 import httpx
 import pytest
 from cfactory import registry, routes_projects
+from cfactory.access import CardAccess
 from cfactory.app import cards_store_dep, create_app
 from cfactory.cards import CardStore
 from cfactory.config import Settings
-from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
+from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate, GitRepositoryUpdate
 from cfactory.models import Service, ServiceState
 from cfactory.projects import list_projects, resolve_project
 from cfactory.registry import RegistryProject, RegistryRepository
@@ -238,12 +239,15 @@ def test_registry_refresh_creates_links_and_preserves_manual_and_archived_rows(s
     }
 
 
-def test_ambiguous_authority_and_unsupported_mount_are_reported(store, monkeypatch):
+def test_ambiguous_authority_mounted_gitlab_and_non_gitlab_mount(store, monkeypatch):
     store.create_connection(GitConnectionCreate(provider="github"))
     store.create_connection(
         GitConnectionCreate(provider="github", base_url="https://api.github.com:443")
     )
     store.create_connection(
+        GitConnectionCreate(provider="github", base_url="https://ghe.example.com/ghe-mount/api/v3")
+    )
+    gl_mounted = store.create_connection(
         GitConnectionCreate(
             provider="gitlab", base_url="https://gitlab.example.com:8443/mount/api/v4"
         )
@@ -252,12 +256,18 @@ def test_ambiguous_authority_and_unsupported_mount_are_reported(store, monkeypat
         _project(
             "live",
             _repo("acme/ambiguous"),
+            _repo("ghe-mount/acme/widgets", provider="github", instance="ghe.example.com"),
             _repo("mount/acme/widgets", provider="gitlab", instance="gitlab.example.com:8443"),
             _repo("mountain/acme/widgets", provider="gitlab", instance="gitlab.example.com:8443"),
         ),
     ]
     store.apply_registry(snapshot)
-    assert store.repositories() == []
+    rows = store.repositories()
+    assert len(rows) == 1
+    assert rows[0].connection_id == gl_mounted.id
+    assert rows[0].project == "acme/widgets"
+    store.apply_registry(snapshot)
+    assert len(store.repositories()) == 1
     monkeypatch.setattr(
         routes_projects,
         "get_settings",
@@ -273,11 +283,64 @@ def test_ambiguous_authority_and_unsupported_mount_are_reported(store, monkeypat
     assert view["connect_required"] is True
     assert {r["path"]: r["reason"] for r in view["repository_issues"]} == {
         "acme/ambiguous": "ambiguous",
-        "mount/acme/widgets": "unsupported_mount_prefix",
+        "ghe-mount/acme/widgets": "unsupported_mount_prefix",
         "mountain/acme/widgets": "connect_required",
     }
-    assert view["repositories"] == []
-    assert store.repositories() == []
+    assert view["repositories"] == [
+        {
+            "repository_id": rows[0].id,
+            "path": "acme/widgets",
+            "provider": "gitlab",
+            "primary": True,
+        }
+    ]
+
+
+def test_gitlab_mount_longest_match_ambiguity_and_case_folding(store, monkeypatch):
+    store.create_connection(
+        GitConnectionCreate(provider="gitlab", base_url="https://gitlab.example.com/a/api/v4")
+    )
+    nested = store.create_connection(
+        GitConnectionCreate(provider="gitlab", base_url="https://gitlab.example.com/a/b/api/v4")
+    )
+    store.create_connection(
+        GitConnectionCreate(provider="gitlab", base_url="https://gitlab.other.com/same/api/v4")
+    )
+    store.create_connection(
+        GitConnectionCreate(provider="gitlab", base_url="https://gitlab.other.com/same")
+    )
+    cased = store.create_connection(
+        GitConnectionCreate(provider="gitlab", base_url="https://gitlab.case.com/Mount/api/v4")
+    )
+    snapshot = [
+        _project(
+            "p1",
+            _repo("a/b/x/r", provider="gitlab", instance="gitlab.example.com"),
+            _repo("same/x/r", provider="gitlab", instance="gitlab.other.com"),
+            _repo("mount/acme/w", provider="gitlab", instance="gitlab.case.com"),
+        )
+    ]
+    store.apply_registry(snapshot)
+    by_conn = {r.connection_id: r for r in store.repositories()}
+    assert set(by_conn) == {nested.id, cased.id}
+    assert by_conn[nested.id].project == "x/r"
+    assert by_conn[cased.id].project == "acme/w"
+
+    monkeypatch.setattr(
+        routes_projects,
+        "get_settings",
+        lambda: Settings(
+            aifactory_registry="org:registry-key", aifactory_grants_url="https://registry.test"
+        ),
+    )
+    monkeypatch.setattr(registry, "fetch_registry", lambda *_args, **_kwargs: tuple(snapshot))
+    monkeypatch.setattr(registry, "_snapshots", {})
+    app = create_app()
+    app.dependency_overrides[cards_store_dep] = lambda: store
+    (view,) = TestClient(app).get("/api/tenants/default/projects").json()
+    assert {r["path"]: r["reason"] for r in view["repository_issues"]} == {
+        "same/x/r": "ambiguous",
+    }
 
 
 def test_unbound_catalog_keeps_legacy_shape(store):
@@ -349,3 +412,64 @@ def test_registry_repository_stays_listed_when_its_project_leaves_the_snapshot(s
     assert removed["repository_ids"] == [repo.id]
     assert resolve_project(store, removed["slug"], settings=settings) == {"project": removed}
     assert store.repository(repo.id).source == "registry"
+
+
+def _viewer_sees(project_id, linked_to):
+    access = CardAccess(mode="grants", roles={project_id: "viewer"})
+    return access.project_visible(linked_to)
+
+
+def test_registry_repository_that_leaves_an_active_project_is_unlinked(store):
+    store.create_connection(GitConnectionCreate(provider="github"))
+    store.apply_registry([_project("p", _repo("acme/a"), _repo("acme/b"))])
+    store.apply_registry([_project("p", _repo("acme/a"))])
+    rows = {r.project: r for r in store.repositories()}
+    assert rows["acme/b"].source == "registry"
+    assert rows["acme/b"].aifactory_project_id is None
+    assert not _viewer_sees("p", rows["acme/b"].aifactory_project_id)
+    assert rows["acme/a"].aifactory_project_id == "p"
+
+
+def test_registry_repository_moved_to_another_project_is_relinked(store):
+    store.create_connection(GitConnectionCreate(provider="github"))
+    store.apply_registry([_project("p", _repo("acme/a"))])
+    (first,) = store.repositories()
+    store.apply_registry([_project("p"), _project("q", _repo("acme/a"))])
+    (moved,) = store.repositories()
+    assert moved.id == first.id
+    assert moved.aifactory_project_id == "q"
+    assert _viewer_sees("q", moved.aifactory_project_id)
+    assert not _viewer_sees("p", moved.aifactory_project_id)
+
+
+def test_manual_and_archived_project_rows_keep_their_link(store):
+    gh = store.create_connection(GitConnectionCreate(provider="github"))
+    store.create_repository(
+        gh.id, GitRepositoryCreate(project="acme/manual", aifactory_project_id="p")
+    )
+    store.apply_registry([_project("old", _repo("acme/reg"))])
+    store.apply_registry([_project("p"), _project("old", archived=True)])
+    rows = {r.project: r for r in store.repositories()}
+    assert rows["acme/manual"].aifactory_project_id == "p"
+    assert rows["acme/reg"].aifactory_project_id == "old"
+
+
+def test_listed_repository_that_does_not_match_now_is_unlinked_then_relinked(store):
+    store.create_connection(GitConnectionCreate(provider="github"))
+    store.apply_registry([_project("p", _repo("acme/a"))])
+    store.apply_registry([_project("p", _repo("acme/a", status="conflict"))])
+    (row,) = store.repositories()
+    assert row.aifactory_project_id is None
+    store.apply_registry([_project("p", _repo("acme/a"))])
+    (row,) = store.repositories()
+    assert row.aifactory_project_id == "p"
+
+
+def test_admin_repoint_of_a_registry_row_survives_refresh(store):
+    store.create_connection(GitConnectionCreate(provider="github"))
+    store.apply_registry([_project("p", _repo("acme/a")), _project("q")])
+    (row,) = store.repositories()
+    store.update_repository(row.id, GitRepositoryUpdate(aifactory_project_id="q"))
+    store.apply_registry([_project("p", _repo("acme/a")), _project("q")])
+    (row,) = store.repositories()
+    assert (row.source, row.aifactory_project_id) == ("manual", "q")

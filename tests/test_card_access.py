@@ -12,6 +12,7 @@ from cfactory import (
     access,
     app as app_module,
     card_intake,
+    card_ops,
     config,
     enterprise,
     github_sync,
@@ -892,6 +893,58 @@ def test_grants_mode_locks_tracked_issue_target(board, patch):
     assert env.other_requests == []
 
 
+def _lost_issue_create(env: _Board, repository: str, project_id: str) -> Card:
+    """A card whose issue create lost its answer, pinned to *repository* (#646)."""
+    card = env.store.create(
+        CardCreate(title="lost", repository_id=env.repos[repository]), project_id=project_id
+    )
+    lost = httpx.MockTransport(lambda _request: httpx.Response(504))
+    assert not github_sync.sync_card(env.store, card, transport=lost)["ok"]
+    pending = env.store.get(card.card_key)
+    assert pending.issue_create_attempt
+    return pending
+
+
+@pytest.mark.parametrize(("destination", "status"), [("alternate", 200), ("visible", 403)])
+def test_grants_release_needs_membership_of_the_destination_project(
+    board: Any, destination: str, status: int
+) -> None:
+    env = board("release")
+    card = _lost_issue_create(env, "editable", "editable")
+    env.store.delete_repository(env.repos["editable"])
+
+    response = env.client.patch(
+        f"/api/cards/{card.card_key}",
+        json={"repository_id": env.repos[destination]},
+        headers=_person(),
+    )
+
+    assert response.status_code == status, response.text
+    after = env.store.get(card.card_key)
+    if status == 200:
+        assert (after.repository_id, after.issue_create_attempt) == (env.repos[destination], None)
+    else:
+        assert after == card
+
+
+@pytest.mark.parametrize(("pinned", "status"), [("editable", 409), ("private", 403)])
+def test_grants_retarget_on_existing_pinned_target_is_not_released(
+    board: Any, pinned: str, status: int
+) -> None:
+    """A caller who may not see the pinned target gets 403, not target_locked (#646)."""
+    env = board("pinned")
+    card = _lost_issue_create(env, pinned, "editable")
+
+    response = env.client.patch(
+        f"/api/cards/{card.card_key}",
+        json={"repository_id": env.repos["alternate"]},
+        headers=_person(),
+    )
+
+    assert response.status_code == status, response.text
+    assert env.store.get(card.card_key) == card
+
+
 def test_legacy_git_config_hides_default_project_in_rest_and_mcp(board):
     env = board("private-default")
     repo_id = env.repos["private"]
@@ -1046,3 +1099,59 @@ def test_mcp_org_admin_tools_cover_every_git_write_tool():
     } - {"cfactory_sync_card_github"}
     assert expected == mcp._ORG_ADMIN_TOOLS
     assert frozenset(_MCP_GIT_MUTATORS) == mcp._ORG_ADMIN_TOOLS
+
+
+def test_patch_resolves_target_before_card_lock(board, monkeypatch):
+    env = board("patch-before-lock")
+    card = env.store.create(
+        CardCreate(title="work", repository_id=env.repos["editable"]),
+        project_id="editable",
+    )
+    monkeypatch.setattr(card_ops, "_github", lambda _store, _ctx, c, _transport: c)
+
+    in_update = False
+    recorded: list[tuple[str, bool]] = []
+    real_update = CardStore.update
+    real_project_id = CardStore.project_id_for_card_create
+    real_git_target = CardStore.git_target_for_card
+
+    def tracked_update(self, *args, **kwargs):
+        nonlocal in_update
+        in_update = True
+        try:
+            return real_update(self, *args, **kwargs)
+        finally:
+            in_update = False
+
+    def tracked_project_id(self, *args, **kwargs):
+        recorded.append(("project_id_for_card_create", in_update))
+        return real_project_id(self, *args, **kwargs)
+
+    def tracked_git_target(self, *args, **kwargs):
+        recorded.append(("git_target_for_card", in_update))
+        return real_git_target(self, *args, **kwargs)
+
+    monkeypatch.setattr(CardStore, "update", tracked_update)
+    monkeypatch.setattr(CardStore, "project_id_for_card_create", tracked_project_id)
+    monkeypatch.setattr(CardStore, "git_target_for_card", tracked_git_target)
+
+    url = f"/api/cards/{card.card_key}"
+    headers = _person()
+    retargeted = env.client.patch(
+        url, json={"repository_id": env.repos["alternate"]}, headers=headers
+    )
+    assert retargeted.status_code == 200, retargeted.text
+    assert retargeted.json()["project_id"] == "alternate"
+    after_retarget = len(recorded)
+
+    promoted = env.client.patch(url, json={"status": "ready"}, headers=headers)
+    assert promoted.status_code == 200, promoted.text
+    assert promoted.json()["status"] == "ready"
+
+    assert recorded
+    assert {name for name, _ in recorded} == {
+        "project_id_for_card_create",
+        "git_target_for_card",
+    }
+    assert any(name == "git_target_for_card" for name, _ in recorded[after_retarget:])
+    assert all(held is False for _, held in recorded)

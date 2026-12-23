@@ -723,6 +723,11 @@ def resolve_tenant(x_tenant_id: str | None = None, settings: Settings | None = N
     return (x_tenant_id or "").strip() or DEFAULT_TENANT
 
 
+def cors_origins(settings: Settings) -> list[str]:
+    """Browser origins other than this host's own: the Vite dev server (default :3110)."""
+    return [f"http://localhost:{settings.frontend_port}", "http://localhost:3110"]
+
+
 @cache
 def get_settings() -> Settings:
     """Return a cached Settings instance."""

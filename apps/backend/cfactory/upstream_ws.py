@@ -107,6 +107,7 @@ def parse_upstream_message(service: Service, raw: str | bytes) -> CompletionEven
         phase=first(data, "phase", "payload.phase"),
         updated_at=ts,
         review=review,
+        repo=first(data, "repo", "correlation.repo", "payload.repo", "payload.correlation.repo"),
     )
 
 
@@ -146,6 +147,7 @@ async def handle_message(
                 apply_status,
                 cards,
                 work_item,
+                event=event,
                 on_dispatch=card_ops.dispatch_recorder(ctx),
             )
         )

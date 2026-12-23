@@ -375,6 +375,11 @@ def qualify_repo(provider: str | None, project: str | None) -> str | None:
     return project if kind == GITHUB else f"{kind}{_QUALIFIER}{project}"
 
 
+def gitlab_web_root(base_url: str | None) -> str:
+    """Web root URL for a GitLab instance, with any trailing ``/api/v4`` stripped."""
+    return (base_url or "https://gitlab.com").strip().rstrip("/").removesuffix("/api/v4")
+
+
 def clone_url(provider: str | None, base_url: str | None, project: str | None) -> str | None:
     """HTTPS clone URL for ``project`` on its own host, or ``None``.
 
@@ -392,14 +397,21 @@ def clone_url(provider: str | None, base_url: str | None, project: str | None) -
     if not project:
         return None
     kind = (provider or GITHUB).strip().lower()
-    netloc = urlsplit((base_url or "").strip()).netloc
+    parsed = urlsplit((base_url or "").strip())
+    netloc = parsed.netloc.rpartition("@")[2]  # a clone URL never carries userinfo
+    public_github = (parsed.hostname or "").lower() in {"github.com", "api.github.com"}
     if kind == GITHUB:
-        host = netloc if netloc and netloc != "api.github.com" else "github.com"
+        host = netloc if netloc and not public_github else "github.com"
     elif netloc:
         host = netloc
     else:
         return None
-    return f"https://{host}/{project.strip('/')}.git"
+    # http only for a self-hosted http connection: github.com is always https (#649).
+    scheme = "http" if parsed.scheme == "http" and netloc and not public_github else "https"
+    if kind == GITLAB:
+        mount = urlsplit(gitlab_web_root(base_url)).path.strip("/")
+        return f"{scheme}://{host}/{mount + '/' if mount else ''}{project.strip('/')}.git"
+    return f"{scheme}://{host}/{project.strip('/')}.git"
 
 
 def registry_connection_identity(provider: str, base_url: str) -> tuple[str, str] | None:

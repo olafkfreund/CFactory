@@ -59,15 +59,21 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import card_ops, git_config_ops, investigations, projects
+from . import card_ops, card_scope, git_config_ops, investigations, projects
 from .access import TENANT_ACCESS, CardAccess, card_access_dep
 from .api_deps import action_transport_dep, cards_store_dep
 from .audit import get_audit_store
 from .auth import COCKPIT, READ, WRITE, extract_key, get_keystore, secret_matches
 from .capabilities import capability_matrix
 from .card_intake import InvestigationCardError
-from .card_ops import CardNotFoundError, StageRefusedError, UnknownStageError
+from .card_ops import (
+    CardNotFoundError,
+    DescriptionNotSavedError,
+    StageRefusedError,
+    UnknownStageError,
+)
 from .cards import (
+    Card,
     CardCreate,
     CardStore,
     CardUpdate,
@@ -77,7 +83,7 @@ from .cards import (
 )
 from .config import get_settings
 from .copilot.anomalies import detect_anomalies
-from .copilot.tools import rollups as compute_rollups, summarize_timeline
+from .copilot.tools import rollups as compute_rollups, summarize_item, summarize_timeline
 from .credentials import CredentialError
 from .enterprise import identity_dep
 from .git_config import SUPPORTED_PROVIDERS, GitConfigError, GitConfigUpdate
@@ -89,9 +95,10 @@ from .git_connections import (
     GitResourceNotFoundError,
 )
 from .git_install import InstallError
+from .models import WorkItem
 from .notes_publication import NotesPublicationService
 from .routes_investigations import CreateInvestigationCard, DispatchInvestigation
-from .store import get_store
+from .store import WorkItemStore, get_store
 
 logger = logging.getLogger(__name__)
 _legacy_mcp_uses: Counter[str] = Counter()
@@ -101,6 +108,20 @@ router = APIRouter(tags=["CFactory MCP"])
 # ---------------------------------------------------------------------------
 # Tool catalog
 # ---------------------------------------------------------------------------
+
+_CARD_KEY_PROP = {"type": "string", "description": "Stable card id, e.g. 'FCT-42'."}
+
+# Declared with the read tools that take it (#583), above MCP_TOOLS.
+_REPOSITORY_ID_PROP = {
+    "type": "integer",
+    "description": "Repository id, from cfactory_list_git_connections or _list_git_repositories.",
+}
+
+# CFactory#583, owner decision 2026-12-22: ship as is and say so to the caller.
+_SCOPE_LIMIT = (
+    " Known limit: a scoped result can include events no card claims when all "
+    "cards on the key share one repository."
+)
 
 MCP_TOOLS: list[dict[str, Any]] = [
     {
@@ -117,15 +138,18 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Get the full cross-factory state for one unit of work: PFactory (plan), "
             "AIFactory (code), TFactory (test) slices plus the event timeline."
+            " Pass repository_id and card_key together to read one card's item "
+            "scoped to its repository." + _SCOPE_LIMIT
         ),
         "inputSchema": {
             "type": "object",
-            "required": ["correlation_key"],
             "properties": {
                 "correlation_key": {
                     "type": "string",
                     "description": "The GitHub issue number / shared key threading the work.",
-                }
+                },
+                "repository_id": _REPOSITORY_ID_PROP,
+                "card_key": _CARD_KEY_PROP,
             },
         },
     },
@@ -134,12 +158,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Get the ordered completion-event timeline for one unit of work — the "
             "sequence of plan/code/test transitions across factories."
+            " Pass repository_id and card_key together to read one card's item "
+            "scoped to its repository." + _SCOPE_LIMIT
         ),
         "inputSchema": {
             "type": "object",
-            "required": ["correlation_key"],
             "properties": {
                 "correlation_key": {"type": "string"},
+                "repository_id": _REPOSITORY_ID_PROP,
+                "card_key": _CARD_KEY_PROP,
             },
         },
     },
@@ -147,18 +174,26 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "cfactory_get_rollups",
         "description": (
             "Aggregate counts across the pipeline (how many units are planning / "
-            "coding / testing / done / stuck) — the cockpit's column totals."
+            "coding / testing / done / stuck) — the cockpit's column totals. Pass "
+            "repository_id to count only that repository's cards." + _SCOPE_LIMIT
         ),
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {"repository_id": _REPOSITORY_ID_PROP},
+        },
     },
     {
         "name": "cfactory_get_anomalies",
         "description": (
             "Detected anomalies needing attention: stuck tasks, failed phases, "
             "handbacks awaiting a human, stalled hand-offs. Poll this to know when "
-            "a unit of work needs the coder's attention."
+            "a unit of work needs the coder's attention. Pass repository_id to see "
+            "only that repository's cards." + _SCOPE_LIMIT
         ),
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {"repository_id": _REPOSITORY_ID_PROP},
+        },
     },
 ]
 
@@ -167,7 +202,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
 # Board tools (RFC-0019 Phase 2b) — the planning backlog, read AND write
 # ---------------------------------------------------------------------------
 
-_CARD_KEY_PROP = {"type": "string", "description": "Stable card id, e.g. 'FCT-42'."}
 # The identity of one stage attempt (#584), declared once for the two run tools.
 _RUN_REPOSITORY_PROP = {
     "type": ["integer", "null"],
@@ -182,15 +216,19 @@ _CONNECTION_ID_PROP = {
     "type": "integer",
     "description": "Connection id, from cfactory_list_git_connections.",
 }
-_REPOSITORY_ID_PROP = {
-    "type": "integer",
-    "description": "Repository id, from cfactory_list_git_connections or _list_git_repositories.",
-}
-
 # The fields an agent may edit on an existing card. Declared once and spliced
 # into both the create and the update schema so the two can never drift.
 _CARD_FIELDS: dict[str, Any] = {
     "title": {"type": "string", "description": "One-line statement of intent."},
+    "description": {
+        "type": ["string", "null"],
+        "description": (
+            "Free-form markdown brief. On a card that tracks an issue this IS the issue "
+            "body: the call writes it to the issue, replacing the whole body, and is "
+            "refused with reason 'description_conflict' when the issue body changed "
+            "since the card last synced (sync the card, then retry). null clears it."
+        ),
+    },
     "acceptance_criteria": {
         "type": "array",
         "items": {"type": "string"},
@@ -211,7 +249,9 @@ _CARD_FIELDS: dict[str, Any] = {
         "description": (
             "Adopt an EXISTING GitHub issue, as 'owner/repo#123' (RFC-0019 §3.5). Set "
             "this instead of letting the card open its own issue. Once set, GitHub's "
-            "title, labels and open/closed state win over the card's on every sync."
+            "title, labels and open/closed state win over the card's on every sync. "
+            "While an issue-create attempt is pending, this tool cannot change issue_ref "
+            "or repository_id (target_locked); use the REST PATCH."
         ),
     },
     "repository_id": {
@@ -310,6 +350,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "'FCT-<n>' assigned. Use this to plan work into the board rather than "
             "filing a bare GitHub issue. Creating it straight into 'ready' with a tier "
             "dispatches it into the factory immediately, same as a later promotion."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -332,9 +374,11 @@ BOARD_TOOLS: list[dict[str, Any]] = [
     {
         "name": "cfactory_update_card",
         "description": (
-            "Edit an existing card's content: title, acceptance criteria, tier, assignee, "
-            "milestone. Only the fields you pass are changed. To change the board column "
+            "Edit an existing card's content: title, description, acceptance criteria, tier, "
+            "assignee, milestone. Only the fields you pass are changed. To change the board column "
             "use cfactory_move_card; to change ordering use cfactory_reprioritise_card."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -350,6 +394,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "card to 'ready' WITH a tier set is the intake trigger: it dispatches into the "
             "factory (low/medium build in AIFactory, hard plans in PFactory first) and "
             "comes back joined to a work item. Dispatching twice is not possible."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -398,6 +444,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "skip planning — while the tier still supplies the payload. Refuses (rather "
             "than dispatching into nothing) when the card has no tier or the plan stage is "
             "already running; a plan that already completed is skipped, not re-run."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -412,6 +460,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "planned — the result warns that a stage was skipped rather than refusing. "
             "Refuses when the card has no tier (no payload to build) or no intake project "
             "is configured; a build that already completed is skipped, not re-run."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -426,6 +476,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "Refuses with 'no_build_to_verify' unless the card is joined to a work item AND "
             "its code stage completed — verifying something that was never built would "
             "generate lanes against nothing."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -441,6 +493,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "success. Stages already complete are skipped, so this RESUMES a part-finished "
             "or failed card rather than restarting it, and a failed stage stops the "
             "sequence with the card blocked and the reason recorded."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -1354,29 +1408,6 @@ def _tool_list_workitems() -> dict[str, Any]:
     return {"count": len(rows), "items": rows}
 
 
-def _tool_get_workitem(correlation_key: str) -> dict[str, Any]:
-    wi = get_store().get(correlation_key)
-    if wi is None:
-        return {"error": f"no work item for {correlation_key!r}"}
-    return wi.model_dump(mode="json")
-
-
-def _tool_get_timeline(correlation_key: str) -> dict[str, Any]:
-    summary = summarize_timeline(get_store(), correlation_key)
-    if summary is None:
-        return {"error": f"no work item for {correlation_key!r}"}
-    return summary
-
-
-def _tool_get_rollups() -> dict[str, Any]:
-    return compute_rollups(get_store())
-
-
-def _tool_get_anomalies() -> dict[str, Any]:
-    found = detect_anomalies(get_store())
-    return {"count": len(found), "anomalies": found}
-
-
 # ---------------------------------------------------------------------------
 # Board tool handlers — thin adapters over cfactory.card_ops
 # ---------------------------------------------------------------------------
@@ -1391,6 +1422,7 @@ _PROJECT_CATALOG_TOOLS = {
     "cfactory_list_git_repositories",
     "cfactory_list_projects",
     "cfactory_resolve_project",
+    "cfactory_investigation_context",
 }
 _ORG_ADMIN_TOOLS: frozenset[str] = frozenset(
     {
@@ -1430,6 +1462,121 @@ class ToolContext:
     access: CardAccess = TENANT_ACCESS
 
 
+_PAIRING_ERROR = {"error": "pass repository_id and card_key together, or correlation_key alone"}
+
+
+def _scoped_items(ctx: ToolContext) -> WorkItemStore:
+    """The work-item store for a scoped read: the caller's tenant only when multi-tenant."""
+    store = get_store()
+    return store.scoped(ctx.cards.tenant) if get_settings().multi_tenant else store
+
+
+def _scoped_card_item(
+    args: dict[str, Any], ctx: ToolContext
+) -> tuple[Card, WorkItem, bool] | dict[str, Any]:
+    """The card's repository-scoped view of its work item, or the one not-found error.
+
+    Every miss (no card, an investigation card, another repository's card, no
+    key, no work item) answers identically so a caller cannot probe for cards.
+    """
+    rid, card_key = _repository_id(args), str(args.get("card_key", ""))
+    miss = {"error": f"no work item for card '{card_key}' in repository {rid}"}
+    card = ctx.cards.get(card_key)
+    if (
+        card is None
+        or card.is_investigation
+        or not card.correlation_key
+        or card_scope.effective_repository_id(ctx.cards, card) != rid
+    ):
+        return miss
+    item = _scoped_items(ctx).get(card.correlation_key)
+    if item is None:
+        return miss
+    view, filtered = card_scope.scoped_item(ctx.cards, card, item)
+    return card, view, filtered
+
+
+def _scoped_read(
+    args: dict[str, Any], ctx: ToolContext, render: Callable[[WorkItem], dict[str, Any]]
+) -> dict[str, Any]:
+    found = _scoped_card_item(args, ctx)
+    if isinstance(found, dict):
+        return found
+    card, view, filtered = found
+    return {
+        **render(view),
+        "repository_id": _repository_id(args),
+        "card_key": card.card_key,
+        "filtered": filtered,
+        "attempts": {
+            stage: [a.model_dump(mode="json") for a in rows]
+            for stage, rows in card_scope.attempts(view).items()
+        },
+    }
+
+
+def _is_scoped(args: dict[str, Any]) -> bool:
+    return "card_key" in args or "repository_id" in args
+
+
+def _tool_get_workitem(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    if _is_scoped(args):
+        if "card_key" not in args or "repository_id" not in args:
+            return _PAIRING_ERROR
+        return _scoped_read(args, ctx, lambda wi: wi.model_dump(mode="json"))
+    correlation_key = args.get("correlation_key", "")
+    wi = get_store().get(correlation_key)
+    if wi is None:
+        return {"error": f"no work item for {correlation_key!r}"}
+    return wi.model_dump(mode="json")
+
+
+def _tool_get_timeline(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    if _is_scoped(args):
+        if "card_key" not in args or "repository_id" not in args:
+            return _PAIRING_ERROR
+        return _scoped_read(args, ctx, summarize_item)
+    correlation_key = args.get("correlation_key", "")
+    summary = summarize_timeline(get_store(), correlation_key)
+    if summary is None:
+        return {"error": f"no work item for {correlation_key!r}"}
+    return summary
+
+
+def _repository_views(args: dict[str, Any], ctx: ToolContext) -> list[WorkItem] | None:
+    """One scoped view per joined work item in a repository, or None when unscoped."""
+    if "repository_id" not in args:
+        return None
+    rid = _repository_id(args)
+    store = _scoped_items(ctx)
+    joined: dict[str, list[Card]] = {}
+    for card in ctx.cards.joined_for_repository(rid, include_unassigned=True):
+        if card.is_investigation or card_scope.effective_repository_id(ctx.cards, card) != rid:
+            continue
+        joined.setdefault(card.correlation_key or "", []).append(card)
+    views = []
+    for key, (card, *peers) in joined.items():
+        if (item := store.get(key)) is not None:
+            views.append(card_scope.scoped_item(ctx.cards, card, item, repository_peers=peers)[0])
+    return views
+
+
+def _tool_get_rollups(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    views = _repository_views(args, ctx)
+    if views is None:
+        return compute_rollups(get_store())
+    return {**compute_rollups(get_store(), views), "repository_id": _repository_id(args)}
+
+
+def _tool_get_anomalies(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    views = _repository_views(args, ctx)
+    if views is None:
+        found = detect_anomalies(get_store())
+        return {"count": len(found), "anomalies": found}
+    found = detect_anomalies(get_store(), items=views)
+    return {"count": len(found), "anomalies": found, "repository_id": _repository_id(args)}
+
+
 def _tool_card_sync_state(_args: dict[str, Any], ctx: ToolContext) -> Any:
     return card_ops.sync_state(ctx.cards)
 
@@ -1465,7 +1612,7 @@ def _tool_create_card(args: dict[str, Any], ctx: ToolContext) -> Any:
         project_id=ctx.cards.project_id_for_card_create(data),
         transport=ctx.transport,
     )
-    return card.model_dump(mode="json")
+    return {**card.model_dump(mode="json"), "dispatch_receipt": card.dispatch_receipt}
 
 
 def _tool_update_card(args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1484,7 +1631,7 @@ def _tool_update_card(args: dict[str, Any], ctx: ToolContext) -> Any:
         CardUpdate(**fields),
         transport=ctx.transport,
     )
-    return card.model_dump(mode="json")
+    return {**card.model_dump(mode="json"), "dispatch_receipt": card.dispatch_receipt}
 
 
 def _tool_sync_card_github(args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1706,7 +1853,9 @@ def _tool_investigation(name: str, args: dict[str, Any], ctx: ToolContext) -> An
         repository_id = args.get("repository_id")
         if repository_id is not None and (type(repository_id) is not int):
             raise investigations.InvestigationError(422, "invalid_repository_id")
-        return investigations.context(ctx.cards, settings, repository_id, ctx.audit, ctx.transport)
+        return investigations.context(
+            ctx.cards, settings, repository_id, ctx.audit, ctx.transport, access=ctx.access
+        )
     if name == "cfactory_create_investigation_card":
         try:
             body = CreateInvestigationCard.model_validate(args)
@@ -1790,10 +1939,10 @@ def _tool_notes_publication(name: str, arguments: Any, ctx: ToolContext) -> dict
 
 _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "cfactory_list_workitems": lambda _a, _c: _tool_list_workitems(),
-    "cfactory_get_workitem": lambda args, _c: _tool_get_workitem(args.get("correlation_key", "")),
-    "cfactory_get_timeline": lambda args, _c: _tool_get_timeline(args.get("correlation_key", "")),
-    "cfactory_get_rollups": lambda _a, _c: _tool_get_rollups(),
-    "cfactory_get_anomalies": lambda _a, _c: _tool_get_anomalies(),
+    "cfactory_get_workitem": _tool_get_workitem,
+    "cfactory_get_timeline": _tool_get_timeline,
+    "cfactory_get_rollups": _tool_get_rollups,
+    "cfactory_get_anomalies": _tool_get_anomalies,
     "cfactory_list_cards": _tool_list_cards,
     "cfactory_card_sync_state": _tool_card_sync_state,
     "cfactory_list_pending_issue_states": _tool_list_pending_issue_states,
@@ -1872,9 +2021,22 @@ _TOOL_ERRORS: tuple[tuple[type[Exception], Callable[[Any], dict[str, Any]]], ...
     ),
     # The REST twin answers 409 {reason, message}; over JSON-RPC the same two
     # fields, so an agent can branch on the code and quote the sentence.
-    (StageRefusedError, lambda exc: {"error": exc.message, "reason": exc.code}),
+    (
+        StageRefusedError,
+        lambda exc: {
+            "error": exc.message,
+            "reason": exc.code,
+            **(
+                {"dispatch_receipt": exc.dispatch_receipt}
+                if exc.dispatch_receipt is not None
+                else {}
+            ),
+        },
+    ),
     # 422 over REST; only the run-identity tools take a stage argument (#584).
     (UnknownStageError, lambda exc: {"error": f"unknown stage {exc.args[0]!r}"}),
+    # A description its issue did not take (CFactory#585): 409 over REST.
+    (DescriptionNotSavedError, lambda exc: {"error": exc.message, "reason": exc.code}),
     # A rejected git configuration: 400 over REST, the same sentence here.
     (GitConfigError, lambda exc: {"error": str(exc)}),
     # A connection or repository this tenant does not have: 404 over REST. "Not

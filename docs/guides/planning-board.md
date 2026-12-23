@@ -93,7 +93,7 @@ Source: `apps/backend/cfactory/cards.py`.
 | `card_key` | string, max 128 | auto-assigned `FCT-<n>` | Omit it and the store assigns the next `FCT-<n>` **for this tenant** (highest existing numeric suffix + 1). Supply one that is already taken and you get a **loud 409** (`card already exists`), never a silent overwrite. Immutable after creation — `PATCH` ignores it. | Omit it. Let CFactory number the board. Supply one only when mirroring an id from an external tracker. |
 | `tenant_id` | string, max 64 | `default` | Never set by the caller — it is stamped from the resolved tenant. In single-tenant mode (the default) it is always `default`. See [Multi-Tenant Mode](multi-tenant.md). | Leave it to the server. |
 | `title` | string, 1–512 | **required** | Empty or missing is a **loud 422** from Pydantic validation. | One line of intent, the way you would title a GitHub issue. It becomes the `# heading` of the brief sent upstream. |
-| `description` | string, nullable | `null` | Free-form markdown body (RFC-0020 section 3.6). Where an imported issue's **body** lands. **Mirrored**: the host owns it exactly as it owns the title, so a local edit to a card that tracks an issue is overwritten on the next sync. | Use it for context and links. Do not put the acceptance criteria here and expect them to be verified — they are a separate, structured field, and import deliberately never parses one into the other. |
+| `description` | string, nullable | `null` | Free-form markdown body (RFC-0020 section 3.6). Where an imported issue's **body** lands. **Mirrored**: the host owns it exactly as it owns the title, so on a card that tracks an issue an edit made through `PATCH /api/cards/{key}` or `cfactory_update_card` is written to the issue, replacing its whole body, when the body is unchanged since the card last synced. If the body changed on the host the call is refused with `409` and reason `description_conflict` and nothing is stored: sync the card, then retry. | Use it for context and links. Do not put the acceptance criteria here and expect them to be verified — they are a separate, structured field, and import deliberately never parses one into the other. |
 | `acceptance_criteria` | list of strings | `[]` | Empty is legal and common for a rough backlog entry. It becomes an `## Acceptance Criteria` bullet list in the dispatched brief — **an empty list means the factory gets a title and nothing else to build against**. Silent, and it will show up as a vague build. | Fill it in before you set a tier. This is the only field that tells the factory what "done" means. |
 | `status` | `backlog` \| `ready` \| `in_progress` \| `blocked` \| `done` | `backlog` | Anything outside the five is a **loud 422**. There is no other status space. `ready` **with a tier** is the intake trigger. | `backlog` on create. Promote to `ready` only when the acceptance criteria are real. |
 | `priority` | integer | `0` | **Lower sorts first** — 0 is the top of the backlog, and negatives are legal if you want something above everything. No validation, no range: any int is accepted. Every card at the default `0` means the board falls back to oldest-first. | Leave `0` until ordering matters, then use gaps of 10 (`10`, `20`, `30`) so you can insert between them without renumbering. |
@@ -244,16 +244,16 @@ Source: `apps/backend/cfactory/mcp.py`, scope primitives in `auth.py`.
 
 These tools do not reimplement anything. They call `cfactory.card_ops` — the
 same store, the same audit chain, the same intake dispatch the REST routes use.
-A card created over MCP is byte-identical to one created over `POST /api/cards`,
-and an agent moving a card to `ready` with a tier dispatches it into the factory
-exactly as a human's PATCH would.
+MCP and `POST /api/cards` create the same card. An agent moving a card to
+`ready` with a tier dispatches it into the factory exactly as a human's PATCH
+would.
 
 | Tool | Scope | Arguments | Notes |
 |---|---|---|---|
 | `cfactory_list_cards` | read | `status`, `milestone`, `assignee`, `tier` (all optional) | The backlog, highest priority first. Same filters as `GET /api/cards`. |
 | `cfactory_get_card` | read | `card_key` (required) | Full card including `correlation_key`. |
 | `cfactory_create_card` | write | `title` (required); `card_key`, `acceptance_criteria`, `status`, `priority`, `tier`, `assignee`, `milestone`, `correlation_key` | Omit `card_key` for the next `FCT-<n>`. Creating straight into `ready` with a tier dispatches immediately. |
-| `cfactory_update_card` | write | `card_key` (required) + `title`, `acceptance_criteria`, `tier`, `assignee`, `milestone` | Content edits only — the schema deliberately does not expose `status` or `priority`. |
+| `cfactory_update_card` | write | `card_key` (required) + `title`, `description`, `acceptance_criteria`, `tier`, `assignee`, `milestone` | Content edits only — the schema deliberately does not expose `status` or `priority`. |
 | `cfactory_move_card` | write | `card_key`, `status` (both required) | The board move. Moving to `ready` **with a tier** is the intake trigger. |
 | `cfactory_reprioritise_card` | write | `card_key`, `priority` (both required) | Reordering only. |
 | `cfactory_import_cards` | write | `project`, `full` (both optional) | Import the connected repository's **existing** issues as cards (RFC-0020 section 3.6). Idempotent; imported cards are **never `ready`**; pull requests are never imported; poll-based, not live. |
@@ -290,6 +290,50 @@ MCP writes are tenant-scoped from the `X-Tenant-Id` header exactly as REST
 writes are, so an MCP write lands in the same partition. The audit trail records
 `/mcp` as the endpoint, so you can always tell which surface a change arrived
 through.
+
+### Dispatch receipt
+
+> **As an MCP client**, I want the identities of the attempts my write started
+> or queued **so that** I can stop exactly those attempts.
+
+The reply's top-level `dispatch_receipt` lists those attempts in pipeline order
+(`plan`, `code`, `test`). Each item has five keys.
+
+| Key | Value |
+|---|---|
+| `stage` | `plan`, `code`, or `test` |
+| `run_id` | The attempt's identifier |
+| `revision` | The revision written by this call |
+| `repository_id` | The repository ID recorded on the attempt, or `null` |
+| `status` | `dispatched` or `queued` |
+
+`dispatch_receipt` is `null` when the call recorded no dispatch or queue entry.
+Examples include a backlog write, an already dispatched or completed stage,
+and a failed or superseded dispatch with nothing left queued by the call.
+A refusal includes `dispatch_receipt` only when the call queued stages and those
+attempts can still be shown to the caller. A failed or superseded dispatch may
+still have reached the upstream.
+
+To stop an attempt from `dispatch_receipt`, pass its `stage`, `run_id` and
+`repository_id` to `cfactory_stop_card_stage`, map `revision` to
+`expected_revision`, and supply the card's `card_key`. For example, this
+`tools/call` uses a queued code attempt with revision 1.
+
+```json
+{
+  "name": "cfactory_stop_card_stage",
+  "arguments": {
+    "card_key": "FCT-42",
+    "stage": "code",
+    "run_id": "340f89dc-751f-4804-9569-d927cafe5357",
+    "repository_id": null,
+    "expected_revision": 1
+  }
+}
+```
+
+A stale revision is refused with `revision_mismatch`. Read the attempt again
+with `cfactory_get_card_stage_run` before retrying with its current revision.
 
 ---
 
@@ -1080,6 +1124,23 @@ disposable copy in which the missing-build guard was removed, where the model
 fails on its first test probe. If you change the row's rule, capture a new
 failing control before recording a green run.
 
+## Repository-scoped work-item reads (MCP)
+
+Cards in different repositories can carry the same `correlation_key`, and they
+then share one work item. Four MCP tools can narrow that item to one
+repository: pass `repository_id` and `card_key` to `cfactory_get_workitem` or
+`cfactory_get_timeline`, or `repository_id` to `cfactory_get_rollups` or
+`cfactory_get_anomalies`. A reply with `filtered: true` holds only the events
+matched to the card. Calls without these arguments are unscoped, and the REST
+routes are not scoped.
+
+**Known limit** (owner decision 2026-12-22 on CFactory#583): a card's scoped
+read can include events no card claims when all cards on the key share one
+repository. The item is then returned unchanged (`filtered: false`), including,
+for example, an upstream run from another repository that has no card. Do not
+treat a scoped read as proof that every event in it came from that repository.
+The same applies to the scoped rollups and anomalies.
+
 ## Discovery: how an agent finds all this before it has a token
 
 > **As an agent / MCP client**, I want to find out what a service can do
@@ -1180,7 +1241,8 @@ contract an agent actually discovers.
 | Point a second card at an issue another card already tracks | 409 / `another card already tracks issue ...` — one issue, one card, enforced by a unique index | Loud |
 | Import from a repo with more issues than `CFACTORY_IMPORT_MAX` | `truncated: true` in the result and in the board's import summary | Loud |
 | Expect an issue filed a moment ago to be on the board | It appears on the next poll cycle (default 5 min), not instantly — import is **not live** (no webhook receiver) | Documented, and the board's sync line shows how long ago it last read |
-| Edit a mirrored field (title, description, labels, tier, assignee, milestone) on the board | The next poll overwrites it from the issue — the repository is the record of truth (RFC-0003) | **Silent — and intended.** Edit the issue. See the sync guide's mirrored-field table |
+| Edit a mirrored field (title, labels, tier, assignee, milestone) on the board | The next poll overwrites it from the issue — the repository is the record of truth (RFC-0003) | **Silent — and intended.** Edit the issue. See the sync guide's mirrored-field table |
+| Edit `description` on a card whose issue body changed on the host since the last sync | The whole call is refused: `409` with reason `description_conflict` (REST) or `{"error", "reason"}` (MCP); nothing is stored and nothing is sent. The same refusal answers an edit made while the card's issue is still being created on a GitHub target. Reason `description_not_saved` means the host did not accept the write | **Loud.** Sync the card, then retry |
 | Run more than one replica | Each repository is read by whichever replica claims its poll lease; the worst case is a duplicated read, never a duplicated card | Silent, and safe — the unique `(tenant_id, issue_ref)` index is the guarantee |
 | A provider outage during a poll | The board keeps serving reads with what it has; the failing repository backs off (1, 2, 4 … up to 8 cycles) and recovers on its own | `ok: false` plus the reason on a manual Sync now, and the sync line turns STALE after two cadences |
 | Promote to `ready` with **no tier** | Nothing. Card sits in `ready`. | **Silent — and intended.** It is a real triage state. |

@@ -16,6 +16,7 @@ rather than a merge algorithm:
 | Field | Owner | On conflict |
 |---|---|---|
 | `title` | GitHub | **GitHub wins** — the issue's title overwrites the card's. |
+| `description` (the issue body) | GitHub | **GitHub wins** — mirrored down. A board edit is pushed only as an explicit, checked update: it replaces the issue body when that body is unchanged since the card last synced, and is refused (`description_conflict`) otherwise. |
 | `labels` | GitHub | **GitHub wins** — mirrored down, never pushed up. |
 | `issue_state` (open/closed) | GitHub | **GitHub wins** — mirrored down. |
 | `status` (board column) | shared at the `done` end | Closed issue → card `done`. Reopened issue while the card says `done` → card `in_progress`. Any other column on an open issue is the board's own. |
@@ -95,7 +96,21 @@ adopted; a complete search with none opens it again. When the search cannot
 be complete (a capped listing, a host without the search) or finds more
 than one, the card says **possible duplicate: check the issue tracker** and
 opens nothing. Resolve it by setting the card's `issue_ref` to the right
-issue. Until then the card's repository cannot be changed (`409 target_locked`).
+issue. This works over the REST `PATCH` only; the MCP tools answer
+`target_locked`. Until then the card's repository cannot be changed
+(`409 target_locked`).
+
+If the card's repository or connection has been deleted, a REST `PATCH` that
+sets `repository_id` to another repository frees the card. A move to the same
+project on the same host keeps the pending attempt, and the next sync looks
+for the issue again; any other move clears it.
+
+This includes the work-item connection of a mixed connection: detach it, then
+delete it. While that connection still exists, detached or not, the card stays
+locked. Before moving the card, check the tracker: if the issue exists, send
+`issue_ref` in the same `PATCH`, with a `repository_id` that tracks that
+project. When you re-create a connection, keep the letter case of its host URL,
+or it counts as another host and the attempt is cleared.
 
 ## Enabling it
 

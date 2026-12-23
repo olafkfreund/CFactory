@@ -411,6 +411,7 @@ class Card(BaseModel):
     # Not a field, so the wire schema is unchanged. ``CardStore._card`` sets it.
     _kind: str = PrivateAttr(default="work")
     _issue_intent: tuple[IssueState | None, int] = PrivateAttr(default=(None, 0))
+    _dispatch_receipt: list[dict[str, Any]] | None = PrivateAttr(default=None)
     _issue_create_attempt: str | None = PrivateAttr(default=None)
     _issue_create_target: str | None = PrivateAttr(default=None)
     _issue_create_started_at: datetime | None = PrivateAttr(default=None)
@@ -422,6 +423,14 @@ class Card(BaseModel):
     @property
     def issue_intent(self) -> tuple[IssueState | None, int]:
         return self._issue_intent
+
+    @property
+    def dispatch_receipt(self) -> list[dict[str, Any]] | None:
+        return self._dispatch_receipt
+
+    def with_dispatch_receipt(self, receipt: list[dict[str, Any]] | None) -> Card:
+        self._dispatch_receipt = receipt
+        return self
 
     @property
     def issue_create_attempt(self) -> str | None:
@@ -901,6 +910,38 @@ class CardStore:
         card._issue_create_target = row.issue_create_target
         card._issue_create_started_at = _as_utc(row.issue_create_started_at)
         return card
+
+    def list_by_correlation_key(
+        self, correlation_key: str, *, include_deleted: bool = False
+    ) -> list[Card]:
+        """Every card joined to a work item, oldest first (#583).
+
+        Defined above :meth:`list` because inside this class, below it, the name
+        ``list`` in an annotation means that method to mypy.
+
+        The key is not unique across cards, and a soft-deleted card keeps its key
+        and its dispatch record, so attribution asks for the tombstones too.
+        """
+        stmt = self._select(include_deleted=include_deleted).where(
+            CardRow.correlation_key == correlation_key
+        )
+        stmt = stmt.order_by(CardRow.created_at.asc())
+        with self._session() as session:
+            return [self._card(row) for row in session.scalars(stmt)]
+
+    def joined_for_repository(self, repository_id: int, *, include_unassigned: bool) -> list[Card]:
+        """Cards joined to a work item that name ``repository_id``, oldest first (#583).
+
+        ``include_unassigned`` adds the cards that name no repository; the caller
+        decides which of those resolve to this one.
+        """
+        in_repository = CardRow.repository_id == repository_id
+        if include_unassigned:
+            in_repository = or_(in_repository, CardRow.repository_id.is_(None))
+        stmt = self._select().where(CardRow.correlation_key.is_not(None), in_repository)
+        stmt = stmt.order_by(CardRow.created_at.asc())
+        with self._session() as session:
+            return [self._card(row) for row in session.scalars(stmt)]
 
     def list(
         self,
@@ -1859,6 +1900,11 @@ class CardStore:
                     )
                 if previous is not None:
                     previous["investigate_test_command"] = row.investigate_test_command
+                if (
+                    fields.get("aifactory_project_id", row.aifactory_project_id)
+                    != row.aifactory_project_id
+                ):
+                    row.source = "manual"  # an admin's re-point must outlive registry refreshes
                 for name, value in fields.items():
                     setattr(row, name, value)
                 row.updated_at = _now()
@@ -2056,9 +2102,9 @@ class CardStore:
         audit: AuditStore | None = None,
     ) -> GitTarget:
         settings = settings or get_settings()
+        if pinned.connection_id is not None:
+            self.connection(pinned.connection_id)  # deleted is not "changed" (#648)
         if pinned.repository_id is None:
-            if pinned.connection_id is not None:
-                self.connection(pinned.connection_id)
             target = self._environment_git_target(
                 settings, pinned.connection_id, actor=actor, audit=audit
             )

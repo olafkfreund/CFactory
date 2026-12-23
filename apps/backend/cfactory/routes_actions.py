@@ -4,29 +4,140 @@ audit trail and the live activity feed.
 
 from __future__ import annotations
 
+import posixpath
+import re
 from http import HTTPStatus
-from typing import Annotated
+from typing import Annotated, Any
+from urllib.parse import unquote, urlsplit
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from starlette.concurrency import run_in_threadpool
 
-from .actions import PreparedAction, _nothing_to_act_on, execute_action, propose
-from .api_deps import ProposeRequest, action_transport_dep, audit_dep, store_dep
+from .access import CardAccess
+from .actions import (
+    PreparedAction,
+    _base_url_for,
+    _nothing_to_act_on,
+    execute_action,
+    propose,
+)
+from .api_deps import (
+    ProposeRequest,
+    action_transport_dep,
+    audit_dep,
+    cards_store_dep,
+    store_dep,
+)
 from .audit import AuditStore, ChainReport
 from .auth import require_scope
-from .config import get_settings
+from .cards import CardStore
+from .config import Settings, get_settings, resolve_tenant
 from .enterprise import identity_dep
 from .models import WorkItem
-from .store import WorkItemStore
+from .store import RowVersion, WorkItemStore
+from .visibility import (
+    RepoTable,
+    project_of,
+    repo_table,
+    visible_access_dep,
+    visible_store_dep,
+)
 
 router = APIRouter(tags=["actions"])
+
+# AIFactory writes that accept work, so must not run on a paused task (Factory#3906).
+_APPROVAL_WRITES = ("create-pr", "merge", "apply-correction")
+_APPROVAL_PATH = re.compile(r"/api/tasks/([^/]+)/(?:worktree/(?:create-pr|merge)|apply-correction)")
+
+
+def _writes_to_aifactory(settings: Settings, target_service: str) -> bool:
+    """Decided by where the write goes, not by the label: services may share a URL."""
+    try:
+        destination = _base_url_for(settings, target_service)
+    except KeyError:
+        return False  # execute_action refuses an unknown service
+    urls = (destination, settings.aifactory_api_url)
+    return len({str(httpx.URL(url)).rstrip("/") for url in urls}) == 1
+
+
+def _refused(status_code: int, error: str) -> dict[str, Any]:
+    return {"status_code": status_code, "ok": False, "error": error, "steps": []}
+
+
+def _approval_tasks(endpoints: list[str]) -> tuple[set[str], bool] | None:
+    """The tasks these endpoints approve and whether any opens or merges a PR.
+
+    None means an endpoint cannot be classified, so nothing may be sent.
+    """
+    task_ids: set[str] = set()
+    opens_pr = False
+    for endpoint in endpoints:
+        # The server decodes once. A path still encoded after that is ambiguous.
+        decoded = unquote(urlsplit(endpoint).path)
+        if unquote(decoded) != decoded:
+            return None
+        path = posixpath.normpath(re.sub(r"/+", "/", decoded))
+        if path.rsplit("/", 1)[-1].lower() not in _APPROVAL_WRITES:
+            continue
+        match = _APPROVAL_PATH.fullmatch(path)
+        if match is None:
+            return None
+        task_ids.add(match.group(1))
+        opens_pr = opens_pr or not path.endswith("/apply-correction")
+    return task_ids, opens_pr
+
+
+def _paused_error(task: object, task_id: str, *, opens_pr: bool) -> str | None:
+    # Unpaused is only proven by this task's own body saying so.
+    if not (
+        isinstance(task, dict)
+        and task.get("id") == task_id
+        and isinstance(task.get("reviewReason", False), str | None)
+    ):
+        raise ValueError("invalid AIFactory task response")
+    reason = task["reviewReason"]
+    if reason in ("needs_input", "approval_rejected"):
+        return "Answer in AIFactory before reviewing this task"
+    if reason == "plan_review" and opens_pr:
+        return "Approve the plan in AIFactory first"
+    return None
+
+
+def _pause_refusal(
+    target_service: str, endpoints: list[str], transport: httpx.BaseTransport | None
+) -> dict[str, Any] | None:
+    """Why these writes must not be sent to a paused AIFactory task, or None."""
+    settings = get_settings()
+    if not _writes_to_aifactory(settings, target_service):
+        return None
+    approvals = _approval_tasks(endpoints)
+    if approvals is None:
+        return _refused(409, "cannot verify AIFactory review task")
+    task_ids, opens_pr = approvals
+    if not task_ids:
+        return None
+    headers = (
+        {"Authorization": f"Bearer {token}"} if (token := settings.token_for("aifactory")) else {}
+    )
+    try:
+        with httpx.Client(
+            base_url=settings.aifactory_api_url, timeout=10.0, transport=transport, headers=headers
+        ) as client:
+            for task_id in task_ids:
+                response = client.get(f"/api/tasks/{task_id}")
+                response.raise_for_status()
+                if error := _paused_error(response.json(), task_id, opens_pr=opens_pr):
+                    return _refused(409, error)
+    except (httpx.HTTPError, ValueError):
+        return _refused(503, "could not verify AIFactory pause state")
+    return None
 
 
 @router.post("/api/actions/propose")
 async def propose_action(
     req: ProposeRequest,
-    store: Annotated[WorkItemStore, Depends(store_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
 ) -> PreparedAction:
     """Build (but do NOT execute) a PreparedAction for the given work item.
 
@@ -50,14 +161,40 @@ async def propose_action(
     raise HTTPException(status_code=409, detail=_nothing_to_act_on(req.kind, wi))
 
 
+def _authorize_execute(
+    action: PreparedAction, visible: WorkItemStore, access: CardAccess, table: RepoTable
+) -> RowVersion:
+    """A restricted caller runs only what would be proposed now, on an item of a
+    project they are ``member`` of (#636): the endpoint is sent with the service
+    token. Returns the row version that was judged."""
+    seen = visible.version(action.correlation_key)
+    if seen is None:
+        raise HTTPException(status_code=404, detail=f"no work item for {action.correlation_key!r}")
+    access.require_project(project_of(seen[2], table), "member")
+    note = action.payload.get("feedback") or action.payload.get("reason")
+    proposed = propose(
+        visible, action.kind, action.correlation_key, note if isinstance(note, str) else None
+    )
+    if visible.version(action.correlation_key) != seen:
+        raise HTTPException(status_code=409, detail="The work item changed; propose again")
+    sent = ("target_service", "method", "endpoint", "payload", "follow_ups")
+    if proposed is None or any(getattr(proposed, f) != getattr(action, f) for f in sent):
+        raise HTTPException(status_code=403, detail="Not the proposed action for this work item")
+    return seen
+
+
 @router.post("/api/actions/execute")
-async def execute_prepared_action(
+async def execute_prepared_action(  # noqa: PLR0913 — FastAPI dependency declarations
     action: PreparedAction,
     store: Annotated[WorkItemStore, Depends(store_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
     audit: Annotated[AuditStore, Depends(audit_dep)],
     _scope: Annotated[str | None, Depends(require_scope("write"))],
     actor: Annotated[str, Depends(identity_dep)],
+    access: Annotated[CardAccess, Depends(visible_access_dep)],
+    visible: Annotated[WorkItemStore, Depends(visible_store_dep)],
+    cards: Annotated[CardStore, Depends(cards_store_dep)],
+    x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-Id")] = None,
 ) -> dict[str, object]:
     """Run a CONFIRMED PreparedAction against its target service. This is the
     explicit write step — the caller has already reviewed the action.
@@ -71,13 +208,40 @@ async def execute_prepared_action(
     Requires the ``write`` scope when API keys are configured; in local
     single-user mode (no keys) it is open."""
     settings = get_settings()
-    result = await run_in_threadpool(execute_action, action, settings=settings, transport=transport)
+    seen: RowVersion | None = None
+    if access.restricted:
+        tenant = resolve_tenant(x_tenant_id, settings)
+        table = await run_in_threadpool(repo_table, cards.scoped(tenant), settings)
+        seen = await run_in_threadpool(_authorize_execute, action, visible, access, table)
+        store = visible
+    endpoints = [action.endpoint, *(step.endpoint for step in action.follow_ups)]
+    refusal = await run_in_threadpool(_pause_refusal, action.target_service, endpoints, transport)
+    if refusal is not None:
+        result = refusal
+    else:
+        result = await run_in_threadpool(
+            execute_action,
+            action,
+            settings=settings,
+            transport=transport,
+            # The task can pause while earlier steps run, so look again each time.
+            before_follow_up=lambda endpoint: _pause_refusal(
+                action.target_service, [endpoint], transport
+            ),
+        )
     # Remove also prunes the card from CFactory's own board, not just the
     # upstream factory. The upstream DELETE is best-effort: an orphaned/failed
     # task whose upstream is already gone (404) must STILL leave the cockpit, so
     # prune the local work item regardless of the upstream result.
-    if action.kind == "delete_task" and result.get("reason") != "investigations_via_executor":
-        removed = await run_in_threadpool(store.delete, action.correlation_key)
+    # A paused task stays on the board: its refused delete changes nothing.
+    if (
+        refusal is None
+        and not result.get("pause_refused")
+        and action.kind == "delete_task"
+        and result.get("reason") != "investigations_via_executor"
+    ):
+        # ``seen`` keeps a row changed or replaced during the upstream call.
+        removed = await run_in_threadpool(store.delete, action.correlation_key, seen)
         result["work_item_removed"] = bool(removed)
         # A 404 from the upstream means the task is ALREADY gone (e.g. an orphaned
         # duplicate keyed by a bare spec_id with no live factory task). Combined
@@ -115,6 +279,7 @@ async def execute_prepared_action(
 @router.get("/api/audit")
 def list_audit(
     audit: Annotated[AuditStore, Depends(audit_dep)],
+    access: Annotated[CardAccess, Depends(visible_access_dep)],
     after_id: Annotated[int | None, Query(ge=0)] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> dict[str, object]:
@@ -147,6 +312,7 @@ def list_audit(
     residual — issuer set but verification failing — is visible anyway, because
     the reader has been told to expect ``user:`` actors and sees none.
     """
+    access.require_org_admin()  # entries name work items of every project (#636)
     entries = audit.list(limit=limit, after_id=after_id)
     return {
         "count": len(entries),
@@ -156,7 +322,10 @@ def list_audit(
 
 
 @router.get("/api/audit/chain")
-def audit_chain(audit: Annotated[AuditStore, Depends(audit_dep)]) -> ChainReport:
+def audit_chain(
+    audit: Annotated[AuditStore, Depends(audit_dep)],
+    access: Annotated[CardAccess, Depends(visible_access_dep)],
+) -> ChainReport:
     """The tamper-evidence verdict for the whole trail (#309).
 
     Deliberately NOT folded into ``GET /api/audit``, which the Audit view polls:
@@ -170,13 +339,16 @@ def audit_chain(audit: Annotated[AuditStore, Depends(audit_dep)]) -> ChainReport
     that serves whole entries with their full hashes, this serves counts, ids,
     kinds and hash prefixes. The HMAC secret is never an input to the response
     and never appears in it.
+
+    Under project grants both are for org admins only (#636).
     """
+    access.require_org_admin()
     return audit.report()
 
 
 @router.get("/api/activity")
 def list_activity(
-    store: Annotated[WorkItemStore, Depends(store_dep)],
+    store: Annotated[WorkItemStore, Depends(visible_store_dep)],
     limit: int = 50,
 ) -> dict[str, object]:
     """Live activity feed: completion events flattened across all work items,

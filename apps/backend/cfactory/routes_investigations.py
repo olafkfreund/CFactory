@@ -73,11 +73,12 @@ class DispatchInvestigation(BaseModel):
 
 
 @router.get("/api/investigations/context", dependencies=[Depends(investigation_read)])
-def investigation_context(
+def investigation_context(  # noqa: PLR0913 — FastAPI dependencies
     store: Annotated[CardStore, Depends(cards_store_dep)],
     audit: Annotated[AuditStore, Depends(audit_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
     actor: Annotated[str, Depends(identity_dep)],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
     repository_id: int | None = None,
 ) -> dict[str, object]:
     try:
@@ -87,6 +88,7 @@ def investigation_context(
             repository_id,
             AuditContext(audit, actor, endpoint=REST_ENDPOINT),
             transport,
+            access=access,
         )
     except investigations.InvestigationError as exc:
         raise _refuse(exc.status, exc.reason) from None

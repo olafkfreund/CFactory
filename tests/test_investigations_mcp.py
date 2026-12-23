@@ -10,6 +10,7 @@ from time import monotonic
 import httpx
 import pytest
 from cfactory import auth, config, mcp
+from cfactory.access import CardAccess
 from cfactory.app import create_app
 from cfactory.audit import AuditStore
 from cfactory.cards import CardStore
@@ -211,3 +212,19 @@ async def test_blocked_dispatch_does_not_block_mcp(env):
         finally:
             upstream.release.set()
         assert (await dispatch).status_code == 200
+
+
+def test_context_hides_a_repository_of_a_hidden_project(env, monkeypatch):
+    app, _store, _upstream, repo_id = env
+    monkeypatch.setattr(
+        mcp,
+        "_catalog_access",
+        lambda _request: CardAccess(mode="grants", roles={"proj-2": "viewer"}),
+    )
+    seen: list[httpx.Request] = []
+    monkeypatch.setattr(mcp, "action_transport_dep", lambda: httpx.MockTransport(seen.append))
+    _response, payload = _call(
+        TestClient(app), "cfactory_investigation_context", {"repository_id": repo_id}
+    )
+    assert payload["reason"] == "no_repository"
+    assert seen == []

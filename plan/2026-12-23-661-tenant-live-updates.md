@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 661
 spec: spec/2026-12-23-661-tenant-live-updates.md
 tiers:
@@ -140,7 +140,7 @@ Revert the commit. No data or schema change.
 ## Review triage
 
 - agy-plan r1: 4 findings
-- agy-plan r1 F1 [blocker] `## Done when` rows out of order => fixed (`plan/2026-12-23-661-tenant-live-updates.md`)
-- agy-plan r1 F2 O3 did not prove the live agent list and console => fixed (`plan/2026-12-23-661-tenant-live-updates.md`)
-- agy-plan r1 F3 progress push did not check the row and writer => fixed (`plan/2026-12-23-661-tenant-live-updates.md`)
-- agy-plan r1 F4 new async lookups must use the threadpool => fixed (`plan/2026-12-23-661-tenant-live-updates.md`)
+- agy-plan r1 F1 Done when lists O5 before O4 => fixed (d11829e608)
+- agy-plan r1 F2 the no-row proof misses the live agent list and the console => fixed (d11829e608)
+- agy-plan r1 F3 a progress push does not check the row and writer => fixed (d11829e608)
+- agy-plan r1 F4 database lookups in async routes belong in the threadpool => fixed (d11829e608)

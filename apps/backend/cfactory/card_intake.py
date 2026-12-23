@@ -1143,6 +1143,8 @@ def _relay_stop(
     relay = execute_action(action, settings=settings, transport=transport)
     if relay.get("ok"):
         return True, None, relay
+    if relay.get("status_code") == 409:  # noqa: PLR2004 — the HTTP status itself
+        return False, "upstream_refused", relay
     if relay.get("status_code") == 404:  # noqa: PLR2004 — the HTTP status itself
         return service in _NOT_RUNNING_MEANS_STOPPED, "upstream_not_running", relay
     return False, "upstream_unconfirmed", relay
@@ -1164,14 +1166,17 @@ def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport 
 
     The stop is reserved in one locked write BEFORE any upstream request, so two
     callers cannot both relay it and a caller holding an old revision stops
-    nothing. Returns ``{outcome, reason, revision, service, relay}``; a refusal
-    (``outcome == "refused"``) wrote nothing and called nothing.
+    nothing. Returns ``{outcome, reason, detail, revision, service, relay}``. A
+    refusal (``outcome == "refused"``) wrote nothing and called nothing, except
+    ``upstream_refused``: the upstream answered 409, the reservation is taken back
+    and ``detail`` carries its sentence.
     """
     verdict: tuple[str, dict[str, Any] | None] = ("run_not_found", None)
+    before: dict[str, Any] = {}
 
     def reserve(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        nonlocal verdict
-        entry = _entry(runs, stage.value)
+        nonlocal verdict, before
+        entry = before = _entry(runs, stage.value)
         verdict = _reserve_stop(entry, run_id, expected_revision, repository_id)
         if verdict[1] is None:
             return None
@@ -1189,6 +1194,7 @@ def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport 
         }
     entry = _runs(reserved)[stage.value]
     reason: str | None = None
+    detail: str | None = None
     relay: dict[str, Any] | None = None
     if verdict[0] == "relay" and _relay_due(
         {"stop_relay_at": entry.get("stop_relay_at")},
@@ -1201,15 +1207,24 @@ def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport 
         )
         if stopped:
             _confirm_stop(store, card, stage, entry, reason)
+        elif reason == "upstream_refused":
+            body = relay.get("body") if relay else None
+            said = body.get("detail") if isinstance(body, dict) else None
+            detail = said[:500] if isinstance(said, str) else None
+            _release_stop(store, card, stage, entry, before)
     # A completion event may have settled this attempt while the relay was out,
     # and a subsequent dispatch may have moved it into history.
     after = store.get(card.card_key)
     found = find_run(after, stage, run_id, repository_id=repository_id) if after else None
     if found is not None:
         entry, _ = found
+    outcome = "refused" if reason == "upstream_refused" else "stop_accepted"
+    if entry.get("status") == STOPPED:  # another call may have confirmed it (#675)
+        outcome, detail = "stopped", None
     return {
-        "outcome": "stopped" if entry.get("status") == STOPPED else "stop_accepted",
+        "outcome": outcome,
         "reason": reason,
+        "detail": detail,
         "revision": entry.get("revision"),
         "service": entry.get("service"),
         "relay": relay,
@@ -1231,6 +1246,51 @@ def _confirm_stop(
         return runs, {"status": "blocked"}
 
     store.update_stage_runs(card.card_key, confirm)
+
+
+def _release_stop(
+    store: CardStore,
+    card: Card,
+    stage: Stage,
+    reserved: dict[str, Any],
+    before: dict[str, Any],
+) -> None:
+    """Take back a reservation the upstream refused (#675).
+
+    Only when this call moved the attempt out of ``dispatched``: a retry of a stop
+    already ``stopping`` stays so, as an earlier relay may have been accepted. A
+    completion event that arrived meanwhile wrote ``stopped``; the attempt then
+    takes the ``done``/``failed`` the work item reported. Written past
+    :func:`_merge_run`, whose guard drops any move out of a stop state.
+    """
+    if before.get("status") != DISPATCHED:
+        return
+
+    def release(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        entry = _entry(runs, stage.value)
+        mine = ("run_id", "stop_relay_at")
+        if any(entry.get(k) != reserved.get(k) for k in mine):
+            return None
+        ended, fields = entry.get("ended"), {}
+        if entry.get("status") == STOPPING:
+            update = {"status": DISPATCHED, "detail": before.get("detail")}
+        elif entry.get("status") == STOPPED and ended:
+            status = FAILED if is_failure_or_stuck(ended) else DONE
+            update = {"status": status, "detail": ended}
+        else:
+            return None  # another call's confirmed stop stands
+        runs[stage.value] = {**entry, **update, "revision": int(entry.get("revision") or 0) + 1}
+        if update["status"] == FAILED:
+            fields = {"status": "blocked"}
+        elif update["status"] == DONE and not any(
+            _entry(runs, s.value).get("status") in _STOP_STATES for s in SEQUENCE
+        ):
+            # With another stage stopping or stopped the card stays ``blocked``.
+            owed = any(_entry(runs, s.value).get("status") in _PENDING for s in SEQUENCE)
+            fields = {"status": "in_progress" if owed else "done"}
+        return runs, fields
+
+    store.update_stage_runs(card.card_key, release)
 
 
 def _settle(store: CardStore, card: Card, item: WorkItem) -> Card:
@@ -1260,7 +1320,8 @@ def _settle(store: CardStore, card: Card, item: WorkItem) -> Card:
                 # A stop in progress ends only when the upstream really ended (done
                 # or failed); ``stuck`` is not an end, so it stays ``stopping``.
                 if is_terminal(status):
-                    update = {"status": STOPPED, "detail": f"upstream ended: {status}"}
+                    detail = f"upstream ended: {status}"
+                    update = {"status": STOPPED, "detail": detail, "ended": status}
                     card_fields = {"status": "blocked"}
             elif entry.get("status") != DISPATCHED:
                 continue

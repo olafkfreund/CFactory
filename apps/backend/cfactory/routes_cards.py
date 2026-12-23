@@ -545,7 +545,9 @@ def stop_card_stage(
     attempt as stored, so a caller holding an old run stops nothing. A refusal is a
     200 with `outcome: "refused"` and a `reason` code (`run_not_found`,
     `revision_mismatch`, `already_terminal`, `stop_in_progress`, `not_stoppable`);
-    it writes nothing and sends nothing. Otherwise `outcome` is `stopped`, or
+    it writes nothing and sends nothing. The one refusal that did send is
+    `upstream_refused` (the factory answered 409): the stage is left as it was and
+    `detail` carries the factory's sentence. Otherwise `outcome` is `stopped`, or
     `stop_accepted` when the upstream has not confirmed the stop (see `reason`).
     """
     return _run_identity_call(

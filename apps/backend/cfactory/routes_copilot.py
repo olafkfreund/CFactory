@@ -35,8 +35,9 @@ async def copilot_ask(
     access: Annotated[CardAccess, Depends(visible_access_dep)],
     store: Annotated[WorkItemStore, Depends(visible_store_dep)],
 ) -> dict[str, object]:
-    # #636: under grants the board is the caller's; elsewhere the copilot's own.
-    board = store if access.mode == "grants" else None
+    # #636, #661: under grants or multi-tenant the board is the caller's; elsewhere
+    # the copilot's own.
+    board = store if access.mode == "grants" or get_settings().multi_tenant else None
     result = await run_in_threadpool(copilot.ask, req.question, board)
     return {"answer": result.answer, "work_items_considered": result.work_items_considered}
 

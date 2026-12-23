@@ -1393,8 +1393,8 @@ def _service_summary(state: Any) -> dict[str, Any]:
     }
 
 
-def _tool_list_workitems() -> dict[str, Any]:
-    items = get_store().list()
+def _tool_list_workitems(ctx: ToolContext) -> dict[str, Any]:
+    items = _scoped_items(ctx).list()
     rows = [
         {
             "correlation_key": wi.correlation_key,
@@ -1526,7 +1526,7 @@ def _tool_get_workitem(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
             return _PAIRING_ERROR
         return _scoped_read(args, ctx, lambda wi: wi.model_dump(mode="json"))
     correlation_key = args.get("correlation_key", "")
-    wi = get_store().get(correlation_key)
+    wi = _scoped_items(ctx).get(correlation_key)
     if wi is None:
         return {"error": f"no work item for {correlation_key!r}"}
     return wi.model_dump(mode="json")
@@ -1538,7 +1538,7 @@ def _tool_get_timeline(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
             return _PAIRING_ERROR
         return _scoped_read(args, ctx, summarize_item)
     correlation_key = args.get("correlation_key", "")
-    summary = summarize_timeline(get_store(), correlation_key)
+    summary = summarize_timeline(_scoped_items(ctx), correlation_key)
     if summary is None:
         return {"error": f"no work item for {correlation_key!r}"}
     return summary
@@ -1565,16 +1565,16 @@ def _repository_views(args: dict[str, Any], ctx: ToolContext) -> list[WorkItem] 
 def _tool_get_rollups(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     views = _repository_views(args, ctx)
     if views is None:
-        return compute_rollups(get_store())
-    return {**compute_rollups(get_store(), views), "repository_id": _repository_id(args)}
+        return compute_rollups(_scoped_items(ctx))
+    return {**compute_rollups(_scoped_items(ctx), views), "repository_id": _repository_id(args)}
 
 
 def _tool_get_anomalies(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     views = _repository_views(args, ctx)
     if views is None:
-        found = detect_anomalies(get_store())
+        found = detect_anomalies(_scoped_items(ctx))
         return {"count": len(found), "anomalies": found}
-    found = detect_anomalies(get_store(), items=views)
+    found = detect_anomalies(_scoped_items(ctx), items=views)
     return {"count": len(found), "anomalies": found, "repository_id": _repository_id(args)}
 
 
@@ -1939,7 +1939,7 @@ def _tool_notes_publication(name: str, arguments: Any, ctx: ToolContext) -> dict
 
 
 _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
-    "cfactory_list_workitems": lambda _a, _c: _tool_list_workitems(),
+    "cfactory_list_workitems": lambda _a, c: _tool_list_workitems(c),
     "cfactory_get_workitem": _tool_get_workitem,
     "cfactory_get_timeline": _tool_get_timeline,
     "cfactory_get_rollups": _tool_get_rollups,

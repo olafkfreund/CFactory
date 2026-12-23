@@ -255,6 +255,14 @@ Revert the commit. No migration; the extra JSON keys are ignored by old code.
 
 ## Evidence
 
+- 1 red: `pytest -o pythonpath="apps/backend tests" tests/test_tfactory_task_ref.py` on the old code → 13 failed, 8 passed
+- 1: `pytest -o pythonpath="apps/backend tests" tests/test_tfactory_task_ref.py` → 21 passed
+- 2: `pytest -o pythonpath="apps/backend tests" tests/test_card_stage_actions.py` → passed, in the whole-suite run
+- 3: `pytest -o pythonpath="apps/backend tests"` over the whole suite, in six parts → 2215 passed, 1 skipped, 5 failed: three were the ledger record that step 5 renews, one fails in this environment on plain dev too, one (test_notes_publication_runs_in_threadpool) failed under load and passed three times alone
+- 4: `python scripts/dump_api_contract.py --check` → up to date
+- 5: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest -o pythonpath="apps/backend tests" tests/test_tfactory_task_ref.py` → 21 passed
+
 ## Review triage
 
 - agy-plan r1: 4 findings

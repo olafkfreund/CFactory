@@ -102,11 +102,6 @@ def _sockets(multi):
     return a, b
 
 
-def _expect(multi, a_sees, b_sees):
-    both = sorted(a_sees + b_sees)
-    return (a_sees, b_sees) if multi else (both, both)
-
-
 def test_event_push(multi, items):
     a, b = _sockets(multi)
     body = _event("ka", "e2", "approved").model_dump(mode="json")

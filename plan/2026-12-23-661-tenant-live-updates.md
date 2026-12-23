@@ -19,6 +19,7 @@ files:
   - apps/backend/cfactory/routes_live_agents.py
   - apps/backend/cfactory/routes_copilot.py
   - apps/backend/cfactory/mcp.py
+  - apps/backend/cfactory/visibility.py
   - docs/guides/multi-tenant.md
   - tests/test_tenant_live.py # new
 dependencies: []
@@ -36,15 +37,17 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 
 - D1. The owner of a correlation key is the tenant of its `work_items` row. No
   row means nobody sees it (multi-tenant only).
-- D2. Pushes go through a new `ConnectionManager.broadcast_item`.
-- D3. The progress list filters by `progress_visible` and the live agent list
-  by `store.reports(keys)`, both on the tenant-scoped store; the console socket closes 4404 when `store.get(key)` is
-  None.
+- D2. Pushes go through a new `ConnectionManager.broadcast_item`. A progress
+  push checks the same row and writer as the progress list.
+- D3. The progress list filters by `LiveProgress.visible_in` and the live agent
+  list by `store.reports(keys)`, both on the tenant-scoped store. The console
+  socket closes 4404 when `store.get(key)` is None.
 - D4. The copilot answers from the request's scoped store.
 - D5. The MCP work item reads use `_scoped_items(ctx)`.
 - D6. With the flag on, a browser key or an unsigned (`warn` mode) event cannot
   create a row: 403. Dev-open with no keys is a documented limit.
-- Out of scope, follow-up issue: `/api/audit`, `/api/audit/chain` and the
+- Row lookups added inside async code run in the threadpool.
+- Not covered, follow-up issue: `/api/audit`, `/api/audit/chain` and the
   `/api/refresh` counts stay fleet-wide.
 - Flag off: behaviour is unchanged. A request with no `X-Tenant-Id` stays
   `default`.
@@ -55,45 +58,67 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 |---|---|---|
 | O1 Pushes reach only the owner's clients | `tests/test_tenant_live.py -k "push and multi"` | pre-merge |
 | O2 Live reads return only the caller's tenant | `tests/test_tenant_live.py -k "multi and (list or console or mcp or copilot or snapshot)"` | pre-merge |
-| O3 A key with no row reaches nobody | `tests/test_tenant_live.py -k "multi and (poll_loop or progress_list)"` (the `no-row` key) | pre-merge |
-| O5 Only a factory key creates an owner | `tests/test_tenant_live.py -k "claim and multi"` | pre-merge |
+| O3 A key with no row reaches nobody | `tests/test_tenant_live.py -k "multi and (poll_loop or progress_list or live_agent)"` | pre-merge |
 | O4 Single-tenant unchanged | `tests/test_tenant_live.py -k single` and the whole suite | pre-merge |
+| O5 Only a factory key creates an owner | `tests/test_tenant_live.py -k "claim and multi"` | pre-merge |
 
 ## Steps
 
-1. Apply the change below. Line numbers are dev 38476b9. Check:
-   `tests/test_tenant_live.py` passes (and its flag-on tests fail before the
-   change), then the whole suite, `ruff check` and `ruff format --check`.
-   All paths are under `apps/backend/cfactory/`.
+1. Add `tests/test_tenant_live.py`, run the `red:` command, then make the change.
+   All code paths are under `apps/backend/cfactory/`. "Flag" means
+   `multi_tenant`.
+   - `tests/test_tenant_live.py`: new. Two tenants, each path with the flag on
+     and off. The key `no-row` is in the progress push, progress list, live
+     agent list and console tests. The push test also has a record whose row was
+     deleted and recreated by the other tenant, and a socket with no tenant.
+   - `progress.py`: add `LiveProgress.visible_in(store) -> bool`. Read
+     `store.version(correlation_key)`; None is False; else True only if `writer`
+     is in its reports and `row` equals its created time.
+   - `visibility.py`: delete `progress_visible`; its one caller there uses
+     `progress.visible_in(store)`. Do not import `visibility.py` from `ws.py`:
+     that is an import cycle.
    - `ws.py` (before `_deliver`): add
      `broadcast_item(store, correlation_key, message, multi_tenant, progress=None)`.
      Flag off: `broadcast(message, progress=progress)`. Flag on: for each
-     `set(self._active.values()) - {None}`, if
-     `run_in_threadpool(store.scoped(tenant).get, correlation_key)` is not None,
+     `set(self._active.values()) - {None}`, take `view = store.scoped(tenant)`.
+     The check is `view.get(correlation_key)` when `progress` is None, else
+     `progress.visible_in(view)`. Run it with `run_in_threadpool`. If it passes,
      `broadcast(message, tenant=tenant, progress=progress)`.
-   - `routes_events.py:88`, `upstream_ws.py:154`, `progress.py:229`: call
-     `broadcast_item` with the key and `multi_tenant`. In `upstream_ws.py` drop
-     the `tenant=tenant` argument of that one call; change nothing else there
+   - `routes_events.py` `ingest_event`, `upstream_ws.py` `handle_message`,
+     `progress.py` `_poll_loop`: their work item or progress `broadcast` becomes
+     `broadcast_item` with the key and the flag. In `upstream_ws.py` drop the
+     `tenant=tenant` argument of that one call; change nothing else there
      (#673 edits this file).
-   - `routes_workitems.py` `get_progress`: run the existing `progress_visible`
-     filter when `access.restricted` or `multi_tenant`. Import `get_settings`.
    - `routes_events.py` `ingest_event`: with the flag on, raise 403 "Factory key
      required" when `browser_key or unauthenticated` and
-     `store.version(correlation_key)` is None, before the upsert.
+     `await run_in_threadpool(store.version, correlation_key)` is None, before
+     the upsert.
+   - `routes_workitems.py` `get_progress`: filter with `p.visible_in(store)` when
+     `access.restricted` or the flag is on. Import `get_settings`, drop the
+     `progress_visible` import.
    - `routes_live_agents.py` `get_live_agents`: with the flag on, keep agents
-     whose key is in `store.reports([...])`. `live_agent_ws`: after authorization, with
-     the flag on and `store.get(correlation_key)` None, accept and close
+     whose key is in `store.reports([...])`. `live_agent_ws`: after
+     authorization, with the flag on and
+     `await run_in_threadpool(store.get, correlation_key)` None, accept and close
      `WS_NO_AGENT`, "no live agent for key". Import `WS_NO_AGENT`.
    - `routes_copilot.py` `copilot_ask`: `board = store` also when the flag is on.
-   - `mcp.py`: `_tool_list_workitems` takes `ctx` (update the dispatch lambda);
-     it and `_tool_get_workitem`, `_tool_get_timeline`, `_tool_get_rollups`,
+   - `mcp.py`: `_tool_list_workitems` takes `ctx` (update the dispatch lambda).
+     It and `_tool_get_workitem`, `_tool_get_timeline`, `_tool_get_rollups`,
      `_tool_get_anomalies` use `_scoped_items(ctx)` instead of `get_store()`.
      Tool schemas and reply shapes do not change.
    - `docs/guides/multi-tenant.md`: add "Live updates and live reads"; replace
-     the "WebSocket fan-out is fleet-wide" ceiling with the no-row rule.
-   - `tests/test_tenant_live.py`: new, two tenants, one test per path.
+     the "WebSocket fan-out is fleet-wide" ceiling with the no-row rule, the
+     audit limit and the no-API-keys limit.
 
-   Traps: run tests with `-o pythonpath=apps/backend` and a temporary `HOME`.
+   red: on current dev with only the new test file added,
+   `PYTHONPATH=apps/backend pytest -o pythonpath="apps/backend tests" -q tests/test_tenant_live.py`
+   fails 12 of 24.
+
+   Check: the same command passes 24. Then the whole suite, and `ruff check` and
+   `ruff format --check` with `--config ruff.toml` on the changed files.
+   `mypy --strict` counts on the changed files are no higher than on dev.
+
+   Traps: use a temporary `HOME`.
    `test_run_refuses_cfactory_from_outside_the_snapshot` fails on plain dev in
    the planning environment. No file under `covers` in `verify/ledger.tsv`
    changes, so no model re-run. The repo has no changelog, and no REST schema
@@ -101,8 +126,8 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 
 ## Tests
 
-`PYTHONPATH=apps/backend pytest -o pythonpath=apps/backend -q tests/test_tenant_live.py`,
-then `pytest -o pythonpath=apps/backend -q tests`.
+`PYTHONPATH=apps/backend pytest -o pythonpath="apps/backend tests" -q tests/test_tenant_live.py`,
+then `pytest -o pythonpath="apps/backend tests" -q tests`.
 
 ## Rollback
 
@@ -113,3 +138,9 @@ Revert the commit. No data or schema change.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 [blocker] `## Done when` rows out of order => fixed (`plan/2026-12-23-661-tenant-live-updates.md`)
+- agy-plan r1 F2 O3 did not prove the live agent list and console => fixed (`plan/2026-12-23-661-tenant-live-updates.md`)
+- agy-plan r1 F3 progress push did not check the row and writer => fixed (`plan/2026-12-23-661-tenant-live-updates.md`)
+- agy-plan r1 F4 new async lookups must use the threadpool => fixed (`plan/2026-12-23-661-tenant-live-updates.md`)

@@ -72,3 +72,8 @@ None open. Decided by the manager on the owner's pre-approval of 2026-12-23:
    push and the progress list the issue names. The console and MCP leaks are larger than those.
 2. A request with no `X-Tenant-Id` stays the `default` tenant, as documented
    since #172. "Unknown tenant" means a work item with no owning row.
+3. A key with no row is shown to nobody on every path: progress push, progress
+   list, live agent list and console socket. Each has its own test.
+4. A progress push checks the same row and writer as the progress list.
+5. An unsigned or browser-key event cannot give a new key an owner
+   (multi-tenant only). Single-tenant behaviour does not change at all.

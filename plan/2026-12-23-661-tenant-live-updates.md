@@ -154,3 +154,6 @@ Revert the commit. No data or schema change.
 - agy-plan r1 F2 the no-row proof misses the live agent list and the console => fixed (d11829e608)
 - agy-plan r1 F3 a progress push does not check the row and writer => fixed (d11829e608)
 - agy-plan r1 F4 database lookups in async routes belong in the threadpool => fixed (d11829e608)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 a test helper is never called => fixed (847acaa03c)
+- agy-diff r1 F2 the older snapshot push does not skip a socket without a tenant => rejected: not reachable with multi-tenant on, and single-tenant mode needs that socket

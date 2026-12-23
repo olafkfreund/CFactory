@@ -66,6 +66,13 @@ async def ingest_event(  # noqa: PLR0913 — FastAPI dependency and header decla
         raise HTTPException(status_code=403, detail="Factory key required")
     # #636: only a factory key's report says which project the work is in.
     unauthenticated = getattr(request.state, "unauthenticated_event", False)
+    # #661: a new row decides who owns the key, so only a factory key may create one.
+    if (
+        settings.multi_tenant
+        and (browser_key or unauthenticated)
+        and await run_in_threadpool(store.version, event.correlation_key) is None
+    ):
+        raise HTTPException(status_code=403, detail="Factory key required")
     upsert = partial(
         store.upsert_from_event,
         event,
@@ -85,7 +92,12 @@ async def ingest_event(  # noqa: PLR0913 — FastAPI dependency and header decla
             )
         )
         manager = get_manager()
-        await manager.broadcast({"type": "workitem", "item": work_item.model_dump(mode="json")})
+        await manager.broadcast_item(
+            store,
+            work_item.correlation_key,
+            {"type": "workitem", "item": work_item.model_dump(mode="json")},
+            settings.multi_tenant,
+        )
     return {
         "status": "accepted" if applied else "duplicate",
         "correlation_key": event.correlation_key,

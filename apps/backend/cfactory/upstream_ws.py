@@ -154,8 +154,12 @@ async def handle_message(
                 on_dispatch=card_ops.dispatch_recorder(ctx),
             )
         )
-        await manager.broadcast(
-            {"type": "workitem", "item": work_item.model_dump(mode="json")}, tenant=tenant
+        # #661: the row's owner, also for the socket with no org binding.
+        await manager.broadcast_item(
+            store,
+            work_item.correlation_key,
+            {"type": "workitem", "item": work_item.model_dump(mode="json")},
+            get_settings().multi_tenant,
         )
     return event
 

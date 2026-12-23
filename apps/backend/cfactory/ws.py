@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from functools import cache
+from functools import cache, partial
 from typing import Any, Protocol
 
 from fastapi import WebSocket
@@ -75,6 +75,30 @@ class ConnectionManager:
             if tenant is None or ws_tenant == tenant
         ]
         await self._deliver(targets, message, progress)
+
+    async def broadcast_item(
+        self,
+        store: Any,
+        correlation_key: str,
+        message: dict[str, Any],
+        multi_tenant: bool,
+        progress: Any = None,
+    ) -> None:
+        """Push about one work item: to every client, or with multi-tenant on only
+        to the tenant that owns its row. No row means no owner, so no push. A
+        progress record is judged as ``GET /api/progress`` judges it (#661)."""
+        if not multi_tenant:
+            await self.broadcast(message, progress=progress)
+            return
+        for tenant in set(self._active.values()) - {None}:
+            view = store.scoped(tenant)
+            owns = (
+                partial(view.get, correlation_key)
+                if progress is None
+                else partial(progress.visible_in, view)
+            )
+            if await run_in_threadpool(owns):
+                await self.broadcast(message, tenant=tenant, progress=progress)
 
     async def _deliver(
         self,

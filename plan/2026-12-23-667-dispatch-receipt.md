@@ -236,11 +236,38 @@ must treat that as "no receipt".
 
 ## Deviations
 
-None yet.
+- Step 2: the manager added an early raise to `card_ops._finish_stage_action`
+  after Codex handed the step back, so a refusal with no receipt skips the card
+  re-read and behaves exactly as before, as the step requires. Codex's version
+  re-read the card on every refusal.
+- Step 3: the guide's existing sentence that an MCP card reply is byte-identical
+  to the REST one (`docs/guides/planning-board.md:247-249`) was corrected, since
+  the MCP card writes now add `dispatch_receipt`. Same file, not named in the
+  step text.
+- Tests: the ratchet CLI gates committed changes only, so before the commit the
+  per-file ruff and `mypy --strict` counts were compared by hand against a copy
+  of the pre-step sources. The lead should run the CLI once the code is committed.
+- Tests: the whole suite was run with `--ignore=tests/test_card_lifecycle_model.py`,
+  because the venv of the main checkout lacks `factory_cli`. Two tests in
+  `tests/test_ratchet_foreign_errors.py` fail in that venv on the untouched main
+  checkout too. CI's `Backend pytest` is the gate for both.
 
 ## Evidence
 
-None yet.
+Run by the manager in the worktree, `PY=/mnt/code/Source-home/GitHub/CFactory/apps/backend/.venv/bin`.
+
+- 1: `PYTHONPATH=apps/backend $PY/pytest -q tests/test_dispatch_receipt.py tests/test_card_stage_actions.py` → 74 passed (after step 1, by Codex)
+- 1 red: `PYTHONPATH=<copy of HEAD apps/backend> $PY/pytest -q tests/test_dispatch_receipt.py -k same_queued_attempt` → 1 failed, `assert True is False` (the second caller reported `dispatched: True`)
+- 2: `PYTHONPATH=apps/backend $PY/pytest -q tests/test_dispatch_receipt.py tests/test_card_stage_actions.py tests/test_mcp_board_tools.py tests/test_board_parity.py tests/test_cards_api.py tests/test_investigation_guards.py` → 212 passed (Codex's run; all six files pass again in the whole-suite run below)
+- 2 red: `PYTHONPATH=<copy of the pre-step-2 apps/backend> $PY/pytest -q tests/test_dispatch_receipt.py -k replaced_before_reply` → 2 failed, `KeyError: 'dispatch_receipt'` on MCP and REST
+- 3: `PYTHONPATH=apps/backend $PY/pytest -q tests/test_dispatch_receipt.py tests/test_mcp.py tests/test_mcp_board_tools.py` → 105 passed (Codex's run); `grep -c dispatch_receipt docs/guides/planning-board.md` → 4
+- O1: `PYTHONPATH=apps/backend $PY/pytest -q --ignore=tests/test_card_lifecycle_model.py` → 2142 passed, 1 skipped, 2 failed (both in tests/test_ratchet_foreign_errors.py, which fail the same way on the untouched main checkout)
+- O2: tests/test_dispatch_receipt.py (the two red tests above pass after the steps, in the same whole-suite run)
+- O3: tests/test_dispatch_receipt.py
+- O4: tests/test_dispatch_receipt.py
+- O5: tests/test_dispatch_receipt.py
+- O6: tests/test_dispatch_receipt.py
+- Lint: ruff per-file counts 0 before and after on the five backend files; `mypy --strict` counts unchanged (cards.py 1, mcp.py 2, the others 0); `$PY/ruff format --check --config ruff.toml apps/backend/cfactory scripts` → 81 files already formatted
 
 ## Review triage
 
@@ -250,3 +277,4 @@ None yet.
 - codex-plan r1 F3 the refusal scope was inconsistent: investigation refusals bypass `StageRefusedError`, and the shared MCP mapper also serves `cfactory_get_card_stage_run` => fixed (the key is added to a refusal only when non-null; spec D7, plan Refusals paragraph and step 2)
 - codex-plan r1 F4 the no-project refusal fixture needs the plan stage done so code runs first, and a grep count can pass with one tool description missing => fixed (step 1 fixture text; O6 and step 3 use a per-tool test)
 - codex-plan r1 F5 the #668 plan's sync caveat lacked the status qualifier => fixed (plan/2026-12-23-668-create-card-description.md Design)
+- agy-diff r1: 0 findings

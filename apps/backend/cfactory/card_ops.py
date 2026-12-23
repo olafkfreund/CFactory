@@ -115,10 +115,13 @@ class StageRefusedError(Exception):
     rules live in one place and both surfaces are refused identically.
     """
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self, code: str, message: str, dispatch_receipt: list[dict[str, Any]] | None = None
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.dispatch_receipt = dispatch_receipt
 
 
 class UnknownStageError(Exception):
@@ -180,7 +183,8 @@ def _intake(
     if result is None:
         return card
     record_dispatch(ctx, card.card_key, result)
-    return store.get(card.card_key) or card
+    current = store.get(card.card_key)
+    return current.with_dispatch_receipt(result.get("receipt")) if current else card
 
 
 def record_dispatch(ctx: AuditContext, card_key: str, result: dict[str, Any]) -> None:
@@ -887,18 +891,29 @@ def _finish_stage_action(
     """Turn a stage-action result into the response both surfaces return.
 
     A REFUSAL becomes :class:`StageRefusedError` (409 over REST, an error payload
-    over MCP) — the card was not touched, so there is nothing to audit. Anything
-    that reached (or deliberately skipped) an upstream is audited and answered
+    over MCP) and may carry a receipt for stages queued before the refusal.
+    Anything that reached (or deliberately skipped) an upstream is audited and answered
     with both halves: what the dispatch did, and what the board now says.
     """
+    receipt = result.pop("receipt", None)
     refused = result.get("refused")
-    if refused:
+    if refused and not receipt:
+        # Nothing queued: the card was not touched, so refuse exactly as before.
         raise StageRefusedError(str(refused), str(result.get("reason", "")))
-    record_dispatch(ctx, card_key, result)
+    if not refused:
+        record_dispatch(ctx, card_key, result)
     card = store.get(card_key)
-    if card is not None:
+    if card is None:
+        receipt = None
+    else:
         _require_card_role(card, access, "viewer")
-    return {"stage": result, "card": card.model_dump(mode="json") if card else None}
+    if refused:
+        raise StageRefusedError(str(refused), str(result.get("reason", "")), receipt)
+    return {
+        "stage": result,
+        "card": card.model_dump(mode="json") if card else None,
+        "dispatch_receipt": receipt,
+    }
 
 
 def run_card_stage(  # noqa: PLR0913 — independent authorization and operation inputs

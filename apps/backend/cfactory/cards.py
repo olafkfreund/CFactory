@@ -411,6 +411,7 @@ class Card(BaseModel):
     # Not a field, so the wire schema is unchanged. ``CardStore._card`` sets it.
     _kind: str = PrivateAttr(default="work")
     _issue_intent: tuple[IssueState | None, int] = PrivateAttr(default=(None, 0))
+    _dispatch_receipt: list[dict[str, Any]] | None = PrivateAttr(default=None)
     _issue_create_attempt: str | None = PrivateAttr(default=None)
     _issue_create_target: str | None = PrivateAttr(default=None)
     _issue_create_started_at: datetime | None = PrivateAttr(default=None)
@@ -422,6 +423,14 @@ class Card(BaseModel):
     @property
     def issue_intent(self) -> tuple[IssueState | None, int]:
         return self._issue_intent
+
+    @property
+    def dispatch_receipt(self) -> list[dict[str, Any]] | None:
+        return self._dispatch_receipt
+
+    def with_dispatch_receipt(self, receipt: list[dict[str, Any]] | None) -> Card:
+        self._dispatch_receipt = receipt
+        return self
 
     @property
     def issue_create_attempt(self) -> str | None:

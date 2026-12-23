@@ -350,6 +350,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "'FCT-<n>' assigned. Use this to plan work into the board rather than "
             "filing a bare GitHub issue. Creating it straight into 'ready' with a tier "
             "dispatches it into the factory immediately, same as a later promotion."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -375,6 +377,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "Edit an existing card's content: title, description, acceptance criteria, tier, "
             "assignee, milestone. Only the fields you pass are changed. To change the board column "
             "use cfactory_move_card; to change ordering use cfactory_reprioritise_card."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -390,6 +394,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "card to 'ready' WITH a tier set is the intake trigger: it dispatches into the "
             "factory (low/medium build in AIFactory, hard plans in PFactory first) and "
             "comes back joined to a work item. Dispatching twice is not possible."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -438,6 +444,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "skip planning — while the tier still supplies the payload. Refuses (rather "
             "than dispatching into nothing) when the card has no tier or the plan stage is "
             "already running; a plan that already completed is skipped, not re-run."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -452,6 +460,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "planned — the result warns that a stage was skipped rather than refusing. "
             "Refuses when the card has no tier (no payload to build) or no intake project "
             "is configured; a build that already completed is skipped, not re-run."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -466,6 +476,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "Refuses with 'no_build_to_verify' unless the card is joined to a work item AND "
             "its code stage completed — verifying something that was never built would "
             "generate lanes against nothing."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -481,6 +493,8 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "success. Stages already complete are skipped, so this RESUMES a part-finished "
             "or failed card rather than restarting it, and a failed stage stops the "
             "sequence with the card blocked and the reason recorded."
+            " The reply's dispatch_receipt is null or lists the attempts this call started "
+            "or queued, with the identity fields for cfactory_stop_card_stage."
         ),
         "inputSchema": {
             "type": "object",
@@ -1598,7 +1612,7 @@ def _tool_create_card(args: dict[str, Any], ctx: ToolContext) -> Any:
         project_id=ctx.cards.project_id_for_card_create(data),
         transport=ctx.transport,
     )
-    return card.model_dump(mode="json")
+    return {**card.model_dump(mode="json"), "dispatch_receipt": card.dispatch_receipt}
 
 
 def _tool_update_card(args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1617,7 +1631,7 @@ def _tool_update_card(args: dict[str, Any], ctx: ToolContext) -> Any:
         CardUpdate(**fields),
         transport=ctx.transport,
     )
-    return card.model_dump(mode="json")
+    return {**card.model_dump(mode="json"), "dispatch_receipt": card.dispatch_receipt}
 
 
 def _tool_sync_card_github(args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -2007,7 +2021,18 @@ _TOOL_ERRORS: tuple[tuple[type[Exception], Callable[[Any], dict[str, Any]]], ...
     ),
     # The REST twin answers 409 {reason, message}; over JSON-RPC the same two
     # fields, so an agent can branch on the code and quote the sentence.
-    (StageRefusedError, lambda exc: {"error": exc.message, "reason": exc.code}),
+    (
+        StageRefusedError,
+        lambda exc: {
+            "error": exc.message,
+            "reason": exc.code,
+            **(
+                {"dispatch_receipt": exc.dispatch_receipt}
+                if exc.dispatch_receipt is not None
+                else {}
+            ),
+        },
+    ),
     # 422 over REST; only the run-identity tools take a stage argument (#584).
     (UnknownStageError, lambda exc: {"error": f"unknown stage {exc.args[0]!r}"}),
     # A description its issue did not take (CFactory#585): 409 over REST.

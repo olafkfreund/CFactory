@@ -25,6 +25,7 @@ module-level seams it calls directly (it has no Depends() to override).
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import pytest
@@ -343,6 +344,31 @@ def test_description_is_a_declared_field_and_round_trips_over_mcp(client):
 
     payload(client, WRITER, "cfactory_update_card", {"card_key": key, "description": None})
     assert rest(client, "GET", f"/api/cards/{key}").json()["description"] is None
+
+
+def test_create_reply_echoes_the_description_and_a_null_issue_ref(client, upstream):
+    """CFactory#668: pin the create schema and reply RFactory checks."""
+    listed = client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {WRITER}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    ).json()["result"]["tools"]
+    props = {t["name"]: t["inputSchema"]["properties"] for t in listed}
+    kind = props["cfactory_create_card"]["description"]["type"]
+    assert kind == "string" or (isinstance(kind, list) and "string" in kind)
+
+    sent = "  lead line\nnext line  "
+    reply = payload(
+        client,
+        WRITER,
+        "cfactory_create_card",
+        {"title": "agreed item", "description": sent},
+    )
+    assert re.fullmatch(r"FCT-[1-9][0-9]*", reply["card_key"])
+    assert "issue_ref" in reply and reply["issue_ref"] is None
+    assert reply["description"] == sent
+    assert reply["status"] == "backlog"
+    assert upstream.calls == []
 
 
 def test_card_created_over_rest_is_visible_and_mutable_over_mcp(client):

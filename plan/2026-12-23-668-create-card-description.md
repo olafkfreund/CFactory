@@ -110,13 +110,19 @@ Revert the test. Nothing else changes.
 
 ## Deviations
 
-None yet.
+- Step 1: the key assertion uses `FCT-[1-9][0-9]*` and the type assertion is
+  exact, not the plan's verbatim `\d*` and `in`, after the Codex diff review
+  (see Review triage).
 
 ## Evidence
 
-None yet.
+- 1: `PYTHONPATH=apps/backend $PY/pytest -q tests/test_mcp_board_tools.py -k "create_reply or description_is_a_declared"` → 2 passed, 41 deselected
+- O1: tests/test_mcp_board_tools.py
 
 ## Review triage
 
 - codex-plan r1: 1 finding
 - codex-plan r1 F1 the sync caveat needed a status qualifier: a backlog create without an issue skips automatic sync even when sync is on => fixed (Design, Risk paragraph)
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 the schema assertion `"string" in type` also passes a scalar such as "substring", which RFactory rejects => fixed (tests/test_mcp_board_tools.py: equal to "string", or a list containing it)
+- codex-diff r1 F2 Python's `\d` accepts Unicode digits that RFactory's JavaScript regex refuses => fixed (tests/test_mcp_board_tools.py: `[0-9]*`)

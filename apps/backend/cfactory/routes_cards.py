@@ -116,7 +116,15 @@ def _stage_action(  # noqa: PLR0913 — independent authorization and operation 
     except StageRefusedError as exc:
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT,
-            detail={"reason": exc.code, "message": exc.message},
+            detail={
+                "reason": exc.code,
+                "message": exc.message,
+                **(
+                    {"dispatch_receipt": exc.dispatch_receipt}
+                    if exc.dispatch_receipt is not None
+                    else {}
+                ),
+            },
         ) from None
     except UnknownStageError as exc:  # pragma: no cover — the paths are literals
         raise HTTPException(

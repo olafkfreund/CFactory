@@ -1,0 +1,143 @@
+---
+status: draft
+issue: 673
+intent: intent/2026-12-23-673-poll-settles-stage.md
+---
+
+# Spec: a polled result finishes the card's stage
+
+## Design
+
+`card_intake.apply_polled(cards, items)` takes the adapter items of one listing.
+It reuses `_settle`, `_advance` and the card status write of `apply_status`.
+Only the poll loop calls it, through `card_ops.settle_polled`, which audits any
+dispatch as an event would and logs, never raises, a failure. It runs only with
+`CFACTORY_LIVE_PROGRESS` on (the gitops manifest sets it).
+
+`POST /api/refresh` does not call it. It needs only a read key, and settling can
+dispatch paid work for any tenant.
+
+It reads the listed items, not the stored work item. So a failed or partial
+listing changes nothing, and reconcile or pruning can never settle a stage.
+The work item handed to `_settle` holds only the one matched stage, so an old
+slice of another stage cannot settle it.
+
+### What is a final result
+
+Each adapter sets `result` on its item, or leaves it empty.
+
+| Factory | Final when | Why |
+|---|---|---|
+| PFactory | session `status` is `emitted`, `failed` or `rejected` | The board column also shows `approved` as done, and no event is sent for it. |
+| AIFactory | a done or failed status; or `human_review` with reason `completed` or `errors` | The list shows a finished build as `human_review`. |
+| TFactory | a done or failed status | |
+
+`stuck` and `stalled` are never final here.
+
+### The wait
+
+A listed result is acted on only after it has been listed, unchanged, for 10
+minutes. The first sighting is kept on the entry (`polled`: run, result, time);
+another result, or a listing that is not final, starts again. The revision does
+not change, so a person's stop is not refused.
+
+The reason is AIFactory: its list derives `human_review`/`completed` from
+`task_logs.json` as soon as coding or validation is complete, before the
+completion gate can turn the build into `failed`. Its `updatedAt` is the task
+directory's mtime, so an age taken from it proves nothing.
+
+### Which card and attempt
+
+Only a `dispatched` or `stopping` entry is matched. It is matched on the task id:
+a new entry field `listed_id` (from the intake answer's `task_id`,
+`session_id` or `spec_id`), else `upstream_id` or `ref` (also without its
+`af-` or `pf-` prefix), and for TFactory the card key, which is sent as
+`spec_id`. Nothing is settled when two listed rows or two in-flight entries
+claim the id, or when two tenants have the same card key on a TFactory stage.
+
+### Freshness
+
+AIFactory and TFactory can reuse a task id. Their row's `updated_at` must be
+later than the entry's `dispatched_at`; a time without a zone is read as UTC.
+PFactory makes a new session id on every ingest, so the id is enough.
+
+### Once only
+
+`_settle` already runs under the card's row lock. `_advance` had no
+reservation, so two callers could both send the queued stage. It now claims the
+stage in one locked write (`claimed_at`) before sending.
+The poller also goes on only when its own `_settle` call changed that stage:
+if an event or a stop settled it meanwhile, the poll writes nothing more. The claim lapses after
+the stop relay grace (15 s, longer than the 10 s send timeout). It applies to
+the event path too.
+
+### Stranded cards
+
+An entry without the `listed_id` key was dispatched before this change. Polling
+settles it and writes the card status, and does not advance. Queued stages stay
+queued, and a person presses `run`.
+
+### After #675
+
+#675 makes `_settle` record the verdict (`ended`) on a stage it moves from
+`stopping` to `stopped`, and releases a refused stop. A polled verdict goes
+through `_settle`, so the release restores it too. The trial for this change was
+built on top of #675's code and both sets of tests pass together.
+
+## Alternatives rejected
+
+- Settle inside `upsert_snapshot`: puts card and dispatch logic in the work
+  item store.
+- Call `apply_status` with the stored work item: its card scoping rebuilds the
+  item from events, so a polled result with no event disappears; and old slices
+  of other stages could settle them.
+- A second settle routine in `progress.py`: two places to keep in step.
+- Settle from refresh for a write key only: more code, and the poll loop
+  already does the work where it is on.
+- Settle on first sight: can mark a build done, and dispatch its test, before
+  AIFactory has decided that it failed.
+- Age from the row's `updated_at` instead of a first sighting: see "The wait".
+- Compare times for PFactory: its list has only `created_at`, which is earlier
+  than `dispatched_at` for the session the dispatch itself made.
+- A new table or a deploy timestamp setting: the missing `listed_id` key
+  already marks old entries.
+
+## Risks
+
+- A wrong match could dispatch a build or a test run that costs money. The
+  guards are: in-flight only, one id match, a fresh time, final results only.
+- Some cards stay stranded, which is today's behaviour: an old PFactory entry
+  keyed on an issue; a TFactory card key used by two tenants (likely for low
+  numbers when multi-tenant is on); tasks listed only under an extra org key,
+  which polling does not read; an AIFactory row whose `updated_at` did not move
+  after dispatch (it is the task directory's mtime).
+- A TFactory card key that another tenant used earlier, on a card with no
+  dispatch record here, is not detected. #672 adds the project to the row and
+  is the place to close that.
+- After a settle without dispatch, a late event for that card still dispatches
+  the queued stage, as it does today.
+- The wait is a bound, not a proof. If AIFactory took more than 10 minutes to
+  decide, polling would settle the earlier reading. An explicit "completion
+  decided" field in its list would remove this; that is an AIFactory change.
+- With live progress off nothing is settled by polling, as today.
+- A lost event now takes about 10 minutes longer to be made up.
+- Each listing reads every card that has a dispatch record (cards without one
+  are skipped in SQL). Fine at today's size.
+- `card_intake.py` and `cards.py` are covered by the card lifecycle model, so
+  its recorded evidence must be run again. No lifecycle rule changes; the model
+  itself was not run in the trial.
+- Rows written by the new code carry three extra JSON keys. Old code ignores them.
+
+## Verification
+
+- O1: tests for TFactory, AIFactory and PFactory results, through
+  `settle_polled` and through the poll loop; the next stage is dispatched; a
+  result settles only after the wait, and a changed listing restarts it.
+- Refresh settles nothing.
+- Guards: an id two attempts claim, a TFactory key in two tenants, the tenant
+  scope, an event landing during a poll, a broken card, a failing settle.
+- O2: a late event and a second poll add no upstream call; two `_advance`
+  calls from one read send one stage.
+- O3: a result dated before the dispatch changes nothing; so do `stuck`,
+  `stalled`, `generating` and an `approved` plan.
+- O4: an entry without `listed_id` is settled and the next stage stays queued.

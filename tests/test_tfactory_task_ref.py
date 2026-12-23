@@ -108,7 +108,7 @@ def test_two_projects_on_one_work_item_name_neither(store, other):
     poll(store, {**ROW, "project_id": "proj-a"})
     assert endpoint(store) == "/api/tasks/proj-a:FCT-1"
 
-    poll(store, {**ROW, "project_id": "proj-a"}, {**ROW, **other})
+    poll(store, {**ROW, **other}, {**ROW, "project_id": "proj-a"})
 
     assert endpoint(store) == "/api/tasks/FCT-1"
 

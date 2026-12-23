@@ -270,3 +270,5 @@ Revert the commit. No migration; the extra JSON keys are ignored by old code.
 - agy-plan r1 F2 a replacement task did not restart the stall clock => fixed (503f1dbd88)
 - agy-plan r1 F3 the stored project was not limited to the TFactory test stage => fixed (503f1dbd88)
 - agy-plan r1 F4 a project that is not a string refused the event => fixed (503f1dbd88)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 the collision test would pass without the rule for a row with no project => fixed (tests/test_tfactory_task_ref.py)

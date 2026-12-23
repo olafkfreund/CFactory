@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 661
 intent: intent/2026-12-23-661-tenant-live-updates.md
 ---

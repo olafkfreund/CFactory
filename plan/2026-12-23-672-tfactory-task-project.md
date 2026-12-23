@@ -81,14 +81,26 @@ The project is kept where the id is kept:
 - Card test stage: `upstream_project` in the stage run. `upstream_id` keeps its
   meaning. The intake answer names this very task, so no ambiguity rule applies.
 
-Decided by the manager under the owner's delegation of 2026-12-23: the project
-is left out when the listing shows the same spec id in more than one project.
+Decided by the manager on the owner's pre-approval of 2026-12-23: each work
+item keeps the project of its own task, so its actions reach its own task. A
+spec id shared by two work items changes nothing. The project is left out only
+when two projects collide on the same work item (same correlation key and same
+task id), or when a row carries no project. In a collision, a row with no
+project counts as a different one.
+
+Only a non-empty string is a project. Anything else is treated as absent. An
+event with such a value is still accepted.
 
 So a poll is the authority on the stored project: it sets it, changes it or
 drops it. A write that only changes the project keeps `updated_at`, so the
-stall clock does not restart, and keeps what events put in `extra`.
+stall clock does not restart, and keeps what events put in `extra`. A
+replacement TFactory task (other task id) is written and restarts the clock.
 
 When the project is unknown the call is the same as today.
+
+#675 also changes `_relay_stop` and merges first. It adds a 409 branch after
+`execute_action`. This plan changes only the lines before that call. Keep the
+two edits apart.
 
 Rejected:
 
@@ -99,11 +111,16 @@ Rejected:
 
 Limits and risks:
 
-- Two projects with one spec id: both stay bare, so TFactory answers 409 as
-  today. After one is removed, the other work item can still send a bare id,
-  which TFactory resolves to the remaining task. #1844's case is therefore not
-  closed for this shape.
+- Two projects on the same correlation key and spec id: the work item stays
+  bare, so TFactory answers 409 as today. After one task is removed, a bare id
+  resolves to the other. #1844's case is therefore not closed for this shape.
+  This is the case when both rows carry the same correlation key, or none.
+- A row whose listing has no project drops a project an event had set.
 - An event sets its own project again until the next poll drops it.
+- Two live tasks on one key with no creation time, the same status and phase:
+  each poll now writes both, so the clock keeps restarting and that row does
+  not show as stalled. TFactory rows normally carry a creation time, and then
+  only the newest is written. Accepted.
 - The check sees only the primary key's listing.
 - A wrong project would act on another task. It only ever comes from TFactory
   (same trust as `task_id`), and is not carried to a new task id.
@@ -124,6 +141,9 @@ still use the bare id. They change nothing in TFactory.
 
 ## Steps
 
+Start from a branch that has #675. Both plans record the card lifecycle model,
+so step 5 runs on top of it.
+
 1. `apps/backend/cfactory/actions.py`: add `task_ref` above `_review_target`
    (line 146). `_delete_target` returns
    `task_ref(slice_.task_id, slice_.extra.get("project_id"))`.
@@ -133,26 +153,32 @@ still use the bare id. They change nothing in TFactory.
    Check: the recover, delete, approve and reject tests.
    Deps: 3 (for the tests to pass)
    Trap: PFactory and AIFactory ids must not change.
-2. `apps/backend/cfactory/card_intake.py`: in the stage record of `_send`
-   (near line 783, beside `upstream_id`) add `"upstream_project"` =
-   `body.get("workspace_project_id")` when `body` is a dict. Do not use
-   `body["project_id"]`, which is AIFactory's id. In `_relay_stop` (near line
-   1130) build the path from
+2. `apps/backend/cfactory/card_intake.py`: in `_send`, only when
+   `action.target_service` is TFactory (the test stage) and `body` is a dict,
+   read `workspace_project_id` or `workspaceProjectId`. Store it as
+   `"upstream_project"` in the stage record, beside `upstream_id`, when it is a
+   non-empty string, else `None`. Do not use `body["project_id"]`, which is
+   AIFactory's id. In `_relay_stop` build the path from
    `task_ref(str(upstream_id), entry.get("upstream_project"))`, keeping
-   `quote(..., safe=":")`. Add `task_ref` to the existing import from
-   `.actions`. Check: the stage stop test.
+   `quote(..., safe=":")`. Touch nothing from `execute_action` down (#675).
+   Add `task_ref` to the existing import from `.actions`. Check: the stage stop
+   tests.
    Deps: 1
 3. Keep the project on the TFactory slice. Check: the other tests.
    - `adapters/base.py`: `AdapterItem.project_id`; `to_state` writes it to
      `extra["project_id"]` like `project_slug`.
    - `adapters/tfactory.py`: `_normalize` sets it from
-     `first(row, "project_id", "projectId")`. Override `list_items`: when one
-     task id appears with more than one project, set `project_id = None` on all
-     of them.
-   - `models.py`: `CompletionEvent.project_id: str | None = None`.
+     `first(row, "project_id", "projectId")`, only a non-empty string. Override
+     `list_items`: group by `(correlation_key, task_id)`. When a group holds
+     more than one value (no project counts), set `project_id = None` on all
+     of the group.
+   - `models.py`: `CompletionEvent.project_id: str | None = None`, with a
+     `mode="before"` field validator that turns anything but a non-empty string
+     into `None`.
    - `upstream_ws.py`, `parse_upstream_message`: pass `project_id` from
-     `first(data, "project_id", "payload.project_id")`, as a string. This
-     parser builds the event field by field and would drop it.
+     `first(data, "project_id", "projectId", "payload.project_id",
+     "payload.projectId")`. This parser builds the event field by field and
+     would drop it. The validator drops a bad value.
    - `store.py`, `upsert_from_event`: after `_attach_access_verification`, for
      a TFactory event whose slice `task_id` equals the event's, set
      `extra["project_id"]` from the event, else from `prev` when
@@ -162,6 +188,9 @@ still use the bare id. They change nothing in TFactory.
      under the new one. Today nothing is written in that case, so this keeps
      the event annotations. Write the row when only the project differs, with
      `flag_modified(row, "updated_at")` (as `_record` does).
+   - `store.py`, `upsert_snapshot`: a TFactory poll with another `task_id` is
+     never `unchanged`, so it is written and moves `updated_at`. The
+     `superseded` rule stays as it is. AIFactory and PFactory are not changed.
    Deps: none
 4. `openapi.yaml`: add `project_id: { type: string, nullable: true }` to
    `CompletionEvent`. Regenerate `apps/frontend-web/src/api-contract.json` with
@@ -174,26 +203,34 @@ still use the bare id. They change nothing in TFactory.
    stale. After the code commit run
    `factory verify run model-cfactory-card-lifecycle` and commit
    `verify/ledger.tsv` and `verify/history.tsv`, as commit 1b614c8 did. The
-   checker holds on the trial (49 states, 833 attempts). Check:
+   checker held on the first trial (49 states, 833 attempts). Check:
    `tests/test_card_lifecycle_model.py`.
    Deps: 1, 2, 3, 4
 
 ## Tests
 
-New `tests/test_tfactory_task_ref.py` (11 cases): polled row, recover and
-delete; approve and reject keep the bare id; an id with a `:` is left alone; a
-live message keeps its project; no project keeps the bare id; a spec id in two
-projects names neither; a stored row gains the project, keeps event data and
-the stall clock; an event project is kept for the same task only; the card
-stage stop.
+New `tests/test_tfactory_task_ref.py` (21 cases):
 
-On the old code 7 fail and 4 pass (approve, reject and the two bare-id cases).
+- polled row: recover and delete name the project; approve and reject keep the
+  bare id; an id with a `:` is left alone; no project keeps the bare id;
+- two work items with one spec id: each names its own project;
+- two projects, or a project and none, on one work item: bare;
+- a replacement task names its own project and restarts the stall clock;
+- a project that is not a non-empty string is ignored, and the event is not
+  refused (4 values);
+- live message, snake and camel case;
+- a stored row gains the project, keeps event data and the stall clock; an
+  event project is kept for the same task only;
+- card stage stop: snake case, camel case, and a number (bare).
+
+On the old code 13 fail and 8 pass. The 8 are guards for behaviour that must
+not change: approve, reject and the bare-id cases.
 
 Run `pytest tests/test_tfactory_task_ref.py tests/test_actions.py
 tests/test_card_stage_actions.py tests/test_adapters.py
 tests/test_api_contract_gate.py tests/test_upstream_ws.py
-tests/test_visibility.py` with `-o pythonpath=apps/backend` (331 passed on the
-trial), then the whole suite in CI.
+tests/test_visibility.py` with `-o pythonpath=apps/backend` (341 passed on the
+trial, without #675), then the whole suite in CI.
 
 Trial before the review fixes, whole suite without `.git`: 2189 passed, 1 skipped, 5 failed. Two of
 the five also fail on the old code (they need git). Three are the stale ledger
@@ -219,3 +256,13 @@ Revert the commit. No migration; the extra JSON keys are ignored by old code.
 ## Evidence
 
 ## Review triage
+
+Plan review 1 (NOT READY), checked in the code:
+
+- high, shared spec id blanked every work item: fixed, grouping is per work
+  item and task.
+- medium, replacement task and the stall clock: fixed, step 3. In the first
+  trial the replacement was not written at all. The second point (TFactory
+  `extra` is dropped on a status change) is older behaviour and is left.
+- low, ungated and untyped `upstream_project`: fixed, step 2.
+- low, event field refusing non-strings, camelCase missing: fixed, step 3.

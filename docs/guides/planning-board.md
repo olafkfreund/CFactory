@@ -244,9 +244,9 @@ Source: `apps/backend/cfactory/mcp.py`, scope primitives in `auth.py`.
 
 These tools do not reimplement anything. They call `cfactory.card_ops` — the
 same store, the same audit chain, the same intake dispatch the REST routes use.
-A card created over MCP is byte-identical to one created over `POST /api/cards`,
-and an agent moving a card to `ready` with a tier dispatches it into the factory
-exactly as a human's PATCH would.
+MCP and `POST /api/cards` create the same card. An agent moving a card to
+`ready` with a tier dispatches it into the factory exactly as a human's PATCH
+would.
 
 | Tool | Scope | Arguments | Notes |
 |---|---|---|---|
@@ -290,6 +290,50 @@ MCP writes are tenant-scoped from the `X-Tenant-Id` header exactly as REST
 writes are, so an MCP write lands in the same partition. The audit trail records
 `/mcp` as the endpoint, so you can always tell which surface a change arrived
 through.
+
+### Dispatch receipt
+
+> **As an MCP client**, I want the identities of the attempts my write started
+> or queued **so that** I can stop exactly those attempts.
+
+The reply's top-level `dispatch_receipt` lists those attempts in pipeline order
+(`plan`, `code`, `test`). Each item has five keys.
+
+| Key | Value |
+|---|---|
+| `stage` | `plan`, `code`, or `test` |
+| `run_id` | The attempt's identifier |
+| `revision` | The revision written by this call |
+| `repository_id` | The repository ID recorded on the attempt, or `null` |
+| `status` | `dispatched` or `queued` |
+
+`dispatch_receipt` is `null` when the call recorded no dispatch or queue entry.
+Examples include a backlog write, an already dispatched or completed stage,
+and a failed or superseded dispatch with nothing left queued by the call.
+A refusal includes `dispatch_receipt` only when the call queued stages and those
+attempts can still be shown to the caller. A failed or superseded dispatch may
+still have reached the upstream.
+
+To stop an attempt from `dispatch_receipt`, pass its `stage`, `run_id` and
+`repository_id` to `cfactory_stop_card_stage`, map `revision` to
+`expected_revision`, and supply the card's `card_key`. For example, this
+`tools/call` uses a queued code attempt with revision 1.
+
+```json
+{
+  "name": "cfactory_stop_card_stage",
+  "arguments": {
+    "card_key": "FCT-42",
+    "stage": "code",
+    "run_id": "340f89dc-751f-4804-9569-d927cafe5357",
+    "repository_id": null,
+    "expected_revision": 1
+  }
+}
+```
+
+A stale revision is refused with `revision_mismatch`. Read the attempt again
+with `cfactory_get_card_stage_run` before retrying with its current revision.
 
 ---
 

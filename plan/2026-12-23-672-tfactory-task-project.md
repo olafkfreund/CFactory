@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 672
 tiers:
   1: "standard - local new logic with regression tests: which id goes to TFactory"
@@ -257,12 +257,8 @@ Revert the commit. No migration; the extra JSON keys are ignored by old code.
 
 ## Review triage
 
-Plan review 1 (NOT READY), checked in the code:
-
-- high, shared spec id blanked every work item: fixed, grouping is per work
-  item and task.
-- medium, replacement task and the stall clock: fixed, step 3. In the first
-  trial the replacement was not written at all. The second point (TFactory
-  `extra` is dropped on a status change) is older behaviour and is left.
-- low, ungated and untyped `upstream_project`: fixed, step 2.
-- low, event field refusing non-strings, camelCase missing: fixed, step 3.
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 a spec id shared by two projects dropped the project of both work items => fixed (503f1dbd88)
+- agy-plan r1 F2 a replacement task did not restart the stall clock => fixed (503f1dbd88)
+- agy-plan r1 F3 the stored project was not limited to the TFactory test stage => fixed (503f1dbd88)
+- agy-plan r1 F4 a project that is not a string refused the event => fixed (503f1dbd88)

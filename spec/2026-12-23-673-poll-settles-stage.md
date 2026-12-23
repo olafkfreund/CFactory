@@ -9,7 +9,7 @@ intent: intent/2026-12-23-673-poll-settles-stage.md
 ## Design
 
 `card_intake.apply_polled(cards, items)` takes the adapter items of one listing.
-It reuses `_settle`, `_advance` and the card status write of `apply_status`.
+It reuses `_settle` and `_advance`.
 Only the poll loop calls it, through `card_ops.settle_polled`, which audits any
 dispatch as an event would and logs, never raises, a failure. It runs only with
 `CFACTORY_LIVE_PROGRESS` on (the gitops manifest sets it).
@@ -48,12 +48,17 @@ directory's mtime, so an age taken from it proves nothing.
 
 ### Which card and attempt
 
-Only a `dispatched` or `stopping` entry is matched. It is matched on the task id:
+Only a `dispatched` or `stopping` entry is settled. It is matched on the task id:
 a new entry field `listed_id` (from the intake answer's `task_id`,
 `session_id` or `spec_id`), else `upstream_id` or `ref` (also without its
 `af-` or `pf-` prefix), and for TFactory the card key, which is sent as
-`spec_id`. Nothing is settled when two listed rows or two in-flight entries
-claim the id, or when two tenants have the same card key on a TFactory stage.
+`spec_id`. Nothing is settled when two listed rows have the id, or when two
+stage records claim it. Every card with a dispatch record in every tenant is
+counted, whether its stage is in flight or not.
+
+A TFactory id repeats across TFactory projects. So a TFactory result also needs
+the entry's `upstream_project` (recorded since #672) to equal the row's project.
+Without a project on either side the poll does not settle it.
 
 ### Freshness
 
@@ -63,13 +68,34 @@ PFactory makes a new session id on every ingest, so the id is enough.
 
 ### Once only
 
+Every write by the poll checks the attempt again under the card's row lock: the
+same run id, still in flight. Nothing is written when nothing changed.
+
 `_settle` already runs under the card's row lock. `_advance` had no
 reservation, so two callers could both send the queued stage. It now claims the
 stage in one locked write (`claimed_at`) before sending.
 The poller also goes on only when its own `_settle` call changed that stage:
 if an event or a stop settled it meanwhile, the poll writes nothing more. The claim lapses after
 the stop relay grace (15 s, longer than the 10 s send timeout). It applies to
-the event path too.
+the event path too. A claim older than 5 s when the request is about to go out
+sends nothing: the same send window `stop_stage` uses. So the first request has
+ended before the claim can lapse.
+
+### The card status
+
+The poll lists one stage, so it cannot map a whole work item. `_settle` sets the
+status from all stage records, in the same locked write:
+
+| Stage records | Card status |
+|---|---|
+| any `stopping` or `stopped` | left as it is |
+| else any `dispatched` | `in_progress` |
+| else any `failed` | `blocked` |
+| else any `queued`, or only a plan is `done` | `in_progress` |
+| else | `done` |
+
+With a failed stage the poll does not call `_advance`: `_advance` would only
+write `blocked`, outside the lock.
 
 ### Stranded cards
 
@@ -81,8 +107,7 @@ queued, and a person presses `run`.
 
 #675 makes `_settle` record the verdict (`ended`) on a stage it moves from
 `stopping` to `stopped`, and releases a refused stop. A polled verdict goes
-through `_settle`, so the release restores it too. The trial for this change was
-built on top of #675's code and both sets of tests pass together.
+through `_settle`, so the release restores it too.
 
 ## Alternatives rejected
 
@@ -96,6 +121,10 @@ built on top of #675's code and both sets of tests pass together.
   already does the work where it is on.
 - Settle on first sight: can mark a build done, and dispatch its test, before
   AIFactory has decided that it failed.
+- Map the status with `card_status_for` on the one listed stage: it cannot see a
+  failed or running stage, and would mark such a card `done`.
+- Settle a TFactory entry without a project when the id looks unique: a task
+  from a deleted or unknown card can share it.
 - Age from the row's `updated_at` instead of a first sighting: see "The wait".
 - Compare times for PFactory: its list has only `created_at`, which is earlier
   than `dispatched_at` for the session the dispatch itself made.
@@ -111,9 +140,16 @@ built on top of #675's code and both sets of tests pass together.
   numbers when multi-tenant is on); tasks listed only under an extra org key,
   which polling does not read; an AIFactory row whose `updated_at` did not move
   after dispatch (it is the task directory's mtime).
-- A TFactory card key that another tenant used earlier, on a card with no
-  dispatch record here, is not detected. #672 adds the project to the row and
-  is the place to close that.
+- TFactory entries without `upstream_project` are never settled by the poll.
+  This includes every entry dispatched before #672.
+- The same TFactory project can hold a task with the same spec id that no card
+  here sent. The fresh time is then the only guard.
+- A person's `run` or stage action does not look at the claim. Pressed while a
+  claimed send is in flight, it can send the stage again, as two such actions
+  can today.
+- A claim that is too old sends nothing. After a polled result no later poll
+  retries it, so the stage stays `queued` until a person presses `run`.
+- The send window bounds a 10 s timeout that applies per network operation.
 - After a settle without dispatch, a late event for that card still dispatches
   the queued stage, as it does today.
 - The wait is a bound, not a proof. If AIFactory took more than 10 minutes to
@@ -134,8 +170,11 @@ built on top of #675's code and both sets of tests pass together.
   `settle_polled` and through the poll loop; the next stage is dispatched; a
   result settles only after the wait, and a changed listing restarts it.
 - Refresh settles nothing.
-- Guards: an id two attempts claim, a TFactory key in two tenants, the tenant
-  scope, an event landing during a poll, a broken card, a failing settle.
+- Guards: an id two attempts or two rows claim, a TFactory key in two tenants,
+  another or no TFactory project, the tenant scope, an event landing during a
+  poll, a broken card, a failing settle.
+- Writes: nothing is written for a stopped or newer attempt, or when nothing
+  changed. Each card status rule has a test. A stale claim sends nothing.
 - O2: a late event and a second poll add no upstream call; two `_advance`
   calls from one read send one stage.
 - O3: a result dated before the dispatch changes nothing; so do `stuck`,

@@ -10,9 +10,7 @@ from cfactory.card_intake import Stage
 from cfactory.models import WorkItem
 from test_card_poll_settle import (  # noqa: F401 — fixtures
     _af,
-    _listing,
     _no_grace,
-    _planned,
     _running,
     poll,
     upstream,

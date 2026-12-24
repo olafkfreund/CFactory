@@ -25,7 +25,8 @@ Checked against `origin/dev` after #661, #665 and #673.
 
 - **O1.** A completion event writes nothing to a card that no longer holds the
   event's correlation key, and starts no stage for it. A send already under way
-  when the card is re-keyed is still recorded, without restoring the old key.
+  when the card is re-keyed is still recorded, without restoring the old key. A
+  key set by hand during a card's first send is kept too.
 - **O2.** The MCP roll-up and anomaly tools run off the event loop.
 
 ## Affected users and systems
@@ -42,3 +43,5 @@ None. Decided by the manager on the owner's pre-approval of 2026-12-23:
 
 - Point 3 is dropped as already covered.
 - Only roll-ups and anomalies move to the thread pool, as the issue names them.
+- Writes that hit another tenant's card with the same `card_key` are not part of
+  this issue. They are a known limit, filed as CFactory#684.

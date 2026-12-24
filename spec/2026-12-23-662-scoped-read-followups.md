@@ -21,10 +21,14 @@ writes and all use it:
   `run` button and stage actions pass no key.
 - the final status write.
 
-**A re-key during the send.** The send cannot be taken back, so its run record
-and `in_progress` are still written. The dispatch write now sets the key only on
-a card that had none when it was claimed, so the new key stays. This also covers
-the `run` button, which shares the write.
+**A key set during a send.** The send cannot be taken back, so its run record
+and `in_progress` are still written. The write is in `_send`, which
+`dispatch_stage` and `dispatch_card` share. `update_stage_runs` sets
+`correlation_key` only when the row it has locked holds none. So a re-key of a
+keyed card stays, and so does a key set by hand during a card's first send.
+`_send` answers with the key the card holds after the write, and the audit
+record of the send takes it from that answer. A failed or superseded send
+answers with no key, as before.
 
 A card re-keyed after the settle keeps the settled run, which was true when it
 was written, and gets no status from the old key.
@@ -49,15 +53,36 @@ before, plus roll-ups and anomalies. Catalog reads already go there.
 
 - The check covers this card's key only. It does not re-judge another card that
   starts to claim the same key in the same moment.
+- Known limit, not part of this issue: a write can hit another tenant's card with
+  the same `card_key` (CFactory#684).
 - `card_intake.py` and `cards.py` are covered by the card lifecycle model, so
   its evidence goes stale and must be recorded again. No lifecycle rule changes.
 
 ## Verification
 
-- O1: `test_a_card_re_keyed_during_write_back_is_left_alone` (failed event, the
-  re-key before the settle and before the status writes),
-  `test_a_re_keyed_card_gets_no_next_stage` (passed event with a queued stage,
-  the re-key before the settle, the advance and the claim) and
-  `test_a_re_key_during_the_send_is_not_undone`.
+All in `tests/test_scoped_reads.py`.
+
+- Settle: `test_a_card_re_keyed_before_the_settle_is_left_alone`.
+- `_advance`'s `blocked` write:
+  `test_a_re_keyed_card_is_not_blocked_for_a_failed_stage`. It calls `_advance`
+  alone, so no later status write can hide the result.
+- Final status write: `test_a_re_keyed_card_gets_no_final_status`.
+- No next stage: `test_a_re_keyed_card_gets_no_next_stage` (queued stage behind
+  a running one) and `test_a_re_key_stops_a_sequence_with_nothing_to_settle`.
+- Send: `test_a_re_key_during_the_send_is_not_undone` (keyed card) and
+  `test_a_key_set_by_hand_during_a_first_send_is_kept` (card with no key). Both
+  check the answer and the audit record.
 - O2: `test_aggregate_tools_run_off_the_event_loop`: the computing function
   finds no running event loop.
+
+## Decisions
+
+Decided by the manager on the owner's pre-approval of 2026-12-23:
+
+- The send sets `correlation_key` only when the row has none, checked under the
+  row lock.
+- The answer and the audit record of a send use the key the card has after the
+  write.
+- `_advance`'s `blocked` write and the final status write each have their own
+  test.
+- CFactory#684 is a known limit, not part of this work.

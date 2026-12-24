@@ -65,6 +65,7 @@ None yet.
 ## Evidence
 
 - 1 red: `python -m pytest -o "pythonpath=apps/backend tests" -q tests/test_workitem_route_table.py` with the unfiltered store in routes_live_agents.py → 1 failed
+- 1 red: `python -m pytest -o "pythonpath=apps/backend tests" -q tests/test_workitem_route_table.py` with a new module that queries WorkItemRow → 1 failed
 - 1: `python -m pytest -o "pythonpath=apps/backend tests" -q tests/test_workitem_route_table.py` → 2 passed
 - O1: tests/test_workitem_route_table.py
 

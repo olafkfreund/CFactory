@@ -2,7 +2,8 @@
 
 Known limits: a new read inside a module listed in BUILDS_STORE (including a route in
 app.py that builds the store in its body), or through a helper there or in another
-module, is not seen. Dependencies given to include_router() are not walked either.
+module, is not seen, nor is SQL written as text. Dependencies given to include_router() and
+apps added with mount() are not walked either.
 The behaviour tests in test_visibility*.py cover the reads that exist today.
 """
 
@@ -10,6 +11,7 @@ import ast
 from pathlib import Path
 
 import cfactory
+from cfactory import config
 from cfactory.api_deps import copilot_dep, store_dep
 from cfactory.app import create_app
 from cfactory.copilot import get_copilot
@@ -56,20 +58,36 @@ def _routes(routes):
             yield from _routes(router.routes)
 
 
-def _builds_store(source: str) -> bool:
-    """Uses get_store or calls WorkItemStore(); comments and imports do not count."""
-    for node in ast.walk(ast.parse(source)):
-        if "get_store" in (getattr(node, "id", None), getattr(node, "attr", None)):
-            return True
-        if isinstance(node, ast.Call):
-            func = node.func
-            if "WorkItemStore" in (getattr(func, "id", None), getattr(func, "attr", None)):
-                return True
-    return False
+STORE_NAMES = {"get_store", "WorkItemStore", "WorkItemRow"}
 
 
-def test_only_listed_routes_read_the_unfiltered_store() -> None:
-    routes = list(_routes(create_app().routes))
+def _used_names(source: str) -> set[str]:
+    """Names the code uses at run time; comments, imports and type annotations do not count."""
+    tree = ast.parse(source)
+    typed = {
+        id(inner)
+        for node in ast.walk(tree)
+        for hint in (getattr(node, "annotation", None), getattr(node, "returns", None))
+        if hint is not None
+        for inner in ast.walk(hint)
+    }
+    return {
+        name
+        for node in ast.walk(tree)
+        if id(node) not in typed
+        for name in (getattr(node, "id", None), getattr(node, "attr", None))
+        if isinstance(name, str)
+    }
+
+
+def test_only_listed_routes_read_the_unfiltered_store(monkeypatch) -> None:
+    monkeypatch.setenv("CFACTORY_INVESTIGATIONS", "on")  # mounts its router too
+    config.reset_settings()
+    try:
+        routes = list(_routes(create_app().routes))
+    finally:
+        monkeypatch.undo()
+        config.reset_settings()
     assert "/api/workitems" in {r.path for r in routes}  # the walk sees the routers
     raw = {
         (method, r.path)
@@ -85,6 +103,6 @@ def test_no_other_module_builds_the_store() -> None:
     found = {
         p.relative_to(package).as_posix()
         for p in package.rglob("*.py")
-        if _builds_store(p.read_text())
+        if _used_names(p.read_text()) & STORE_NAMES
     }
-    assert found <= BUILDS_STORE
+    assert found == BUILDS_STORE

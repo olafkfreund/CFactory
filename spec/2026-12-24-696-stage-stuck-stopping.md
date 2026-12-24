@@ -24,7 +24,8 @@ the full run identity are those of the stop.
 | then confirmed (2xx) | `stopped` as today, no mark |
 | then 409 | refused `upstream_refused`, stays `stopping`, never marked |
 | then 404, service `tfactory` | `stopped`, marked |
-| then no answer (no connection, 502, 503, 504) or no task id, `tfactory`, 15 min after the first stop request | `stopped`, marked |
+| then no answer to a request that was attempted (status 0, 502, 503, 504), `tfactory`, 15 min after the first stop request | `stopped`, marked |
+| then nothing was sent (no task id, or the send window was over) | `stop_accepted`, never marked |
 | then anything else, also 401 or 500 | `stop_accepted`, `detail` says why no mark |
 | `dispatched` or `queued` | refused `not_stopping` |
 
@@ -32,16 +33,28 @@ Every other state and every identity mismatch answers as today.
 
 - The first stop request is stored as `stop_requested_at` in the entry (JSON). An
   entry written before this change falls back to its `stop_relay_at`.
+- A mark needs a stop that was really sent. Status 0 counts only when the request
+  was attempted: `execute_action` then returns `steps`. Its refusals before
+  sending have no `steps`.
 - A marked entry carries `marked_ended: true` and a `detail` naming the reason.
 - A terminal report that arrives after a mark is stored as `ended` (`_settle`);
   the status stays `stopped`. Without this the mark would lose the result. The
-  poll does not read stopped stages, so only the completion event does this.
+  poll does not read stopped stages, so only the completion event does this. The
+  write keeps `status: stopped`, or the stop-state guard of `_merge_run` drops it.
+  A later event writes nothing: `ended` and the revision stay.
 - Card status: a mark leaves `blocked`. Taking a result uses the same rule as a
   refused stop's release (`_release_stop`), now one shared function. A queued next
   stage does not start by itself; the person presses its button. Until then the
   card shows `in_progress`.
-- Audit: the mark adds `mark_card_stage_ended` (ok) in the same transaction as the
-  write. The relayed stop keeps its `stop_card_stage` entry, with `ok` false.
+- Audit: every write that sets `marked_ended` adds one `mark_card_stage_ended`
+  entry in the same transaction, with `ok` true and status code 0. This covers the
+  mark and taking `done` or `failed`, also on a stage that was never marked. A
+  relayed stop keeps its own `stop_card_stage` entry, with `ok` false after a
+  mark. Taking a result sends nothing and adds no `stop_card_stage` entry.
+- REST refuses a `mark_ended` that is not a boolean (422). MCP does not: its tools
+  do not check argument types against their schema, and other boolean arguments
+  are coerced (`bool()`, lax pydantic). Here only a real `true` marks. Anything
+  else is a normal stop, which never marks.
 - Lifecycle: two new transitions, both only on an explicit `mark_ended` request by
   a write-scope caller (REST or MCP, so an agent too): `stopping` to `stopped`
   without a factory answer that confirms it, and `stopped` to `done`/`failed` from
@@ -89,8 +102,9 @@ ingest of an ended workspace.
   to the stage if the person sends the test again first.
 - A `code` stage can still stay `stopping` while AIFactory is silent; a repeat stop
   or a report ends it. A `plan` stage (`upstream_stop_unsupported`) and a run with
-  no task id (`no_upstream_id`, `code`) are not helped by a repeat stop: only a
-  report ends them. Follow-up.
+  no task id (`no_upstream_id`, `code` or `test`) are not helped by a repeat stop
+  or by a mark: only a report ends them. They can stay `stopping` for good.
+  Follow-up to file.
 - `fix/tf1718-completion-order` (TFactory#1718) edits `store.py`, `models.py`,
   `routes_events.py` and `upstream_ws.py`. No source file overlaps. Both branches
   change `verify/ledger.tsv` and `verify/history.tsv`.
@@ -98,9 +112,11 @@ ingest of an ended workspace.
 ## Verification
 
 - O1: tests for 404, silence before and after 15 min, 401, 500, 409, confirmed
-  retry.
+  retry, no task id, send window over, status 0 with and without an attempt, and
+  an entry written before this change.
 - O2: tests for a late `completed` and `failed` then the mark, for a report after
   a mark, for the 15 s grace, and for a queued next stage.
 - O3: tests for a `code` run not marked, a stale `run_id`, a second test answered
   409.
-- O4: MCP test, audit assertions, board click-through test.
+- O4: MCP and REST boolean tests, audit rows for a mark and for a taken result,
+  board and backlog click-through tests.

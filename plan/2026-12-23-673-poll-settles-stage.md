@@ -335,6 +335,22 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_card_poll_settle.py tests/test_dispatch_receipt.py` on the old code → 75 failed, 45 passed
+- 1: `pytest tests/test_card_poll_settle.py` → 78 passed
+- 2 red: `pytest tests/test_dispatch_receipt.py` with the new expectation on the old code → failed
+- 2: `pytest -k "claim or stop or person"` → passed
+- 3 red: `pytest tests/test_card_poll_settle.py` on the old code → 74 failed, 4 passed
+- 3: `pytest -k test_a_polled_status_is_the_one_an_event_leaves` → passed
+- 4 red: `pytest -k test_the_poll_loop_settles` on the old code → failed
+- 4: the whole suite in four parts → 2321 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which also fails here on plain dev)
+- 5: docs/guides/planning-board.md
+- 6: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest -k test_a_polled_result_finishes_the_stage` → passed
+- O2: `pytest -k test_a_claim_checks_the_whole_sequence` → passed
+- O3: `pytest -k test_a_result_from_an_earlier_run_is_ignored` → passed
+- O4: `pytest -k test_an_attempt_from_before_the_deploy_settles_without_dispatching` → passed
+- O5: `pytest -k test_a_polled_status_is_the_one_an_event_leaves` → passed
+
 ## Review triage
 
 - agy-plan r1: 5 findings

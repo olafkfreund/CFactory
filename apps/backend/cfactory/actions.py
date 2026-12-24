@@ -76,6 +76,8 @@ STOP_TASK_ENDPOINT = "/api/tasks/{task_id}/stop"
 PF_SESSION_APPROVE = "/api/plan/sessions/{sid}/approve"
 PF_SESSION_REJECT = "/api/plan/sessions/{sid}/reject"
 PF_SESSION_PROCESS = "/api/plan/sessions/{sid}/process"
+PF_SESSION = "/api/plan/sessions/{sid}"
+PF_SESSION_DISCARD = "/api/plan/sessions/{sid}/discard"
 
 _PFACTORY = Service.PFACTORY.value
 

@@ -156,12 +156,9 @@ export function CardStageActions({
   onStage: (action: StageAction) => void;
   onStop?: ((stage: CardStage, markEnded?: boolean) => Promise<void>) | undefined;
 }) {
-  // Not `plan`: PFactory has no stop route, so a stop would only leave the stage `stopping`.
   const running = CARD_STAGES.find((s) => {
     const run = card.stage_runs[s];
-    return (
-      s !== "plan" && run?.run_id && (run.status === "dispatched" || run.status === "stopping")
-    );
+    return run?.run_id && (run.status === "dispatched" || run.status === "stopping");
   });
   // #696: a stop the factory has not confirmed, or a stopped run it reported ended.
   const unconfirmed = CARD_STAGES.find((s) => {
@@ -259,7 +256,9 @@ function StopControl({
     <>
       <span id={hint}>
         {!markEnded
-          ? "The stage may need to be run again."
+          ? stage === "plan"
+            ? "The PFactory session is discarded. Planning again starts a new one."
+            : "The stage may need to be run again."
           : ended
             ? `The factory reported this run as ${ended}. The stage takes that result.`
             : "The factory did not confirm the end; the run may still go on. Only confirm if you checked in the factory that it is over."}
@@ -585,6 +584,7 @@ export function CardBody({
             >
               {s} · {run.status}
               {run.status === "stopped" && run.marked_ended === true && " · marked ended, not confirmed"}
+              {run.reran === true && " · re-ran the earlier snapshot"}
             </span>
           );
         })}

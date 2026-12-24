@@ -1641,6 +1641,8 @@ export const StageRunSchema = z
     ended: z.string().nullable().optional(),
     // A person ended it (#696); no factory answer confirmed the stop.
     marked_ended: z.boolean().optional(),
+    // #700: TFactory's Recover re-ran an earlier task: that spec and source.
+    reran: z.boolean().optional(),
     run_id: z.string().optional(),
     revision: z.number().optional(),
     repository_id: z.number().nullable().optional(),

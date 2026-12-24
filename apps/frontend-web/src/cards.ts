@@ -110,7 +110,6 @@ const STOP_REASONS: Record<string, string> = {
   upstream_not_running: "the factory says it has no running task for this run",
   upstream_unconfirmed: "the factory did not confirm it",
   upstream_refused: "the factory refused and gave no reason",
-  upstream_stop_unsupported: "this factory cannot stop the stage",
   no_upstream_id: "no factory task id is recorded, so nothing was sent",
   run_not_found: "the run is no longer on the card",
   revision_mismatch: "the run changed since the board loaded it; check the card and try again",

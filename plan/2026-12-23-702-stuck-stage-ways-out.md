@@ -206,18 +206,21 @@ None yet.
 
 ## Evidence
 
-Trial on a copy of the branch, 2026-12-24. Step 5 was not run there.
-
-- `tests/test_card_stage_no_id.py`: 20 cases pass.
-- Old code with the new and changed tests (that file, `rerun`, `actions`):
-  17 fail, 161 pass. In the new file 14 fail; the 6 that pass guard what must
-  not change (`code` and `plan` never marked, lost answers).
-- Each guard removed alone on a copy made a test fail (15 removals).
-- Suite in 4 parts: 2574 pass, 1 skipped, 4 fail. All 4 are in
-  `tests/test_card_lifecycle_model.py`: the three `test_gate_*` until step 5,
-  and `test_run_refuses_cfactory_from_outside_the_snapshot` (no real history).
-- `ruff format --check` passes. `ruff check` reports no new finding in
-  `card_intake.py` or the new file.
+- 1 red: `pytest tests/test_card_stage_no_id.py tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` with the code of dev → 18 failed, 161 passed
+- 1: 821056f
+- 2 red: `pytest tests/test_card_stage_no_id.py tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` with the code of dev → 18 failed, 161 passed
+- 2: 821056f
+- 3 red: `pytest tests/test_card_stage_no_id.py tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` with the code of dev → 18 failed, 161 passed
+- 3: 821056f
+- 1: `pytest` over the whole of tests/ in four parts, before step 5 → 2575 passed, 1 skipped, 4 failed (three stale gates that step 5 clears; test_run_refuses_cfactory_from_outside_the_snapshot, which fails on dev on this machine too)
+- 4: docs/guides/planning-board.md
+- 4: apps/backend/cfactory/mcp.py
+- 5: acb5f6b
+- 5: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest tests/test_card_stage_no_id.py tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` → 179 passed
+- O2: `pytest tests/test_card_stage_no_id.py tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` → 179 passed
+- O3: `pytest tests/test_card_stage_no_id.py tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` → 179 passed
+- O4: `pytest tests/test_card_stage_no_id.py tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` → 179 passed
 
 ## Review triage
 

@@ -198,6 +198,14 @@ None yet.
 
 ## Evidence
 
+- 1 red: `npx vitest run src/cardStop.test.tsx` with the code of dev → 16 failed, 4 passed
+- 1: b380135063
+- 1: `npm test` → 353 passed
+- 1: `npm run typecheck`, `npm run build`, `npm run format:check` and `npm run lint` → all exit 0, 238 warnings
+- 2: docs/guides/planning-board.md
+- O1: `npx vitest run src/cardStop.test.tsx` → 20 passed
+- O2: `npx vitest run src/cardStop.test.tsx` → 20 passed
+
 ## Review triage
 
 - agy-plan r1: 4 findings

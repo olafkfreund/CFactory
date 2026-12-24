@@ -165,6 +165,19 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_event_attempt_order.py tests/test_card_intake.py tests/test_upstream_ws.py` with the code of dev → 10 failed, 58 passed
+- 1: 4f98517
+- 2 red: `pytest tests/test_event_attempt_order.py tests/test_card_intake.py tests/test_upstream_ws.py` with the code of dev → 10 failed, 58 passed
+- 2: 4f98517
+- 2: `pytest tests` without the lifecycle model file → 2438 passed, 1 skipped
+- 3: openapi.yaml
+- 3: docs/architecture.md
+- 4: e7118a5
+- 4: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest tests/test_event_attempt_order.py tests/test_card_intake.py tests/test_upstream_ws.py` → 68 passed
+- O2: `pytest tests/test_event_attempt_order.py tests/test_card_intake.py tests/test_upstream_ws.py` → 68 passed
+- O3: `pytest tests/test_event_attempt_order.py tests/test_card_intake.py tests/test_upstream_ws.py` → 68 passed
+
 ## Review triage
 
 - agy-plan r1: 5 findings

@@ -12,6 +12,7 @@ import type {
   CardStage,
   CardStatus,
   PendingIssueState,
+  StageRun,
 } from "./api";
 import {
   CARD_STAGE_ACTIONS,
@@ -153,13 +154,24 @@ export function CardStageActions({
   card: Card;
   busy: boolean;
   onStage: (action: StageAction) => void;
-  onStop?: ((stage: CardStage) => Promise<void>) | undefined;
+  onStop?: ((stage: CardStage, markEnded?: boolean) => Promise<void>) | undefined;
 }) {
   // Not `plan`: PFactory has no stop route, so a stop would only leave the stage `stopping`.
   const running = CARD_STAGES.find((s) => {
     const run = card.stage_runs[s];
     return (
       s !== "plan" && run?.run_id && (run.status === "dispatched" || run.status === "stopping")
+    );
+  });
+  // #696: a stop the factory has not confirmed, or a stopped run it reported ended.
+  const unconfirmed = CARD_STAGES.find((s) => {
+    const run = card.stage_runs[s];
+    return (
+      s !== "plan" &&
+      run?.run_id &&
+      // Only a test run can be marked without the factory's report.
+      ((s === "test" && run.status === "stopping") ||
+        (run.status === "stopped" && Boolean(run.ended)))
     );
   });
   return (
@@ -183,6 +195,17 @@ export function CardStageActions({
           </button>
         );
       })}
+      {onStop && unconfirmed && (
+        <StopControl
+          key={`ended-${String(card.stage_runs[unconfirmed]?.run_id)}`}
+          cardKey={card.card_key}
+          stage={unconfirmed}
+          ended={(card.stage_runs[unconfirmed] as StageRun | undefined)?.ended ?? ""}
+          busy={busy}
+          onStop={onStop}
+          markEnded
+        />
+      )}
       {onStop && running && (
         <StopControl
           key={String(card.stage_runs[running]?.run_id)}
@@ -202,11 +225,15 @@ function StopControl({
   stage,
   busy,
   onStop,
+  markEnded,
+  ended,
 }: {
   cardKey: string;
   stage: CardStage;
   busy: boolean;
-  onStop: (stage: CardStage) => Promise<void>;
+  markEnded?: boolean;
+  ended?: string;
+  onStop: (stage: CardStage, markEnded?: boolean) => Promise<void>;
 }) {
   const [confirming, setConfirming] = useState(false);
   const [sending, setSending] = useState(false);
@@ -217,18 +244,26 @@ function StopControl({
         className="card-btn card-btn--danger"
         type="button"
         disabled={busy || sending}
-        aria-label={`Stop ${stage} of ${cardKey}`}
+        aria-label={
+          markEnded ? `Mark ${stage} of ${cardKey} ended` : `Stop ${stage} of ${cardKey}`
+        }
         onClick={() => {
           setConfirming(true);
         }}
       >
-        Stop {stage}
+        {markEnded ? `Mark ${stage} ended` : `Stop ${stage}`}
       </button>
     );
   }
   return (
     <>
-      <span id={hint}>The stage may need to be run again.</span>
+      <span id={hint}>
+        {!markEnded
+          ? "The stage may need to be run again."
+          : ended
+            ? `The factory reported this run as ${ended}. The stage takes that result.`
+            : "The factory did not confirm the end; the run may still go on. Only confirm if you checked in the factory that it is over."}
+      </span>
       <button
         className="card-btn card-btn--danger"
         type="button"
@@ -237,12 +272,12 @@ function StopControl({
         onClick={() => {
           setConfirming(false);
           setSending(true);
-          void onStop(stage).finally(() => {
+          void onStop(stage, markEnded).finally(() => {
             setSending(false);
           });
         }}
       >
-        Confirm stop
+        {markEnded ? "Confirm ended" : "Confirm stop"}
       </button>
       <button
         className="card-btn"
@@ -421,7 +456,7 @@ export function CardBody({
   onConfirmIssueState?: ((pending: PendingIssueState) => Promise<void>) | undefined;
   onMutate: (patch: CardPatch) => void;
   onStage?: ((action: StageAction) => void) | undefined;
-  onStop?: ((stage: CardStage) => Promise<void>) | undefined;
+  onStop?: ((stage: CardStage, markEnded?: boolean) => Promise<void>) | undefined;
   onEdit?: (() => void) | undefined;
   onDelete?: (() => void) | undefined;
 }) {
@@ -549,6 +584,7 @@ export function CardBody({
               title={typeof run.detail === "string" && run.detail ? `${s}: ${run.status} (${run.detail})` : `${s}: ${run.status}`}
             >
               {s} · {run.status}
+              {run.status === "stopped" && run.marked_ended === true && " · marked ended, not confirmed"}
             </span>
           );
         })}

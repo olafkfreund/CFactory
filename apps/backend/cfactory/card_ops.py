@@ -140,6 +140,10 @@ def _checked_agent(agent: object) -> str | None:
     raise InvalidAgentError(INVALID_AGENT_MESSAGE)
 
 
+class InvalidMarkEndedError(Exception):
+    """``mark_ended`` was given and is not a boolean (#696)."""
+
+
 class UnknownStageError(Exception):
     """The caller named something that is not a plan/code/test stage."""
 
@@ -1039,6 +1043,7 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
     expected_revision: object,
     transport: httpx.BaseTransport | None = None,
     access: CardAccess = TENANT_ACCESS,
+    mark_ended: object = False,
 ) -> dict[str, object]:
     """Stop exactly one attempt of one stage, named by its full identity (#584).
 
@@ -1049,17 +1054,25 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
     confirmed, see ``reason``), and the call is audited. When the upstream itself
     refuses (409) the answer is ``refused`` / ``upstream_refused`` with its sentence
     in ``detail``: the stage is left as it was, and the call is audited.
+
+    ``mark_ended`` must be a real boolean, checked before anything is read or sent.
+    ``mark_ended`` (#696) marks a run a stop could not confirm as ended, audited as
+    ``mark_card_stage_ended``; see :func:`card_intake.stop_stage`.
     """
+    if type(mark_ended) is not bool:
+        raise InvalidMarkEndedError("mark_ended must be true or false")
     card, parsed = _stage_card(store, card_key, stage, access, "member")
     pending_audit_id: int | None = None
 
     def audit_reservation(session: Session, reserved: Card) -> None:
         nonlocal pending_audit_id
         entry = reserved.stage_runs[parsed.value]
-        stopped = entry["status"] == STOPPED
+        # #696: called again for the write of a person's mark, its own entry.
+        marked = bool(entry.get("marked_ended"))
+        stopped = marked or entry["status"] == STOPPED
         recorded = ctx.audit.record(
             actor=ctx.actor,
-            kind="stop_card_stage",
+            kind="mark_card_stage_ended" if marked else "stop_card_stage",
             correlation_key=reserved.correlation_key or card_key,
             target_service=str(entry.get("service") or _SELF),
             endpoint=f"{ctx.endpoint}/{card_key}",
@@ -1079,6 +1092,7 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
         repository_id=repository_id,
         transport=transport,
         on_reserve=audit_reservation,
+        mark_ended=mark_ended,
     )
     relay = result["relay"]
     if pending_audit_id is not None:
@@ -1086,7 +1100,9 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
             pending_audit_id,
             status_code=int(relay.get("status_code", 0)) if relay else 0,
             # #643: ok follows the outcome; the status code stays the upstream's answer.
-            ok=bool(relay and relay.get("ok")) or result["outcome"] == "stopped",
+            # #696: a person's mark is not the stop succeeding.
+            ok=bool(relay and relay.get("ok"))
+            or (result["outcome"] == "stopped" and not result["marked"]),
         )
     return {
         "repository_id": repository_id,
@@ -1096,7 +1112,8 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
         "revision": result["revision"],
         "outcome": result["outcome"],
         "reason": result["reason"],
-        # #675: only a refusal by the factory carries its sentence.
+        # #675: the factory's sentence on a refusal; #696: why there is no mark, or
+        # that a ``stopped`` answer is a person's mark.
         **({"detail": result["detail"]} if result.get("detail") else {}),
     }
 

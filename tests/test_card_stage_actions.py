@@ -1446,3 +1446,340 @@ def test_a_refusal_without_a_sentence_has_no_detail(client, cards, upstream, aud
     assert (answer["outcome"], answer["reason"]) == ("refused", "upstream_refused")
     assert "detail" not in answer
     assert audit.verify() == []
+
+
+# ── a person ends a stop the factory never confirmed (#696) ──────────────────
+
+
+def _test_dispatched(client, cards) -> tuple[str, dict]:
+    """A card whose test stage is dispatched, and that entry."""
+    key, _ = _coded(client, cards)
+    complete(client, "aifactory", "ev-code")
+    act(client, key, "test")
+    return key, _entry(cards, key, "test")
+
+
+def _unconfirmed(client, cards, upstream, code: int) -> str:
+    """A test stage left ``stopping`` by a stop answered ``code``, grace over."""
+    key, entry = _test_dispatched(client, cards)
+    upstream.fail_at(STOP_PATH, code)
+    assert stop(client, key, entry, "test")["outcome"] == "stop_accepted"
+    _relay_done(cards, key, "test")
+    return key
+
+
+def _age_first_stop(cards, key: str) -> None:
+    aged = {**_entry(cards, key, "test"), "stop_requested_at": "2020-01-01T00:00:00+00:00"}
+    cards.update(key, {"stage_runs": {**cards.get(key).stage_runs, "test": aged}})
+
+
+def mark(client, cards, key: str, stage: str = "test") -> dict:
+    return stop(client, key, _entry(cards, key, stage), stage, mark_ended=True)
+
+
+# ── the three points of the issue (current behaviour, kept without the mark) ──
+
+
+@pytest.mark.parametrize("code", [404, 503])
+def test_an_unconfirmed_stop_holds_the_stage_and_ignores_stuck(client, cards, upstream, code):
+    key = _unconfirmed(client, cards, upstream, code)
+
+    assert stop(client, key, _entry(cards, key, "test"), "test")["outcome"] == "stop_accepted"
+    assert act(client, key, "test").json()["detail"]["reason"] == "stage_stopping"
+    complete(client, "tfactory", "ev-stuck", status="stuck")
+    assert _entry(cards, key, "test")["status"] == "stopping"
+
+
+# ── the way out ──
+
+
+def test_after_a_404_a_person_marks_the_test_stopped(client, cards, audit, upstream):
+    key = _unconfirmed(client, cards, upstream, 404)
+
+    answer = mark(client, cards, key)
+
+    assert (answer["outcome"], answer["reason"]) == ("stopped", "upstream_not_running")
+    assert answer["detail"] == "marked ended, not confirmed"
+    entry = _entry(cards, key, "test")
+    assert entry["status"] == "stopped" and entry["marked_ended"] is True
+    assert "not confirmed by the factory" in entry["detail"]
+    assert upstream.paths.count(STOP_PATH) == 2, "the stop is sent again first"
+    (marked,) = (r for r in audit.list() if r.kind == "mark_card_stage_ended")
+    assert marked.ok
+    assert not any(r.ok for r in audit.list() if r.kind == "stop_card_stage")
+    assert audit.verify() == []
+
+
+def test_without_an_answer_the_mark_waits_and_then_applies(client, cards, upstream):
+    key = _unconfirmed(client, cards, upstream, 503)
+
+    early = mark(client, cards, key)
+    assert early["outcome"] == "stop_accepted" and "15 minutes" in early["detail"]
+    assert _entry(cards, key, "test")["status"] == "stopping"
+
+    _relay_done(cards, key, "test")
+    _age_first_stop(cards, key)
+    assert mark(client, cards, key)["outcome"] == "stopped"
+
+
+def test_a_stop_stored_before_the_change_counts_from_its_relay(client, cards, upstream):
+    key = _unconfirmed(client, cards, upstream, 503)
+    old = {k: v for k, v in _entry(cards, key, "test").items() if k != "stop_requested_at"}
+    old["stop_relay_at"] = "2020-01-01T00:00:00+00:00"
+    cards.update(key, {"stage_runs": {**cards.get(key).stage_runs, "test": old}})
+
+    assert mark(client, cards, key)["outcome"] == "stopped"
+
+
+def test_a_run_the_factory_refuses_to_stop_is_never_marked(client, cards, upstream):
+    key = _unconfirmed(client, cards, upstream, 503)
+    upstream.overrides[STOP_PATH] = (409, {"detail": "a verify job runs"})
+    _age_first_stop(cards, key)
+
+    answer = mark(client, cards, key)
+
+    assert (answer["outcome"], answer["detail"]) == ("refused", "a verify job runs")
+    assert _entry(cards, key, "test")["status"] == "stopping"
+
+
+def test_a_reachable_live_run_is_stopped_not_marked(client, cards, upstream):
+    key = _unconfirmed(client, cards, upstream, 503)
+    del upstream.overrides[STOP_PATH]
+
+    assert mark(client, cards, key)["outcome"] == "stopped"
+    assert "marked_ended" not in _entry(cards, key, "test")
+
+
+def test_a_run_with_no_task_id_is_never_marked(client, cards):
+    """No stop can be sent, so there is no unanswered one to count (#696)."""
+    key, entry = _test_dispatched(client, cards)
+    bare = {k: v for k, v in entry.items() if k != "upstream_id"}
+    cards.update(key, {"stage_runs": {**cards.get(key).stage_runs, "test": bare}})
+    stop(client, key, bare, "test")
+    _relay_done(cards, key, "test")
+    _age_first_stop(cards, key)
+
+    answer = mark(client, cards, key)
+
+    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "no_upstream_id")
+    assert "no stop was sent" in answer["detail"]
+    assert _entry(cards, key, "test")["status"] == "stopping"
+
+
+def test_a_stop_that_was_not_sent_is_never_marked(client, cards, upstream, monkeypatch):
+    key = _unconfirmed(client, cards, upstream, 503)
+    _age_first_stop(cards, key)
+    sent = upstream.paths.count(STOP_PATH)
+    monkeypatch.setattr(card_intake, "_send_window_over", lambda _stamp: True)
+
+    answer = mark(client, cards, key)
+
+    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "upstream_unconfirmed")
+    assert upstream.paths.count(STOP_PATH) == sent
+    assert _entry(cards, key, "test")["status"] == "stopping"
+
+
+@pytest.mark.parametrize(
+    ("relay", "result"),
+    [
+        ({"status_code": 0, "ok": False, "steps": []}, "stopped"),  # attempted, silent
+        ({"status_code": 0, "ok": False}, "stop_accepted"),  # refused before sending
+    ],
+)
+def test_status_0_counts_only_for_an_attempted_request(  # noqa: PLR0913
+    client, cards, upstream, monkeypatch, relay, result
+):
+    key = _unconfirmed(client, cards, upstream, 503)
+    _age_first_stop(cards, key)
+    monkeypatch.setattr(card_intake, "execute_action", lambda *_a, **_k: relay)
+
+    assert mark(client, cards, key)["outcome"] == result
+
+
+def test_a_code_run_is_not_marked_without_the_factory(client, cards, upstream):
+    key, entry = _coded(client, cards)
+    upstream.fail_at(STOP_PATH)
+    stop(client, key, entry)
+    _relay_done(cards, key)
+
+    answer = mark(client, cards, key, "code")
+
+    assert answer["outcome"] == "stop_accepted" and "only a test run" in answer["detail"]
+    assert _entry(cards, key)["status"] == "stopping"
+
+
+@pytest.mark.parametrize(("said", "result"), [("completed", "done"), ("failed", "failed")])
+def test_a_late_done_counts_as_stopped_until_a_person_takes_it(  # noqa: PLR0913
+    client, cards, audit, upstream, said, result
+):
+    key = _unconfirmed(client, cards, upstream, 404)
+    complete(client, "tfactory", "ev-late", status=said)
+    entry = _entry(cards, key, "test")
+    assert (entry["status"], entry["ended"]) == ("stopped", said)
+    assert cards.get(key).status == "blocked"
+    sent = upstream.paths.count(STOP_PATH)
+
+    assert stop(client, key, entry, "test")["reason"] == "already_terminal", "no flag, no take"
+    assert mark(client, cards, key)["outcome"] == "ended"
+
+    assert _entry(cards, key, "test")["status"] == result
+    assert cards.get(key).status == ("done" if result == "done" else "blocked")
+    assert upstream.paths.count(STOP_PATH) == sent, "nothing to stop"
+    (stopped, taken) = sorted(audit.list(), key=lambda r: r.id)[-2:]
+    assert (stopped.kind, stopped.ok) == ("stop_card_stage", False)
+    assert (taken.kind, taken.ok, taken.status_code) == ("mark_card_stage_ended", True, 0)
+    assert audit.verify() == []
+
+
+def test_a_report_after_a_mark_is_kept_for_a_person_to_take(client, cards, upstream):
+    key = _unconfirmed(client, cards, upstream, 404)
+    mark(client, cards, key)
+
+    complete(client, "tfactory", "ev-after-mark")
+
+    entry = _entry(cards, key, "test")
+    assert (entry["status"], entry["ended"]) == ("stopped", "completed")
+    assert cards.get(key).status == "blocked"
+    complete(client, "tfactory", "ev-again", status="failed")
+    again = _entry(cards, key, "test")
+    assert (again["ended"], again["revision"]) == ("completed", entry["revision"])
+    _relay_done(cards, key, "test")
+    assert mark(client, cards, key)["outcome"] == "ended"
+    assert _entry(cards, key, "test")["status"] == "done"
+
+
+def test_a_result_is_not_taken_while_the_stop_may_be_on_its_way(client, cards, upstream):
+    key, entry = _test_dispatched(client, cards)
+    upstream.fail_at(STOP_PATH, 404)
+    stop(client, key, entry, "test")
+    complete(client, "tfactory", "ev-quick")
+
+    assert mark(client, cards, key)["reason"] == "stop_in_progress"
+    assert _entry(cards, key, "test")["status"] == "stopped"
+
+
+@pytest.mark.parametrize("code", [401, 500])
+def test_an_error_answer_is_never_marked(client, cards, upstream, code):
+    """The factory answered, and did not say the run ended: waiting changes nothing."""
+    key = _unconfirmed(client, cards, upstream, code)
+    _age_first_stop(cards, key)
+
+    assert mark(client, cards, key)["outcome"] == "stop_accepted"
+    assert _entry(cards, key, "test")["status"] == "stopping"
+
+
+def test_taking_a_result_starts_no_queued_stage_but_run_does(client, cards, upstream):
+    key = _card(client)["card_key"]
+    act(client, key, "run")
+    complete(client, "pfactory", "ev-plan")
+    upstream.fail_at(STOP_PATH, 503)
+    stop(client, key, _entry(cards, key))
+    complete(client, "aifactory", "ev-code-late")
+    _relay_done(cards, key)
+
+    assert mark(client, cards, key, "code")["outcome"] == "ended"
+
+    assert _entry(cards, key, "test")["status"] == "queued"
+    assert cards.get(key).status == "in_progress"
+    act(client, key, "test")
+    assert _entry(cards, key, "test")["status"] == "dispatched"
+
+
+@pytest.mark.parametrize("sent", ["true", 1])
+def test_rest_refuses_a_mark_that_is_not_a_boolean(client, cards, upstream, sent):
+    key = _unconfirmed(client, cards, upstream, 404)
+    entry = _entry(cards, key, "test")
+    body = {
+        "stage": "test",
+        "run_id": entry["run_id"],
+        "expected_revision": entry["revision"],
+        "repository_id": None,
+        "mark_ended": sent,
+    }
+
+    assert client.post(f"/api/cards/{key}/actions/stop", json=body).status_code == 422
+    assert _entry(cards, key, "test")["status"] == "stopping"
+
+
+def test_the_mark_needs_a_stop_first_and_the_exact_run(client, cards, upstream):
+    key, entry = _test_dispatched(client, cards)
+
+    assert mark(client, cards, key)["reason"] == "not_stopping"
+    stale = stop(client, key, entry, "test", mark_ended=True, run_id="other")
+    assert stale["reason"] == "run_not_found"
+    assert STOP_PATH not in upstream.paths
+
+
+def test_an_alive_marked_run_does_not_get_a_second_beside_it(client, cards, upstream):
+    """TFactory answers 409 while the old workspace is alive: the attempt fails."""
+    key = _unconfirmed(client, cards, upstream, 404)
+    mark(client, cards, key)
+    _relay_done(cards, key, "test")
+    upstream.fail_at(TEST_DOOR, 409)
+
+    act(client, key, "test")
+
+    assert _entry(cards, key, "test")["status"] == "failed"
+
+
+def test_mcp_marks_with_the_same_rule(client, cards, upstream):
+    key = _unconfirmed(client, cards, upstream, 404)
+    entry = _entry(cards, key, "test")
+
+    answer = call_mcp(
+        client,
+        "cfactory_stop_card_stage",
+        {
+            "card_key": key,
+            "stage": "test",
+            "run_id": entry["run_id"],
+            "expected_revision": entry["revision"],
+            "repository_id": None,
+            "mark_ended": True,
+        },
+    )
+
+    assert (answer["outcome"], answer["detail"]) == ("stopped", "marked ended, not confirmed")
+
+
+@pytest.mark.parametrize("sent", ["true", 1, None])
+def test_mcp_refuses_a_mark_that_is_not_a_boolean(client, cards, upstream, sent):
+    key, entry = _test_dispatched(client, cards)
+    arguments = {"card_key": key, **_identity(entry, "test"), "mark_ended": sent}
+
+    answer = call_mcp(client, "cfactory_stop_card_stage", arguments)
+
+    assert answer["reason"] == "invalid_mark_ended"
+    assert STOP_PATH not in upstream.paths, "nothing is stopped"
+    assert _entry(cards, key, "test") == entry
+
+
+def test_a_confirmed_stop_does_not_answer_as_marked(client, cards, upstream):
+    key, entry = _test_dispatched(client, cards)
+
+    answer = stop(client, key, entry, "test", mark_ended=False)
+
+    assert answer["outcome"] == "stopped" and "detail" not in answer
+    assert upstream.paths.count(STOP_PATH) == 1
+
+
+@pytest.mark.parametrize("first", [503, 409], ids=["retry_refused", "first_stop_refused"])
+def test_a_refused_stop_restarts_the_15_minutes(client, cards, upstream, first):
+    key, entry = _test_dispatched(client, cards)
+    upstream.fail_at(STOP_PATH, first)
+    stop(client, key, entry, "test")
+    _relay_done(cards, key, "test")
+    if first != 409:
+        _age_first_stop(cards, key)
+        upstream.fail_at(STOP_PATH, 409)
+        assert mark(client, cards, key)["outcome"] == "refused"
+        _relay_done(cards, key, "test")
+    assert _entry(cards, key, "test")["stop_requested_at"] is None, "the 409 cleared it"
+    upstream.fail_at(STOP_PATH, 503)
+    if first == 409:
+        stop(client, key, _entry(cards, key, "test"), "test")
+        _relay_done(cards, key, "test")
+
+    answer = mark(client, cards, key)
+
+    assert answer["outcome"] == "stop_accepted" and "15 minutes" in answer["detail"]

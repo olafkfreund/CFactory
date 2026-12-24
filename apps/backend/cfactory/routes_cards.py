@@ -27,7 +27,7 @@ from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, StrictInt, StrictStr
+from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 
 from . import card_ops
 from .access import CardAccess, authorized_cards_store, card_access_dep
@@ -500,6 +500,7 @@ class StopStageBody(BaseModel):
     stage: str
     run_id: StrictStr
     expected_revision: StrictInt
+    mark_ended: StrictBool = False  # #696: a person says the run is over
 
 
 @router.post("/api/cards/{card_key}/actions/plan")
@@ -571,6 +572,11 @@ def stop_card_stage(
     `upstream_refused` (the factory answered 409): the stage is left as it was and
     `detail` carries the factory's sentence. Otherwise `outcome` is `stopped`, or
     `stop_accepted` when the upstream has not confirmed the stop (see `reason`).
+
+    `mark_ended: true` (#696) is a person saying the run is over. The stop is sent
+    first; a test run is then marked `stopped` after a 404, or when it got no answer
+    15 minutes after the first stop. A stopped run whose end the factory reported
+    takes that result (`outcome: "ended"`).
     """
     return _run_identity_call(
         card_key,
@@ -582,6 +588,7 @@ def stop_card_stage(
             stage=body.stage,
             run_id=body.run_id,
             expected_revision=body.expected_revision,
+            mark_ended=body.mark_ended,
             transport=deps.transport,
             access=deps.access,
         ),

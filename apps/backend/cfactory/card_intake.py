@@ -133,6 +133,11 @@ _STOP_RELAY_SEND_WINDOW_S = 5
 # that is a confirmed stop. TFactory also answers 404 while its ingest planner is
 # still running, so there it proves nothing and the entry stays ``stopping``.
 _NOT_RUNNING_MEANS_STOPPED = {Service.AIFACTORY.value}
+# #696: without a report from the factory, a person may only mark a TFactory run
+# ended: TFactory refuses a second ingest while the first is alive, so no two runs
+# of one stage can result. After a 404 at once, after silence only this long after
+# the first stop request.
+_MARK_ENDED_AFTER_S = 15 * 60
 
 
 @dataclass(frozen=True)
@@ -1245,7 +1250,11 @@ def find_run(
 
 
 def _reserve_stop(  # noqa: PLR0911 — one return per row of the reserve table
-    entry: dict[str, Any], run_id: object, expected_revision: object, repository_id: object
+    entry: dict[str, Any],
+    run_id: object,
+    expected_revision: object,
+    repository_id: object,
+    mark_ended: bool = False,
 ) -> tuple[str, dict[str, Any] | None]:
     """The reserve table: ``(verdict, fields to merge)``. ``fields`` is None for a
     refusal, where the verdict is the reason code; otherwise the verdict is
@@ -1258,9 +1267,19 @@ def _reserve_stop(  # noqa: PLR0911 — one return per row of the reserve table
     if type(expected_revision) is not int or entry.get("revision") != expected_revision:
         return "revision_mismatch", None
     status = entry.get("status")
+    now = datetime.now(UTC)
+    ended = entry.get("ended")
+    if mark_ended and status == STOPPED and ended:
+        # #696: the factory reported how this run ended; take that result. Not
+        # while a relay may be on its way (:func:`_stop_in_flight`).
+        if not _relay_due(entry, now):
+            return "stop_in_progress", None
+        result = FAILED if is_failure_or_stuck(ended) else DONE
+        return "ended", {"status": result, "detail": ended, "marked_ended": True}
     if status in (DONE, FAILED, STOPPED):
         return "already_terminal", None
-    now = datetime.now(UTC)
+    if mark_ended and status != STOPPING:
+        return "not_stopping", None  # stop it first
     if _sending(entry):
         return "stop_in_progress", None  # its send may be in flight (#673)
     if status == QUEUED:
@@ -1269,7 +1288,34 @@ def _reserve_stop(  # noqa: PLR0911 — one return per row of the reserve table
         return "stop_in_progress", None
     if status not in (DISPATCHED, STOPPING):
         return "not_stoppable", None
-    return "relay", {"status": STOPPING, "stop_relay_at": now.isoformat()}
+    # Only an entry from before #696 lacks the key; a 409 sets it to None.
+    first = entry.get("stop_requested_at", entry.get("stop_relay_at"))
+    return "relay", {
+        "status": STOPPING,
+        "stop_relay_at": now.isoformat(),
+        "stop_requested_at": first if status == STOPPING and first else now.isoformat(),
+    }
+
+
+def _mark_blocker(
+    entry: dict[str, Any], reason: str | None, relay: dict[str, Any] | None
+) -> str | None:
+    """Why a person may not mark this unconfirmed run ended, or None (#696)."""
+    if entry.get("service") != Service.TFACTORY.value:
+        return "only a test run can be marked ended without the factory's report"
+    if relay is None:  # no task id, or the send window was over
+        return "no stop was sent to the factory, so the run cannot be marked ended"
+    if reason == "upstream_not_running":
+        return None
+    # No answer is a gateway error, or status 0 of a request that was attempted
+    # (``steps``); 401 or 500 is an answer, and no end.
+    if relay.get("status_code") not in (0, 502, 503, 504) or "steps" not in relay:
+        return "the factory's answer does not allow a mark"
+    first = datetime.fromisoformat(entry["stop_requested_at"])  # the reservation set it
+    if (datetime.now(UTC) - first).total_seconds() >= _MARK_ENDED_AFTER_S:
+        return None
+    minutes = _MARK_ENDED_AFTER_S // 60
+    return f"the run can be marked ended {minutes} minutes after the first stop request"
 
 
 def _relay_stop(
@@ -1316,8 +1362,14 @@ def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport 
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
     on_reserve: Callable[[Session, Card], None] | None = None,
+    mark_ended: bool = False,
 ) -> dict[str, Any]:
     """Stop exactly one attempt of ``stage``.
+
+    ``mark_ended`` (#696) is a person saying the run is over: the stop is still sent
+    first, and only when it is not confirmed is the stage written ``stopped``
+    (see :func:`_mark_blocker`). A stopped run whose end the factory reported takes
+    that result (outcome ``ended``).
 
     The stop is reserved in one locked write BEFORE any upstream request, so two
     callers cannot both relay it and a caller holding an old revision stops
@@ -1332,9 +1384,14 @@ def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport 
     def reserve(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
         nonlocal verdict, before
         entry = before = _entry(runs, stage.value)
-        verdict = _reserve_stop(entry, run_id, expected_revision, repository_id)
+        verdict = _reserve_stop(entry, run_id, expected_revision, repository_id, mark_ended)
         if verdict[1] is None:
             return None
+        if verdict[0] == "ended":
+            # Written past :func:`_merge_run`, like :func:`_release_stop`.
+            revision = int(entry.get("revision") or 0) + 1
+            runs[stage.value] = {**entry, **verdict[1], "revision": revision}
+            return runs, _fields_after_stop(runs, verdict[1]["status"])
         runs[stage.value] = _merge_run(entry, verdict[1])
         return runs, ({"status": "blocked"} if verdict[0] == "stopped" else {})
 
@@ -1359,6 +1416,11 @@ def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport 
         )
         if stopped:
             _confirm_stop(store, card, stage, entry, reason)
+        elif mark_ended and reason != "upstream_refused":
+            detail = _mark_blocker(entry, reason, relay)
+            if detail is None:
+                note = f"marked ended by a person; not confirmed by the factory: {reason}"
+                _confirm_stop(store, card, stage, entry, note, on_reserve, marked_ended=True)
         elif reason == "upstream_refused":
             body = relay.get("body") if relay else None
             said = body.get("detail") if isinstance(body, dict) else None
@@ -1371,20 +1433,31 @@ def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport 
     if found is not None:
         entry, _ = found
     outcome = "refused" if reason == "upstream_refused" else "stop_accepted"
+    if verdict[0] == "ended":
+        outcome = "ended"
     if entry.get("status") == STOPPED:  # another call may have confirmed it (#675)
-        outcome, detail = "stopped", None
+        outcome = "stopped"
+        # #696: a person's mark must not read as a confirmed stop.
+        detail = "marked ended, not confirmed" if entry.get("marked_ended") else None
     return {
         "outcome": outcome,
         "reason": reason,
         "detail": detail,
+        "marked": bool(entry.get("marked_ended")),
         "revision": entry.get("revision"),
         "service": entry.get("service"),
         "relay": relay,
     }
 
 
-def _confirm_stop(
-    store: CardStore, card: Card, stage: Stage, reserved: dict[str, Any], detail: str | None
+def _confirm_stop(  # noqa: PLR0913 — the two extra values are one mark (#696)
+    store: CardStore,
+    card: Card,
+    stage: Stage,
+    reserved: dict[str, Any],
+    detail: str | None,
+    on_update: Callable[[Session, Card], None] | None = None,
+    **extra: Any,
 ) -> None:
     """Write ``stopped`` for the reserved attempt in ONE locked call, re-checking
     that it is still that attempt and still ``stopping`` (a completion event may
@@ -1394,10 +1467,22 @@ def _confirm_stop(
         entry = _entry(runs, stage.value)
         if entry.get("run_id") != reserved.get("run_id") or entry.get("status") != STOPPING:
             return None
-        runs[stage.value] = _merge_run(entry, {"status": STOPPED, "detail": detail})
+        runs[stage.value] = _merge_run(entry, {"status": STOPPED, "detail": detail, **extra})
         return runs, {"status": "blocked"}
 
-    store.update_stage_runs(card.card_key, confirm)
+    store.update_stage_runs(card.card_key, confirm, on_update=on_update)
+
+
+def _fields_after_stop(runs: dict[str, Any], status: str) -> dict[str, Any]:
+    """The card status once one stage leaves a stop state as ``done``/``failed``."""
+    if status == FAILED:
+        return {"status": "blocked"}
+    if status != DONE or any(_entry(runs, s.value).get("status") in _STOP_STATES for s in SEQUENCE):
+        return {}  # with another stage stopping or stopped the card stays ``blocked``
+    if _holds_refused(runs):
+        return {"status": "blocked"}
+    owed = any(_entry(runs, s.value).get("status") in _PENDING for s in SEQUENCE)
+    return {"status": "in_progress" if owed else "done"}
 
 
 def _release_stop(
@@ -1410,20 +1495,24 @@ def _release_stop(
     """Take back a reservation the upstream refused (#675).
 
     Only when this call moved the attempt out of ``dispatched``: a retry of a stop
-    already ``stopping`` stays so, as an earlier relay may have been accepted. A
+    already ``stopping`` stays so, as an earlier relay may have been accepted; only
+    its first-request time is cleared (#696). A
     completion event that arrived meanwhile wrote ``stopped``; the attempt then
     takes the ``done``/``failed`` the work item reported. Written past
     :func:`_merge_run`, whose guard drops any move out of a stop state.
     """
-    if before.get("status") != DISPATCHED:
-        return
 
     def release(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
         entry = _entry(runs, stage.value)
         mine = ("run_id", "stop_relay_at")
         if any(entry.get(k) != reserved.get(k) for k in mine):
             return None
-        ended, fields = entry.get("ended"), {}
+        ended = entry.get("ended")
+        # #696: a refusal says the run is alive, so the 15 minutes start again.
+        clock = {"stop_requested_at": None}
+        if before.get("status") != DISPATCHED:
+            runs[stage.value] = {**entry, **clock}
+            return runs, {}
         if entry.get("status") == STOPPING:
             update = {"status": DISPATCHED, "detail": before.get("detail")}
         elif entry.get("status") == STOPPED and ended:
@@ -1431,18 +1520,13 @@ def _release_stop(
             update = {"status": status, "detail": ended}
         else:
             return None  # another call's confirmed stop stands
-        runs[stage.value] = {**entry, **update, "revision": int(entry.get("revision") or 0) + 1}
-        if update["status"] == FAILED:
-            fields = {"status": "blocked"}
-        elif update["status"] == DONE and not any(
-            _entry(runs, s.value).get("status") in _STOP_STATES for s in SEQUENCE
-        ):
-            # With another stage stopping or stopped the card stays ``blocked``.
-            owed = any(_entry(runs, s.value).get("status") in _PENDING for s in SEQUENCE)
-            fields = {"status": "in_progress" if owed else "done"}
-            if _holds_refused(runs):
-                fields = {"status": "blocked"}
-        return runs, fields
+        runs[stage.value] = {
+            **entry,
+            **update,
+            **clock,
+            "revision": int(entry.get("revision") or 0) + 1,
+        }
+        return runs, _fields_after_stop(runs, str(update["status"]))
 
     store.update_stage_runs(card.card_key, release)
 
@@ -1521,7 +1605,9 @@ def _settle(  # noqa: PLR0913 — independent write options
             if entry.get("run_id") != seen.get(stage.value, {}).get("run_id"):
                 continue
             update = None
-            if entry.get("status") == STOPPING:
+            # #696: a marked run may report after all: keep it for a person to take.
+            unheard = entry.get("marked_ended") and not entry.get("ended")
+            if entry.get("status") == STOPPING or (entry.get("status") == STOPPED and unheard):
                 # A stop in progress ends only when the upstream really ended (done
                 # or failed); ``stuck`` is not an end, so it stays ``stopping``.
                 if is_terminal(status):

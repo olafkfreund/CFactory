@@ -117,6 +117,8 @@ Not part of this issue: writes that hit another tenant's card with the same
      `tests/test_investigation_store.py` and
      `tests/test_notes_publication_store.py`. In `tests/test_visibility.py`
      `test_migration_up_and_down`, downgrade to `4a9f3e6b21c8`, not `-1`.
+     The migration's `downgrade()` drops the index and the column
+     (`batch_alter_table`); a test checks that both are gone after it.
    - `api_deps.py:94`: `audit_dep` takes `X-Tenant-Id` and returns
      `get_audit_store().scoped(resolve_tenant(...))`. New
      `deployment_admin_dep`: the resolved tenant is `DEFAULT_TENANT`.

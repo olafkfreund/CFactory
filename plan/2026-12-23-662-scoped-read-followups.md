@@ -178,3 +178,4 @@ Revert the merge. No data or schema change.
 - agy-plan r1 F3 Two O1 rows in the Done when table => fixed (735a640a95)
 - agy-plan r1 F4 After a re-key during a send the answer and the audit record name the old key => fixed (735a640a95)
 - agy-plan r2: 0 findings
+- agy-diff r1: 0 findings

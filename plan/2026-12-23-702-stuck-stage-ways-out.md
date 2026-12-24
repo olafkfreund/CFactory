@@ -5,7 +5,7 @@ spec: spec/2026-12-23-702-stuck-stage-ways-out.md
 tiers:
   1: "heavy - concurrency: a new path that discards an upstream session"
   2: "heavy - concurrency: a stop state ends without any factory answer"
-  3: "standard - new text on a refused stop and a refused re-run"
+  3: "heavy - concurrency: which stopped run is re-run, and advice to delete a task"
   4: "light - docstring, tool description and one guide section"
   5: "light - reruns the recorded model, no code"
 reviewers:
@@ -55,18 +55,22 @@ In `apps/backend/cfactory/card_intake.py`:
    was skipped because its window was over is still never marked.
 3. **What to do, no id.** A stop answered `no_upstream_id` carries a `detail`
    per service (`_NO_ID_HELP`). The board already shows `detail`.
-4. **What to do, Recover refused.** When Recover answers 409, or 2xx without a
-   restart, the failed stage's detail adds: open task `<project>:<id>` in
-   TFactory; if it is not running, read its report, delete the task and press
-   Test again. Deleting frees the id, so the next ingest is a new run (read in
-   TFactory `dev`, `delete_task`, not run). Any other failure adds nothing: a
-   run may exist.
-5. **What to do, 409 and nothing to recover.** A stopped or marked test with no
-   task id, or no TFactory project, cannot be recovered. When TFactory answers
-   409 and there is such an attempt, the detail adds: if TFactory still has task
-   `<card key>`, open it; if it is not running, read its report, delete it and
-   press Test again. Other 409s add nothing. `_stopped_test` also stops at a
-   marked attempt with no id, so an older run is never re-run past a newer one.
+4. **What to do, test refused.** The test ingest answered 409 and either no
+   Recover was possible, or Recover answered 409, or 200 without a restart. The
+   failed stage's detail then ends with one sentence, the same in every case:
+
+   > If TFactory already has a task for this card, open it there; only if it is not
+   > running and its report is no longer needed, delete it and press Test again.
+
+   It claims no task exists. So it is right after a repository change, a changed
+   card text, a rebuild, and for a card whose test CFactory never sent.
+   TFactory's own reason stays beside it: Recover's when Recover was sent, else
+   the ingest's. Status 0, 5xx or any other lost answer adds nothing: a run may
+   exist. Deleting frees the id, so the next ingest is a new run (read in
+   TFactory `dev`, `delete_task`, not run). Decided by the manager on the owner's pre-approval of 2026-12-23.
+5. **No older re-run.** `_stopped_test` stops at the newest dispatched attempt
+   with no `upstream_id`, marked or not. It never re-runs an older run past it.
+   No other history walk is added. Decided by the manager on the owner's pre-approval of 2026-12-23.
 
 ### Why a mark without a task id is safe enough
 
@@ -82,8 +86,10 @@ A late report is stored as `ended` and a person takes it, as today.
   could be sent, after 15 minutes.
 - `plan`: `stopping` or `dispatched` to `stopped` (confirmed discard) is now
   also reachable for attempts from before #673.
-- No new status. The model `model-cfactory-card-lifecycle` covers no stops; it
-  is rerun for the changed source, not extended.
+- No new status. `model-cfactory-card-lifecycle` has the transitions
+  `dispatch`, `reports running`, `succeeds`, `fails`, `is stuck` and `wait`.
+  This change alters none of them; stop, mark and Recover are not modelled. The
+  model is rerun for the changed source, not extended.
 
 ## Not changed
 
@@ -91,17 +97,11 @@ A late report is stored as `ended` and a person takes it, as today.
   mark could let a second build run beside it.
 - A plan with no id at all (no `session_id` in PFactory's answer): the card
   stays `stopping`; the person makes a new card.
-- **Discard race.** PFactory's `POST /{session_id}/discard` would need an
-  `expected_status` in `DiscardBody` and answer 409 when the session has
-  another one. File on PFactory.
-- **Plan events.** Making them arrive needs either a card lookup by the plan
-  attempt's session id, or a different card key, which code and test share.
-  Neither is small. The poll settles the stage about 10 minutes after PFactory's
-  list first shows the result.
-- **Points 3 and 4 of #702 stay open.** CFactory shows no message for the discard
-  race (it cannot see that it happened); the guide says what to check. The PR
-  says `Part of #702`, not `Closes`, until two follow-ups exist: PFactory
-  `expected_status` on discard, and a plan event key that reaches the card.
+- **Discard race** (point 3 of #702). Moved to PFactory#1271: PFactory's
+  discard needs an expected status. The guide says what to check.
+- **Plan events** (point 4 of #702). Moved to CFactory#704. The poll settles the
+  stage about 10 minutes after PFactory's list first shows the result.
+- So the PR says `Closes #702`. Decided by the manager on the owner's pre-approval of 2026-12-23.
 
 ## Done when
 
@@ -109,8 +109,8 @@ A late report is stored as `ended` and a person takes it, as today.
 |---|---|---|
 | O1 a plan from before #673 is stopped | `test_a_plan_sent_before_673_is_discarded_by_its_ref`, `test_a_plan_sent_before_the_fix` | pre-merge |
 | O2 a test run with no id can be marked after the wait | `test_a_test_run_with_no_id_is_marked_only_after_the_wait`, `test_a_run_with_no_task_id_is_marked_after_the_wait` | pre-merge |
-| O3 the answer says what to do | `test_a_run_with_no_id_says_what_to_do`, `test_a_refused_recover_says_what_to_do`, `test_a_409_after_an_unnamed_run_says_what_to_do` | pre-merge |
-| O4 no new mark for code or plan, no delete advice after a lost answer | `test_a_code_run_with_no_id_is_never_marked`, `test_a_recover_without_an_answer_does_not_advise_deleting`, `test_an_older_test_is_not_recovered_past_an_unnamed_marked_one` | pre-merge |
+| O3 the answer says what to do | `test_a_run_with_no_id_says_what_to_do`, `test_a_refused_recover_says_what_to_do`, `test_a_409_for_a_run_never_sent_says_what_to_do`, `test_a_409_after_the_card_text_changed_says_what_to_do`, `test_a_409_after_an_unnamed_run_says_what_to_do`, `test_a_test_is_not_re_run_on_the_source_from_before_a_rebuild` | pre-merge |
+| O4 no mark for code or plan, no delete advice after a lost answer, no older re-run | `test_a_code_or_plan_run_with_no_id_is_never_marked`, `test_a_lost_answer_does_not_advise_deleting`, `test_an_older_test_is_not_recovered_past_an_unnamed_one` | pre-merge |
 
 ## Steps
 
@@ -124,6 +124,8 @@ and no xdist.
    "never named" case becomes "only ref" and both cases now stop (it asserted
    the old behaviour). Add the `ref` test to the new
    `tests/test_card_stage_no_id.py`.
+   red: `pytest tests/test_card_stage_no_id.py tests/test_card_stage_rerun.py -k
+   "before_673 or before_the_fix"` fails before the code change.
    Verify: both files pass.
    Deps: none
    Traps: `_discard_plan` must keep its GET before the discard.
@@ -133,9 +135,13 @@ and no xdist.
    for every case. In `tests/test_card_stage_actions.py`,
    `test_a_run_with_no_task_id_is_never_marked` becomes
    `..._is_marked_after_the_wait` (it asserted the #696 rule this replaces).
-   Add the early and late mark test and the `code` test to the new file. The
-   `code` test ages the first stop, so only the service check can refuse it.
+   Add the early and late mark test to the new file, and one test with a `code`
+   and a `plan` case that are never marked. It ages the first stop, so only the
+   service check can refuse.
    The new file starts with `# ruff: noqa: F811`, as `test_card_stage_agent.py`.
+   red: `pytest tests/test_card_stage_no_id.py tests/test_card_stage_actions.py
+   -k "marked_only_after_the_wait or is_marked_after_the_wait"` fails before
+   the code change.
    Verify: the three test files pass;
    `test_a_stop_that_was_not_sent_is_never_marked` is unchanged and passes.
    Deps: none
@@ -143,16 +149,27 @@ and no xdist.
    Skills: none
 3. `card_intake.py`: add `_NO_ID_HELP` (one sentence per service) above
    `_relay_stop` (:1496). In `stop_stage`, after the relay branches (:1658):
-   `if reason == "no_upstream_id": detail = detail or _NO_ID_HELP.get(service)`.
-   Add `_by_hand(result, earlier)` after `_rerun_refusal` (:810): empty unless
-   `status_code` is 200 or 409; `_send_again` appends it to `_rerun_refusal`.
-   Add `_unnamed_by_hand(card, entry)` before `_send_again`; `_send_again`
-   returns it when `_stopped_test` finds nothing. `_stopped_test` returns None
-   at a marked attempt with no `upstream_id`. Add the message tests to the new
-   file.
-   Verify: `tests/test_card_stage_no_id.py` passes (12 cases).
+   `if reason == "no_upstream_id": detail = detail or
+   _NO_ID_HELP.get(str(entry.get("service")))`.
+   Above `_send_again`, add the constant `_TEST_BY_HAND` (". " plus the sentence
+   of design 4, without the final dot) and `_tfactory_said(refused)`: it returns
+   ` (TFactory: <detail[:500]>)` when the body is an object with a text
+   `detail`, else nothing. In `_send_again`:
+   - `earlier is None`: `_tfactory_said(refused) + _TEST_BY_HAND`.
+   - rebuilt since: the existing reason `+ _TEST_BY_HAND`.
+   - Recover not ok: `_rerun_refusal(result)`, plus `_TEST_BY_HAND` only when
+     `status_code` is 200 or 409.
+
+   In `_stopped_test`, at an attempt with no `upstream_id`, return None when it
+   has `dispatched_at`; else go on. Add the message and older-run tests to the
+   new file, and one assert to the rebuild test in `test_card_stage_rerun.py`.
+   red: `pytest tests/test_card_stage_no_id.py tests/test_card_stage_rerun.py -k
+   "what_to_do or unnamed or before_a_rebuild"` fails before the code change.
+   Verify: `tests/test_card_stage_no_id.py` passes (20 cases) and
+   `tests/test_card_stage_rerun.py` passes.
    Deps: 1, 2
-   Traps: a status 0 or 5xx Recover must add no advice.
+   Traps: status 0, 5xx and a lost ingest answer add no advice. No walk through
+   history that only picks the advice.
    Skills: none
 4. `mcp.py:526` (`cfactory_stop_card_stage` description) and
    `routes_cards.py:578` (stop docstring): a mark also applies when there is no
@@ -188,5 +205,18 @@ Revert the commit. No stored data changes shape. A stage already marked stays
 None yet.
 
 ## Evidence
+
+Trial on a copy of the branch, 2026-12-24. Step 5 was not run there.
+
+- `tests/test_card_stage_no_id.py`: 20 cases pass.
+- Old code with the new and changed tests (that file, `rerun`, `actions`):
+  17 fail, 161 pass. In the new file 14 fail; the 6 that pass guard what must
+  not change (`code` and `plan` never marked, lost answers).
+- Each guard removed alone on a copy made a test fail (15 removals).
+- Suite in 4 parts: 2574 pass, 1 skipped, 4 fail. All 4 are in
+  `tests/test_card_lifecycle_model.py`: the three `test_gate_*` until step 5,
+  and `test_run_refuses_cfactory_from_outside_the_snapshot` (no real history).
+- `ruff format --check` passes. `ruff check` reports no new finding in
+  `card_intake.py` or the new file.
 
 ## Review triage

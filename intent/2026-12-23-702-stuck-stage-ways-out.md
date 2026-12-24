@@ -28,8 +28,11 @@ Checked on `dev` at 7e606c1 with fakes and SQLite, not against running services.
 
 - **O1.** A `plan` stage sent before #673, whose session id is only in `ref`, can be stopped and planned again.
 - **O2.** A `test` run with no task id can be marked ended by a person, 15 minutes after the first stop request, with the existing warning. It never reads as confirmed.
-- **O3.** A stop of a run CFactory has no id for, a test TFactory will not re-run, and a 409 after a stopped or marked run CFactory cannot name, answer with what the person has to do.
-- **O4.** No new path marks a `code` or `plan` run, and no message advises deleting a task after an answer that was lost.
+- **O3.** A stop of a run CFactory has no id for, and a test TFactory refuses
+  with nothing re-run, answer with what the person has to do.
+- **O4.** No new path marks a `code` or `plan` run. No message advises deleting
+  a task after a lost answer. No message claims a task exists when CFactory
+  does not know it. An older test is never re-run past a newer one.
 
 ## Affected users and systems
 
@@ -50,7 +53,8 @@ None. Settled, each Decided by the manager on the owner's pre-approval of 2026-1
 - A `test` run with no task id may be marked after the 15 minute wait. This
   replaces #696's "a mark needs a stop that was really sent" for this one case.
 - A `code` run and a plan with no id at all are refused with instructions.
-- The plan discard race is not closed here. PFactory would have to offer an
-  expected status on discard.
-- The event key is not changed here. It is documented.
-- So the discard race and the event key stay open on #702. The PR does not close it.
+- After a test ingest answers 409 and nothing is re-run, the stage detail adds
+  one conditional sentence, the same in every case. Decided by the manager on the owner's pre-approval of 2026-12-23.
+- Points 3 and 4 of #702 moved to their own issues: the discard race to
+  PFactory#1271, the plan events to CFactory#704. The PR says `Closes #702`.
+  Decided by the manager on the owner's pre-approval of 2026-12-23.

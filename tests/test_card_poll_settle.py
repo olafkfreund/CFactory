@@ -793,7 +793,8 @@ def test_a_stale_run_does_not_requeue_a_claimed_stage(client, cards, upstream):
 
 def test_a_deleted_card_still_claims_its_ids(cards, poll):
     keys = [_dispatched(cards), _dispatched(cards)]
-    assert cards.delete(keys[1])
+    deleted = cards.delete(keys[1])
+    assert deleted
 
     poll(_af("done"))
 
@@ -802,7 +803,8 @@ def test_a_deleted_card_still_claims_its_ids(cards, poll):
 
 def test_a_deleted_card_is_not_settled(cards, poll, monkeypatch):
     key = _dispatched(cards)
-    assert cards.delete(key)
+    deleted = cards.delete(key)
+    assert deleted
     writes = []
     monkeypatch.setattr(cards, "update_stage_runs", lambda *args, **_kw: writes.append(args))
     monkeypatch.setattr(cards, "scoped", lambda _tenant: cards)

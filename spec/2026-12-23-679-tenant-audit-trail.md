@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 679
 intent: intent/2026-12-23-679-tenant-audit-trail.md
 ---

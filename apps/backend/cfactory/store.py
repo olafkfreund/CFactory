@@ -248,13 +248,18 @@ def _card_input(item: WorkItem) -> tuple[list[str | None], list[CompletionEvent]
     return [getattr(item, service.value).status for service in Service], item.timeline
 
 
-def _entry(event: CompletionEvent) -> dict:
+def _event_time(event: CompletionEvent) -> datetime:
+    """``updated_at``, which the model fills in for every event."""
+    return event.updated_at or _now()
+
+
+def _entry(event: CompletionEvent) -> dict[str, Any]:
     """``event`` as stored in the timeline, marked if its time is only arrival time."""
     entry = event.model_dump(mode="json")
     return {**entry, _UNTIMED: True} if event.untimed else entry
 
 
-def _is_older_attempt(timeline: list | None, event: CompletionEvent) -> bool:
+def _is_older_attempt(timeline: list[dict[str, Any]] | None, event: CompletionEvent) -> bool:
     """True if a newer TFactory result for this task is already recorded (TFactory#1718).
 
     A rerun reuses the task id and its envelope has no attempt number, so the
@@ -276,7 +281,7 @@ def _is_older_attempt(timeline: list | None, event: CompletionEvent) -> bool:
             and not _is_worker_event(past)
             and (past.service, past.task_id, past.project_id)
             == (event.service, event.task_id, event.project_id)
-            and event.updated_at < past.updated_at <= latest
+            and _event_time(event) < _event_time(past) <= latest
         ):
             return True
     return False
@@ -647,7 +652,7 @@ class WorkItemStore:
                         at = next(
                             i
                             for i, entry in enumerate(entries)
-                            if CompletionEvent(**entry).updated_at > event.updated_at
+                            if _event_time(CompletionEvent(**entry)) > _event_time(event)
                         )
                         entries.insert(at, event.model_dump(mode="json"))
                         row.timeline = entries

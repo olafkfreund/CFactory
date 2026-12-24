@@ -30,7 +30,7 @@ upstream socket with no org binding and the issue poll hold an unscoped card
 store. `CardStore.get`, `update` and `update_stage_runs` then match `card_key`
 alone and hit the first tenant's row.
 
-This work goes on top of CF#679 (branch `fix/679-audit-tenant`, HEAD 8a69f44),
+This work goes on top of CF#679 (merged as 332366e; tried on its HEAD 8a69f44),
 which merges first. Line numbers are at that commit. #679 already puts the
 card's tenant on the audit entry in `_advance`; keep it. Rebase this branch onto
 dev after #679 has merged.
@@ -44,6 +44,8 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 
 - Scope the store once, where the card has been found. No new tenant arguments.
 - Name a card by `(tenant_id, card_key)` when claimants are compared.
+- An event also finds its card by the run's own ids (`upstream_id`, `listed_id`),
+  because `ref` can be the shared correlation key.
 - An event with no tenant that cannot be tied to one tenant's card writes
   nothing. The existing warning `no card settled for shared correlation key` is
   the record.
@@ -62,7 +64,7 @@ recovery of card stages.
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 Only the sending tenant's card is written and advanced | `T`: `test_an_event_settles_only_the_card_that_sent_it`, `test_the_next_stage_is_sent_from_the_cards_tenant`, `test_another_tenants_events_settle_nothing`, `test_a_polled_result_settles_only_the_card_that_sent_it` | pre-merge |
+| O1 Only the sending tenant's card is written and advanced | `T`: `test_an_event_settles_only_the_card_that_sent_it`, `test_an_event_finds_its_card_by_the_runs_own_id`, `test_the_next_stage_is_sent_from_the_cards_tenant`, `test_another_tenants_events_settle_nothing`, `test_a_polled_result_settles_only_the_card_that_sent_it` | pre-merge |
 | O2 No guess | `T`: `test_an_event_both_tenants_sent_is_not_guessed` | pre-merge |
 | O3 The issue poll stays in `default` | `T`: `test_the_issue_poll_writes_only_its_own_tenants_cards` | pre-merge |
 | O4 Flag off unchanged | existing `tests/test_card_stage_actions.py`, `tests/test_card_poll_settle.py`, `tests/test_issue_poll.py`, `tests/test_correlation_key_scope.py` | pre-merge |
@@ -86,6 +88,9 @@ recovery of card stages.
        """What names one card: card keys repeat across tenants (#684)."""
        return card.tenant_id, card.card_key
    ```
+
+   `card_scope.py`, `matches` in `matches_event`: instead of `ref` alone,
+   `any(attempt.get(k) in refs for k in ("ref", "upstream_id", "listed_id"))`.
 
    `card_scope.py`, `other_claimants` (99): the filter becomes
    `if card_id(other) != card_id(card)`.
@@ -167,8 +172,8 @@ recovery of card stages.
 ## Tests
 
 `tests/test_card_tenant_writes.py`, two tenants that each hold `FCT-1` on one
-key. Trial result: on 8a69f44 six of seven fail (the polled guard passes); with
-the change all seven pass. Full suite with the change and without the evidence of
+key: seven functions, nine cases. The polled guard passes on the old code too, as
+`apply_polled` is already scoped; the others fail there. Full suite with the change and without the evidence of
 step 2: only the four tests of `tests/test_card_lifecycle_model.py` named in step
 2 fail.
 

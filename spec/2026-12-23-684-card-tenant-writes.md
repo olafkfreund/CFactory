@@ -8,7 +8,7 @@ intent: intent/2026-12-23-684-card-tenant-writes.md
 
 ## Design
 
-Four small changes. Decided by the manager on the owner's pre-approval of
+Five small changes. Decided by the manager on the owner's pre-approval of
 2026-12-23.
 
 1. `card_intake.apply_status`: after the card is found and its view of the item
@@ -22,6 +22,10 @@ Four small changes. Decided by the manager on the owner's pre-approval of
 4. `issue_import.poll_once` scopes its store to `store.tenant`. The card it finds
    by issue reference may be another tenant's, so scoping to the found card would
    be wrong here: the poll is the `default` tenant's.
+5. `card_scope.matches_event` also compares the run's own ids, `upstream_id` and
+   `listed_id`, not only `ref`. When the intake answers with the correlation key,
+   `ref` is that shared key, and an event that names the run would be tied to no
+   card and dropped.
 
 Already right: `apply_polled` (scoped since #673), `_deliver_issue_state`, every
 request path (REST and MCP stores are scoped with the flag on), investigation
@@ -33,6 +37,9 @@ stages. No comment or issue write-back follows from an event.
 - A `tenant` argument on `_settle`, `_advance` and the others: easy to forget.
 - Refusing every write by `card_key` on an unscoped store inside `CardStore`:
   much wider, and every single-tenant path uses an unscoped store.
+- Counting the poll's claims by project as well: two tenants with the same
+  TFactory id in different projects get no polled result today. That is a missing
+  result, not a write to the wrong card, and their events still settle them.
 - Giving the unbound socket the work item's tenant: a new key defaults to
   `default`, so it is not proof of who sent the run.
 

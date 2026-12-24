@@ -658,8 +658,11 @@ def _write_runs(
                 applied_names.clear()
             return None
         fields = dict(card_fields)
-        if fields.get("status") != "blocked" and any(
-            isinstance(run, dict) and run.get("status") in _STOP_STATES for run in runs.values()
+        if fields.get("status") != "blocked" and (
+            any(
+                isinstance(run, dict) and run.get("status") in _STOP_STATES for run in runs.values()
+            )
+            or _holds_refused(runs)
         ):
             fields.pop("status", None)
         return runs, fields

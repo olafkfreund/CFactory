@@ -75,8 +75,10 @@ def test_a_refused_test_stage_blocks_on_a_poll(client, cards, upstream, poll):
 def test_a_refused_earlier_stage_keeps_the_card_blocked(client, cards, upstream, stage):
     key = _card(client, tier="hard")["card_key"]
     if stage == "plan":
+        act(client, key, "plan")
+        complete(client, "pfactory", "ev-plan", status="failed")
         _refuse(upstream)
-        act(client, key, "run")
+        act(client, key, "plan")
         complete(client, "pfactory", "ev-late")
     else:
         act(client, key, "run")
@@ -85,6 +87,18 @@ def test_a_refused_earlier_stage_keeps_the_card_blocked(client, cards, upstream,
         complete(client, "pfactory", "ev-plan-again")
 
     assert _state(cards, key, stage) == ("failed", "blocked")
+
+
+def test_running_an_earlier_stage_by_hand_keeps_the_card_blocked(client, cards, upstream):
+    key = _card(client, tier="low")["card_key"]
+    _refuse(upstream)
+    act(client, key, "code")
+    _accept(upstream)
+
+    act(client, key, "plan")
+
+    assert _entry(cards, key, "plan")["status"] == "dispatched"
+    assert _state(cards, key, "code") == ("failed", "blocked")
 
 
 def test_sending_the_refused_stage_again_unblocks_the_card(client, cards, upstream):

@@ -13,7 +13,6 @@ from cfactory.config import Settings
 from test_card_poll_settle import (  # noqa: F401 — fixtures
     TF_PROJECT,
     _dispatched,
-    _later,
     _no_grace,
     _status,
 )

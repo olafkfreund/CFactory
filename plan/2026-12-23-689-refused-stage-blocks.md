@@ -275,3 +275,14 @@ rewritten on its own.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 8 findings
+- agy-plan r1 F1 [blocker] high plan/2026-12-23-689-refused-stage-blocks.md:94-109 (with apps/backend/cfactory/card_intake.py:1520-1542, 926-933): => fixed (7bca7756c6)
+- agy-plan r1 F2 [blocker] high plan/2026-12-23-689-refused-stage-blocks.md:49-51, 94-109 (with apps/backend/cfactory/card_intake.py:854-882, 1673-1696 and apps/backend/cfactory/card_scope.py:57-77 => fixed (7bca7756c6)
+- agy-plan r1 F3 [blocker] high plan/2026-12-23-689-refused-stage-blocks.md:94-109 (with apps/backend/cfactory/models.py:341-345 and apps/backend/cfactory/upstream_ws.py:86-90): => fixed (7bca7756c6)
+- agy-plan r1 F4 medium plan/2026-12-23-689-refused-stage-blocks.md:105-108 (with apps/backend/cfactory/card_intake.py:1303, 1844-1878 and apps/frontend-web/src/CardParts.tsx:460): => fixed (7bca7756c6)
+- agy-plan r1 F5 medium plan/2026-12-23-689-refused-stage-blocks.md:134-138 (with apps/backend/cfactory/card_intake.py:1727-1748): => fixed (7bca7756c6)
+- agy-plan r1 F6 medium plan/2026-12-23-689-refused-stage-blocks.md:114-131 (with apps/backend/cfactory/card_intake.py:1645-1667): => fixed (7bca7756c6)
+- agy-plan r1 F7 low plan/2026-12-23-689-refused-stage-blocks.md:152 (with apps/backend/cfactory/card_intake.py:1443-1450): => fixed (7bca7756c6)
+- agy-plan r1 F8 low plan/2026-12-23-689-refused-stage-blocks.md:45-48, 82-87, 140-150, 187-191: => fixed (7bca7756c6)
+- agy-plan r2: 0 findings

@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
+from math import inf
 from threading import Lock
 from time import monotonic
 from types import MappingProxyType
@@ -49,6 +50,8 @@ class _GrantResponse(BaseModel):
 class Grants:
     org_admin: bool
     roles: Mapping[str, Role]
+    # ``monotonic()`` after which this read may no longer authorise anything (#665).
+    expires: float = inf
 
 
 class _GrantsAdapter(BaseHTTPAdapter):
@@ -70,7 +73,6 @@ class _GrantsAdapter(BaseHTTPAdapter):
 @dataclass(frozen=True)
 class _CacheEntry:
     binding: tuple[str, str, SecretStr]
-    expires: float
     grants: Grants
 
 
@@ -95,24 +97,30 @@ def fetch_grants(
     cache_key = (tenant, email)
     with _cache_lock:
         entry = _cache.get(cache_key)
-        if entry is not None and entry.binding == cache_binding and monotonic() < entry.expires:
+        if (
+            entry is not None
+            and entry.binding == cache_binding
+            and monotonic() < entry.grants.expires
+        ):
             _cache.move_to_end(cache_key)
             return entry.grants
         _cache.pop(cache_key, None)
 
+    # The limit counts from before the request: the answer is no newer than that.
+    started = monotonic()
     try:
         adapter = _GrantsAdapter(
             url, token=key.get_secret_value(), timeout=5.0, transport=transport
         )
         try:
-            grants = adapter.fetch(org_id, email)
+            grants = replace(adapter.fetch(org_id, email), expires=started + _TTL)
         finally:
             adapter.close()
     except Exception:  # noqa: BLE001 — transport and response details can contain the credential
         logger.warning("AIFactory grants lookup failed")
     else:
         with _cache_lock:
-            _cache[cache_key] = _CacheEntry(cache_binding, monotonic() + _TTL, grants)
+            _cache[cache_key] = _CacheEntry(cache_binding, grants)
             _cache.move_to_end(cache_key)
             if len(_cache) > _MAX_ENTRIES:
                 _cache.popitem(last=False)

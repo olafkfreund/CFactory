@@ -45,7 +45,7 @@ WS_POLICY = 1008  # the viewer's token ran out
 # Injectable so tests can supply a fake upstream instead of a real socket.
 ConnectFn = Callable[..., Any]
 # "May this viewer still watch?" (#636), asked before each frame.
-Permitted = Callable[[], Awaitable[bool]]
+Permitted = Callable[[], Awaitable[float | None]]
 
 
 def resolve_task(adapter: AIFactoryAdapter, correlation_key: str) -> AdapterItem | None:
@@ -104,6 +104,17 @@ def _expired(expires: float | None) -> bool:
     return expires is not None and time.time() >= expires
 
 
+async def _still_permitted(permitted: Permitted) -> bool:
+    """Whether a frame may go now; an answer that ran out on the way back is asked once more."""
+    for _ in range(2):
+        limit = await permitted()
+        if limit is None:
+            return False
+        if time.monotonic() < limit:
+            return True
+    return False
+
+
 async def _pump_upstream_to_cockpit(
     cockpit: WebSocket, upstream: Any, permitted: Permitted | None, expires: float | None
 ) -> None:
@@ -111,7 +122,7 @@ async def _pump_upstream_to_cockpit(
     async for raw in upstream:
         if is_control_frame(raw):
             continue
-        if permitted is not None and not await permitted():
+        if permitted is not None and not await _still_permitted(permitted):
             await _close(cockpit, WS_NO_AGENT, "no live agent for key")
             return
         if _expired(expires):  # checked last: the check above can take a while
@@ -139,7 +150,7 @@ async def proxy_agent_console(  # noqa: PLR0913 — flat params for the one prox
     settings: Settings,
     *,
     connect: ConnectFn = websockets.connect,
-    allowed: Callable[[str, str | None], bool] | None = None,
+    allowed: Callable[[str, str | None], float | None] | None = None,
     expires: float | None = None,
 ) -> None:
     """Accept the cockpit socket and bridge it to the upstream rmux console.
@@ -160,10 +171,10 @@ async def proxy_agent_console(  # noqa: PLR0913 — flat params for the one prox
     permitted: Permitted | None = None
     if allowed is not None and item is not None:
 
-        async def permitted() -> bool:
+        async def permitted() -> float | None:
             return await run_in_threadpool(allowed, item.task_id, item.repo)
 
-    if item is None or (permitted is not None and not await permitted()):
+    if item is None or (permitted is not None and not await _still_permitted(permitted)):
         await _close(cockpit, WS_NO_AGENT, "no live agent for key")
         return
     if _expired(expires):

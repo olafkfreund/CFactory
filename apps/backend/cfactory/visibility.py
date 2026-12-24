@@ -187,7 +187,7 @@ class Viewer:
 
     async def filter_batch(
         self, viewers: list[Viewer], message: dict[str, Any], progress: LiveProgress | None
-    ) -> list[dict[str, Any] | None]:
+    ) -> list[tuple[dict[str, Any], float] | None]:
         """:func:`filter_for`, reached from the hub without it importing this module."""
         return await filter_for(viewers, message, progress)
 
@@ -315,8 +315,9 @@ def _render_all(
 
 async def filter_for(
     viewers: list[Viewer], message: dict[str, Any], progress: LiveProgress | None = None
-) -> list[dict[str, Any] | None]:
-    """What each of ``viewers`` gets for ``message``; None is nothing."""
+) -> list[tuple[dict[str, Any], float] | None]:
+    """What each of ``viewers`` gets for ``message``, with the ``monotonic()`` after
+    which it may no longer be sent; None is nothing."""
     people = {v.key: v for v in viewers if not v.expired}
     accesses = await asyncio.gather(*(run_in_threadpool(_access, v) for v in people.values()))
     rendered = await run_in_threadpool(
@@ -325,7 +326,11 @@ async def filter_for(
         message,
         progress,
     )
-    return [None if v.expired else rendered.get(v.key) for v in viewers]
+    limits = {key: a.expires for key, a in zip(people, accesses, strict=True) if a is not None}
+    payloads = [None if v.expired else rendered.get(v.key) for v in viewers]
+    return [
+        None if p is None else (p, limits[v.key]) for v, p in zip(viewers, payloads, strict=True)
+    ]
 
 
 class ConsoleGate:
@@ -348,24 +353,28 @@ class ConsoleGate:
             return {}, {}
         return reports, repo_table(viewer.cards.scoped(tenant), viewer.settings)
 
-    def allowed(self, spec_id: str, repo: str | None = None) -> bool:
-        """``repo`` is what the upstream reports for the task now."""
+    def allowed(self, spec_id: str, repo: str | None = None) -> float | None:
+        """The ``monotonic()`` before which a frame may be sent, or None.
+        ``repo`` is what the upstream reports for the task now."""
         viewer = self._viewer
         try:
-            access = access_for(viewer.settings, viewer.identity, viewer.transport)
-            if not access.restricted:
-                return True
-            now = time.monotonic()
-            if now >= self._fresh_until:
-                self._item = self._load()
-                self._fresh_until = now + _ITEM_TTL_SECONDS
-                # A slow lookup can outlast a role: ask again (cached, so cheap).
+            # A decision that outlived a limit while being made is made once more.
+            for _ in range(2):
                 access = access_for(viewer.settings, viewer.identity, viewer.transport)
-            reports, table = self._item
-            writer = writer_id("aifactory", spec_id)
-            if writer not in reports:
-                return False
-            return access.project_visible(project_of(with_report(reports, writer, repo), table))
+                if access.restricted and time.monotonic() >= self._fresh_until:
+                    started = time.monotonic()
+                    self._item = self._load()
+                    self._fresh_until = started + _ITEM_TTL_SECONDS
+                limit, verdict = access.expires, True
+                if access.restricted:
+                    limit = min(limit, self._fresh_until)
+                    reports, table = self._item
+                    writer = writer_id("aifactory", spec_id)
+                    verdict = writer in reports and access.project_visible(
+                        project_of(with_report(reports, writer, repo), table)
+                    )
+                if time.monotonic() < limit:
+                    return limit if verdict else None
         except Exception as exc:  # noqa: BLE001 — any doubt closes the console
             logger.warning("live agent: access check failed (%s)", type(exc).__name__)
-            return False
+        return None

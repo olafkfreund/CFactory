@@ -28,7 +28,8 @@ runs, #1870). So a 404 is no proof that the run ended.
 
 - **O1.** A person can mark a `stopping` test stage `stopped`. It needs a stop
   that was really sent and answered 404, or a real attempt that got no answer (no
-  connection or gateway error) 15 minutes after the first stop request.
+  connection or gateway error) 15 minutes after the first stop request. A mark
+  never reads as a confirmed stop.
 - **O2.** A person can take the `done` or `failed` result the factory reported
   for a `stopped` stage, also when it was reported after the mark.
 - **O3.** No mark leads to two runs of one stage side by side, and a stop still
@@ -63,6 +64,9 @@ None. Decided by the manager on the owner's pre-approval of 2026-12-23:
 
 - `stuck` stays ignored: it is not an end. O1 is the way out.
 - A late `done` still writes `stopped`. A person takes the result (O2).
+- A marked stage keeps the status `stopped`. The answer, the notice and the card
+  chip say `marked ended, not confirmed`.
+- A stop refused with 409 starts the 15 minutes again.
 - The mark without a factory report is for TFactory runs only.
 - A stop that was not sent is not "no answer". This covers a run with no task id
   and a stop whose send window was over.

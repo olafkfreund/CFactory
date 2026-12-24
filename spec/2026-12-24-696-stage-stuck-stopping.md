@@ -31,11 +31,18 @@ the full run identity are those of the stop.
 
 Every other state and every identity mismatch answers as today.
 
-- The first stop request is stored as `stop_requested_at` in the entry (JSON). An
-  entry written before this change falls back to its `stop_relay_at`.
+- The first stop request is stored as `stop_requested_at` in the entry (JSON).
+  Only an entry without the key (written before this change) falls back to its
+  `stop_relay_at`.
+- Decided by the manager on the owner's pre-approval of 2026-12-23: a stop the
+  factory refuses with 409 sets `stop_requested_at` to null, on a released
+  (`dispatched`) entry and on one that stays `stopping`. The refusal says the run
+  is alive, so the next stop starts a new 15 minutes. The null is kept, so the
+  fallback cannot bring the old time back.
 - A mark needs a stop that was really sent. Status 0 counts only when the request
-  was attempted: `execute_action` then returns `steps`. Its refusals before
-  sending have no `steps`.
+  was attempted. The test is the presence of the `steps` key, not its content:
+  `execute_action` returns `"steps": []` when the first request raises, and no
+  `steps` key when it refuses before sending.
 - A marked entry carries `marked_ended: true` and a `detail` naming the reason.
 - A terminal report that arrives after a mark is stored as `ended` (`_settle`);
   the status stays `stopped`. Without this the mark would lose the result. The
@@ -51,10 +58,21 @@ Every other state and every identity mismatch answers as today.
   mark and taking `done` or `failed`, also on a stage that was never marked. A
   relayed stop keeps its own `stop_card_stage` entry, with `ok` false after a
   mark. Taking a result sends nothing and adds no `stop_card_stage` entry.
-- REST refuses a `mark_ended` that is not a boolean (422). MCP does not: its tools
-  do not check argument types against their schema, and other boolean arguments
-  are coerced (`bool()`, lax pydantic). Here only a real `true` marks. Anything
-  else is a normal stop, which never marks.
+- Decided by the manager on the owner's pre-approval of 2026-12-23: REST and MCP
+  both refuse a `mark_ended` that is present and is not a real boolean (`"true"`,
+  `1`, `null`). Nothing is read or sent. REST answers 422 (`StrictBool`). MCP
+  passes the raw value to `card_ops.stop_card_stage`, which raises
+  `InvalidMarkEndedError`; the tool answers `reason: "invalid_mark_ended"`, the
+  same way as `invalid_agent`. MCP does not check argument types against the tool
+  schema, so this check is needed. Treating such a value as `false` would send a
+  normal stop to a live run the caller only meant to mark.
+- Decided by the manager on the owner's pre-approval of 2026-12-23: a mark must
+  not look like a confirmed stop. The status stays `stopped`, and the stored
+  `marked_ended` tells the two apart. A `stopped` answer for a marked entry has
+  `detail: "marked ended, not confirmed"`; a confirmed stop has no `detail`. The
+  notice shows that text, and the chip of a `stopped` marked stage adds it. The
+  confirm text says the factory did not confirm the end and the run may still go
+  on. No new field in the answer and no new route.
 - Lifecycle: two new transitions, both only on an explicit `mark_ended` request by
   a write-scope caller (REST or MCP, so an agent too): `stopping` to `stopped`
   without a factory answer that confirms it, and `stopped` to `done`/`failed` from
@@ -63,6 +81,7 @@ Every other state and every identity mismatch answers as today.
   stops, so it is rerun for the changed source but not extended.
 - Board: a `test` stage that is `stopping`, and a `code` or `test` stage that is
   `stopped` with `ended`, show **Mark <stage> ended** with a second confirm. For
+  the first the confirm text gives the warning above. For
   the second the confirm text names the reported result, as a stage stopped on
   purpose can have `ended` `cancelled` and would then become `failed`. The server
   decides; the banner shows its reason.
@@ -118,5 +137,9 @@ ingest of an ended workspace.
   a mark, for the 15 s grace, and for a queued next stage.
 - O3: tests for a `code` run not marked, a stale `run_id`, a second test answered
   409.
-- O4: MCP and REST boolean tests, audit rows for a mark and for a taken result,
-  board and backlog click-through tests.
+- O4: MCP and REST boolean tests (`"true"` and `1` on a `dispatched` stage stop
+  nothing), audit rows for a mark and for a taken result, board and backlog
+  click-through tests.
+- A mark never reads as confirmed: answer, notice, chip and confirm text, and a
+  confirmed stop reads as before.
+- A 409 restarts the 15 minutes: on a first stop and on a retry.

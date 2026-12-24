@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 673
 spec: spec/2026-12-23-673-poll-settles-stage.md
 tiers:
@@ -343,3 +343,10 @@ None yet.
 - agy-plan r1 F3 the status write can turn a blocked card into done => fixed (step 3)
 - agy-plan r1 F4 the claim has no send window => fixed (step 2)
 - agy-plan r1 F5 old line numbers and outcome rows without an id => fixed (updated)
+- agy-plan r2: 6 findings
+- agy-plan r2 F1 [blocker] the claim does not check the other stages => fixed (b3a4712d8a)
+- agy-plan r2 F2 a stop during a send leaves paid work running => fixed (b3a4712d8a)
+- agy-plan r2 F3 the polled status differs from the one an event leaves => fixed (b3a4712d8a)
+- agy-plan r2 F4 soft-deleted cards do not count for ambiguity => fixed (b3a4712d8a)
+- agy-plan r2 F5 the write is unscoped when multi-tenant is off => fixed (b3a4712d8a)
+- agy-plan r2 F6 outcome ids are out of order => fixed (b3a4712d8a)

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 702
 intent: intent/2026-12-23-702-stuck-stage-ways-out.md
 ---

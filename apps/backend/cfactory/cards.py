@@ -1232,6 +1232,7 @@ class CardStore:
         mutate: Callable[[dict[str, Any]], tuple[dict[str, Any], dict[str, Any]] | None],
         *,
         on_update: Callable[[Session, Card], None] | None = None,
+        correlation_key: str | None = None,
     ) -> Card | None:
         """One locked read-merge-write of ``stage_runs`` (#584).
 
@@ -1242,12 +1243,16 @@ class CardStore:
         Returns the card as stored afterwards, or ``None`` when no card matches.
         ``mutate`` must not call the store: this transaction holds the lock.
         ``on_update`` runs in the same transaction, only when the card was changed.
+        With ``correlation_key``, a card that no longer holds it is returned as it
+        is and nothing is written (#662).
         """
         with self._session.begin() as session:
             self._lock_card(session, card_key)
             row = self._get_row(session, card_key)
             if row is None:
                 return None
+            if correlation_key is not None and row.correlation_key != correlation_key:
+                return self._card(row)
             if self._card_write_check is not None:
                 self._card_write_check(self._card(row))
             result = mutate(copy.deepcopy(dict(row.stage_runs or {})))
@@ -1255,6 +1260,9 @@ class CardStore:
                 runs, card_fields = result
                 row.stage_runs = runs  # a NEW dict: in-place JSON edits do not persist
                 for field, value in card_fields.items():
+                    # A dispatch keys a card once: a key already on the row stays (#662).
+                    if field == "correlation_key" and row.correlation_key:
+                        continue
                     setattr(row, field, value)
                 row.updated_at = _now()
                 session.flush()

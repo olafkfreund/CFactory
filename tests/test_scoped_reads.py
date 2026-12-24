@@ -8,12 +8,14 @@ typed attempt detail derived from stored events.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from cards_harness import Upstream, build_client
-from cfactory import api_deps, card_intake, card_scope, config, mcp
+from cfactory import api_deps, card_intake, card_ops, card_scope, config, mcp
 from cfactory.audit import AuditStore
 from cfactory.auth import reset_keystore
 from cfactory.cards import Card, CardCreate, CardStore
@@ -837,3 +839,176 @@ def test_repository_aggregates_combine_owned_events_on_a_shared_key(cards, items
     assert rollup["by_stage"] == {"plan": 1, "code": 0, "test": 1}
     (failure,) = _mcp(client, "cfactory_get_anomalies", repository_id=one)["anomalies"]
     assert failure["detail"] == "test stage status='failed'"
+
+
+# ── #662: re-key during write-back, and aggregates off the event loop ──────────
+
+
+def test_a_card_re_keyed_before_the_settle_is_left_alone(cards, items, monkeypatch):
+    card = _card(cards, "moved", correlation_key="5", stage_runs=_run("code", "aifactory", "a1"))
+    item, _ = items.upsert_from_event(_event("m20", "aifactory", "a1", status="failed"))
+    _rekey_before(monkeypatch, cards, card, card_scope, "scoped_item")
+
+    card_intake.apply_status(cards, item)
+
+    after = cards.get(card.card_key)
+    assert after.correlation_key == "6"
+    assert after.status == card.status
+    assert after.stage_runs == card.stage_runs
+
+
+def test_a_re_keyed_card_gets_no_final_status(cards, items, monkeypatch):
+    """Nothing to settle or advance: the final status write is the only one left."""
+    runs = _run("code", "aifactory", "a1", "done")
+    card = _card(cards, "moved", correlation_key="5", stage_runs=runs)
+    item, _ = items.upsert_from_event(_event("m23", "aifactory", "a1", status="failed"))
+    _rekey_before(monkeypatch, cards, card, card_intake, "_advance")
+
+    card_intake.apply_status(cards, item)
+
+    assert cards.get(card.card_key).status == card.status
+
+
+def test_a_re_keyed_card_is_not_blocked_for_a_failed_stage(cards):
+    """``_advance`` alone, on a card read before the re-key: no status write follows it."""
+    runs = _run("code", "aifactory", "a1", "failed")
+    card = _card(cards, "moved", correlation_key="5", status="in_progress", stage_runs=runs)
+    cards.update(card.card_key, {"correlation_key": "6"})
+
+    card_intake._advance(cards, card, settings=None, transport=None, on_dispatch=None)
+
+    assert cards.get(card.card_key).status == "in_progress"
+
+
+@pytest.mark.parametrize(
+    ("tool", "function"),
+    [
+        ("cfactory_get_rollups", "compute_rollups"),
+        ("cfactory_get_anomalies", "detect_anomalies"),
+    ],
+)
+def test_aggregate_tools_run_off_the_event_loop(client, monkeypatch, tool, function):
+    real = getattr(mcp, function)
+    on_loop: list[bool] = []
+
+    def probe(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(mcp, function, probe)
+    _mcp(client, tool)
+
+    assert on_loop == [False]
+
+
+def _rekey_before(monkeypatch, cards, card, module, name):
+    real = getattr(module, name)
+
+    def rekey_first(*args, **kwargs):
+        cards.update(card.card_key, {"correlation_key": "6"})
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, rekey_first)
+
+
+def _with_queued_test(cards: CardStore) -> Card:
+    """Code in flight and a test stage queued, so a passed code event dispatches it."""
+    runs = _run("code", "aifactory", "a1")
+    runs["test"] = {"service": "tfactory", "status": "queued", "run_id": "r-test"}
+    return _card(cards, "next", correlation_key="5", tier="hard", stage_runs=runs)
+
+
+@pytest.mark.usefixtures("client")
+def test_a_re_key_stops_a_sequence_with_nothing_to_settle(cards, items, upstream, monkeypatch):
+    """Code already done, so only ``apply_status``'s own stop keeps the send back."""
+    runs = _run("code", "aifactory", "a1", "done")
+    runs["test"] = {"service": "tfactory", "status": "queued", "run_id": "r-test"}
+    card = _card(cards, "next", correlation_key="5", tier="hard", stage_runs=runs)
+    item, _ = items.upsert_from_event(_event("m24", "aifactory", "a1"))
+    _rekey_before(monkeypatch, cards, card, card_scope, "scoped_item")
+
+    assert card_intake.apply_status(cards, item, transport=upstream.transport()) is None
+    assert upstream.paths == []
+
+
+@pytest.mark.usefixtures("client")  # the intake project setting
+@pytest.mark.parametrize(
+    "seam",
+    [(card_scope, "scoped_item"), (card_intake, "_advance"), (card_intake, "dispatch_stage")],
+)
+def test_a_re_keyed_card_gets_no_next_stage(cards, items, upstream, monkeypatch, seam):
+    card = _with_queued_test(cards)
+    item, _ = items.upsert_from_event(_event("m21", "aifactory", "a1"))
+    _rekey_before(monkeypatch, cards, card, *seam)
+
+    result = card_intake.apply_status(cards, item, transport=upstream.transport())
+
+    after = cards.get(card.card_key)
+    assert upstream.paths == []
+    assert after.status == card.status
+    assert after.stage_runs["test"] == card.stage_runs["test"]
+    if seam[1] == "scoped_item":
+        assert result is None
+
+
+def _rekey_during_send(cards, card, upstream, key: str) -> httpx.MockTransport:
+    send = upstream.transport().handler
+
+    def rekey_then_send(request):
+        cards.update(card.card_key, {"correlation_key": key})
+        return send(request)
+
+    return httpx.MockTransport(rekey_then_send)
+
+
+def _audited_keys(audit) -> list[str]:
+    return [e.correlation_key for e in audit.list() if e.kind == "dispatch_card"]
+
+
+@pytest.mark.usefixtures("client")
+def test_a_re_key_during_the_send_is_not_undone(cards, items, upstream, audit):
+    """The stage was sent, so it is recorded; answer and audit name the new key (#662)."""
+    card = _with_queued_test(cards)
+    item, _ = items.upsert_from_event(_event("m22", "aifactory", "a1"))
+    answers: list[dict] = []
+
+    def on_dispatch(card_key, result):
+        answers.append(result)
+        card_ops.record_dispatch(card_ops.AuditContext(audit, "test"), card_key, result)
+
+    card_intake.apply_status(
+        cards,
+        item,
+        transport=_rekey_during_send(cards, card, upstream, "6"),
+        on_dispatch=on_dispatch,
+    )
+
+    after = cards.get(card.card_key)
+    assert after.correlation_key == "6"
+    assert after.stage_runs["test"]["status"] == "dispatched"
+    assert [a["correlation_key"] for a in answers] == ["6"]
+    assert _audited_keys(audit) == ["6"]
+
+
+@pytest.mark.usefixtures("client")
+def test_a_key_set_by_hand_during_a_first_send_is_kept(cards, upstream, audit):
+    """The card had no key when it was claimed; the row has one when it is written."""
+    card = _card(cards, "fresh", tier="hard")
+    assert card.correlation_key is None
+
+    result = card_intake.dispatch_stage(
+        cards,
+        card,
+        card_intake.Stage.CODE,
+        settings=Settings(intake_project_id="proj-1"),
+        transport=_rekey_during_send(cards, card, upstream, "by-hand"),
+    )
+    card_ops.record_dispatch(card_ops.AuditContext(audit, "test"), card.card_key, result)
+
+    assert cards.get(card.card_key).correlation_key == "by-hand"
+    assert result["correlation_key"] == "by-hand"
+    assert _audited_keys(audit) == ["by-hand"]

@@ -952,7 +952,8 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
         "dispatched": True,
         "stage": stage.value,
         "target_service": action.target_service,
-        "correlation_key": correlation_key,
+        # The row's key: one set during the send was kept (#662).
+        "correlation_key": written.correlation_key,
         **result,
     }
 
@@ -1479,13 +1480,14 @@ def _write_polled_status(store: CardStore, card: Card) -> None:
     store.update_stage_runs(card.card_key, mutate)
 
 
-def _settle(
+def _settle(  # noqa: PLR0913 — independent write options
     store: CardStore,
     card: Card,
     item: WorkItem,
     applied: list[str] | None = None,
     *,
     polled: bool = False,
+    correlation_key: str | None = None,
 ) -> Card:
     """Move every in-flight stage record to its terminal state from the timeline.
 
@@ -1535,7 +1537,8 @@ def _settle(
             card_fields.update(_polled_status(runs))
         return (runs, card_fields) if changed else None
 
-    return store.update_stage_runs(card.card_key, mutate) or card
+    written = store.update_stage_runs(card.card_key, mutate, correlation_key=correlation_key)
+    return written or card
 
 
 def _advance(
@@ -1559,7 +1562,12 @@ def _advance(
     if any(stage_status(card, s) == FAILED for s in SEQUENCE):
         # A failed stage stops the sequence and blocks the card. Remaining stages
         # stay QUEUED so re-running `run` resumes rather than restarting.
-        return store.update(card.card_key, {"status": "blocked"}) or card
+        written = store.update_stage_runs(
+            card.card_key,
+            lambda runs: (runs, {"status": "blocked"}),
+            correlation_key=card.correlation_key,
+        )
+        return written or card
     nxt = next((s for s in SEQUENCE if stage_status(card, s) == QUEUED), None)
     if nxt is None:
         return card
@@ -1608,7 +1616,9 @@ def _claim(store: CardStore, card: Card, stage: Stage, *, advancing: bool) -> Ca
         runs[stage.value] = {**entry, "claimed_at": datetime.now(UTC).isoformat()}
         return runs, {}
 
-    written = store.update_stage_runs(card.card_key, mutate)
+    # An advance comes from an event: a card re-keyed since it was read takes no send (#662).
+    key = card.correlation_key if advancing else None
+    written = store.update_stage_runs(card.card_key, mutate, correlation_key=key)
     if refusal is not None or written is None:
         return refusal or card
     return written if queued else card
@@ -1703,7 +1713,10 @@ def apply_status(  # noqa: PLR0913
     if card is None or card.is_investigation:
         return None
     item = card_scope.scoped_item(cards, card, item)[0]
-    settled = _settle(cards, card, item)
+    key = item.correlation_key
+    settled = _settle(cards, card, item, correlation_key=key)
+    if settled.correlation_key != key:
+        return None  # re-keyed since it was read: the event is no longer about it (#662)
     advanced = _advance(
         cards, settled, settings=settings, transport=transport, on_dispatch=on_dispatch
     )
@@ -1724,7 +1737,7 @@ def apply_status(  # noqa: PLR0913
         wrote = True
         return runs, {"status": status}
 
-    updated = cards.update_stage_runs(card.card_key, mutate)
+    updated = cards.update_stage_runs(card.card_key, mutate, correlation_key=key)
     if not wrote:
         return advanced if advanced != card else None
     return updated

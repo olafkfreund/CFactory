@@ -199,8 +199,12 @@ None yet.
 - 1 red: `pytest tests/test_audit_tenant.py tests/test_card_stage_actions.py` on dev without this change → 20 failed, 90 passed
 - 1: `pytest tests/test_audit_tenant.py tests/test_audit.py tests/test_visibility.py tests/test_card_stage_actions.py tests/test_investigation_store.py tests/test_notes_publication_store.py` → 200 passed
 - 1: `scripts/ratchet_lint.py` with ruff and with mypy → PASSED
+- 1: `pytest tests` (the whole suite, with every file step 1 names) → 2409 passed, 1 skipped, 1 failed: test_run_refuses_cfactory_from_outside_the_snapshot, which fails on plain dev on this machine too
+- 2: `pytest tests/test_card_lifecycle_model.py` → all passed except that one
 - 2: `factory verify run model-cfactory-card-lifecycle` → holds
 - 3: docs/guides/multi-tenant.md
+- 3: openapi.yaml
+- 3: a YAML parse of openapi.yaml → OK, 40 paths; the validator ran on the same file in the trial
 - O1: `pytest tests/test_audit_tenant.py` → all passed
 - O2: `pytest tests/test_audit_tenant.py` → all passed
 - O3: `pytest tests/test_audit_tenant.py tests/test_audit.py` → all passed
@@ -216,3 +220,7 @@ None yet.
 - agy-plan r2: 2 findings
 - agy-plan r2 F1 The downgrade is not specified and no test sees a downgrade that does nothing => fixed (51d6683216)
 - agy-plan r2 F2 dependencies is empty although the work builds on #669 => rejected: the field lists files that change a package dependency, not issues
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 The evidence leaves out test files and checks that the steps name => fixed (plan/2026-12-23-679-tenant-audit-trail.md)
+- agy-diff r1 F2 Only one kind of forged tenant is tested, and a failing test leaves the setting on => fixed (1adb4b1b2b)
+- agy-diff r1 F3 The tenant lookup of an MCP call without a store is not tested => fixed (1adb4b1b2b)

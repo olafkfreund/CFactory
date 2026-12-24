@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 700
 spec: spec/2026-12-24-700-plan-stop-test-rerun.md
 tiers:
@@ -53,7 +53,7 @@ Decisions, all decided by the manager on the owner's pre-approval of 2026-12-23:
 - Plan stop: `GET /api/plan/sessions/{sid}`, then `POST .../discard` with
   `{"actor": "cfactory", "reason": "Stopped from CFactory: run <run_id> of
   <card>"}`.
-  - A failed GET, or a body without a text `status`, sends nothing:
+  - A failed GET, or a body without a non-empty text `status`, sends nothing:
     `upstream_unconfirmed`, and no `steps` in the relay.
   - `approved`, `emitted`, or a discard 409: `upstream_refused`. The stage goes
     back to `dispatched`.
@@ -72,8 +72,9 @@ Decisions, all decided by the manager on the owner's pre-approval of 2026-12-23:
 - The re-run says what it tested. `detail` holds "TFactory re-ran the earlier
   task: its spec and source are those of that run", plus "whether the card's
   text changed since then was not recorded" when there is no `spec_sha`. It
-  survives a result, a stop, a refused stop and a mark: `_merge_run` and
-  `_release_stop` are the only writers, and both add it back (`_noted`).
+  survives a result, a stop, a refused stop, a mark and a late result that a
+  person takes: `_merge_run`, `_release_stop` and `stop_stage` are the only
+  writers, and each adds it back (`_noted`).
 - The stage chip shows `re-ran the earlier snapshot` for `reran`.
 - A refused Recover leaves the attempt `failed` as today, with TFactory's
   `autoRestartError` or `detail`.
@@ -147,8 +148,9 @@ Run backend tests from the repo root with a temporary `HOME` and
      and `snapshot_at` of the earlier attempt and sets `reran`. Add
      `_rerun_refusal` to the failure reason and `_rerun_note` to `detail`.
      Endpoint `RECOVER_ENDPOINT`, ref from `task_ref`.
-   - `_noted`, used by `_merge_run` (same attempt, `detail` written) and by
-     `_release_stop` (it writes past `_merge_run`).
+   - `_noted`, used by `_merge_run` (same attempt, `detail` written), and by
+     `_release_stop` and the `ended` branch of `stop_stage`, which write past
+     `_merge_run`.
    - `_settle`: add `_reported_since` and `_stale(item, stage, entry)`; skip a
      stale entry when not `polled`.
    - `apply_status`: the card status reads a stale dispatched stage as
@@ -227,3 +229,15 @@ Trial copy of this branch with the fix applied, not committed.
   which only test attempts have.
 
 ## Review triage
+
+- agy-plan r1: 6 findings
+- agy-plan r1 F1 [blocker] a plan attempt has no session id, so the stop discards nothing => fixed (13b6d10)
+- agy-plan r1 F2 [blocker] a finished stage does not visibly say that an earlier snapshot was tested => fixed (13b6d10)
+- agy-plan r1 F3 a worker event could settle a live re-run => rejected: the code already skips it; tests added
+- agy-plan r1 F4 a session with an unreadable status is discarded => fixed (13b6d10)
+- agy-plan r1 F5 a fourth test relies on a plan stop that stays stopping => fixed (13b6d10)
+- agy-plan r1 F6 the wording for a change that was not recorded is not in the outcomes => fixed (13b6d10)
+- agy-plan r2: 3 findings
+- agy-plan r2 F1 a third writer drops the note when a person takes a late result => fixed (apps/backend/cfactory/card_intake.py)
+- agy-plan r2 F2 an empty status text would pass the check => fixed (apps/backend/cfactory/card_intake.py)
+- agy-plan r2 F3 the spec's risk line contradicts the chip => fixed (spec/2026-12-24-700-plan-stop-test-rerun.md)

@@ -199,3 +199,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 [blocker] high plan/2026-12-24-695-stop-running-stage.md:130-134: Step 2 omits the "worse off" stop failure modes from docs/guides/planning-board.md. Pressing Stop on a test stage  => fixed (d10fb24018)
+- agy-plan r1 F2 [blocker] high plan/2026-12-24-695-stop-running-stage.md:62-63,110-123: `StageRunSchema` and `stopStage` do not account for `null` `repository_id` or missing `revision`. On the wir => rejected: the tried patch already accepts null and returns without a revision; the plan now says so
+- agy-plan r1 F3 medium plan/2026-12-24-695-stop-running-stage.md:116-120: `stopNotice` omits the `upstream_refused` reason code. When an upstream factory returns 409 without a non-empty  => fixed (d10fb24018)
+- agy-plan r1 F4 low plan/2026-12-24-695-stop-running-stage.md:121-123: `stopStage` does not state that it clears `error` on success and `notice` on throw, unlike `runStage` and `importIs => fixed (d10fb24018)

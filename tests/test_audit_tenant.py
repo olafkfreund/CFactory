@@ -188,7 +188,7 @@ def test_an_existing_database_gains_the_column_and_keeps_its_chain(tmp_path):
 
 
 @pytest.mark.parametrize("given", [True, False])
-def test_an_mcp_write_belongs_to_the_callers_tenant(  # noqa: PLR0913 - fixtures
+def test_an_mcp_write_belongs_to_the_callers_tenant(
     tmp_path, audit, multi, monkeypatch, given
 ):
     monkeypatch.setattr(mcp, "get_audit_store", lambda: audit)

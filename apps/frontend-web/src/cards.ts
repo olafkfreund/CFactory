@@ -18,12 +18,15 @@ import {
   importCards,
   patchCard,
   runCardStage,
+  stopCardStage,
+  StageRunSchema,
   type Card,
   type CardFilters,
   type CardImport,
   type CardPatch,
   type CardSyncState,
   type CardStage,
+  type StageStopResult,
   type CardStatus,
   type CardTier,
   type GitConnections,
@@ -100,6 +103,30 @@ export function stageNotice(cardKey: string, result: StageActionResult): string 
   if (ok === false) return `${cardKey}: ${reason ?? "dispatch failed"}`;
   if (dispatched === false) return `${cardKey}: ${reason ?? skipped ?? "nothing to do"}`;
   return warnings?.length ? `${cardKey}: ${warnings.join(" ")}` : null;
+}
+
+// Why a stop was not confirmed or not done, by the backend's reason code.
+const STOP_REASONS: Record<string, string> = {
+  upstream_not_running: "the factory says it has no running task for this run",
+  upstream_unconfirmed: "the factory did not confirm it",
+  upstream_refused: "the factory refused and gave no reason",
+  upstream_stop_unsupported: "this factory cannot stop the stage",
+  no_upstream_id: "no factory task id is recorded, so nothing was sent",
+  run_not_found: "the run is no longer on the card",
+  revision_mismatch: "the run changed since the board loaded it; check the card and try again",
+  already_terminal: "the run has already ended",
+  stop_in_progress: "a stop is already being sent; try again in a minute",
+  not_stoppable: "the run is not in a state that can be stopped",
+};
+
+/** What a stop answered, in one line. Only `stopped` may say the stage stopped. */
+export function stopNotice(cardKey: string, stage: CardStage, result: StageStopResult): string {
+  const { outcome, reason, detail } = result;
+  if (outcome === "stopped") return `${cardKey}: ${stage} stopped`;
+  const why = detail ?? (reason ? (STOP_REASONS[reason] ?? reason) : "no reason given");
+  return outcome === "refused"
+    ? `${cardKey}: ${stage} was not stopped: ${why}`
+    : `${cardKey}: stop of ${stage} is not confirmed: ${why}`;
 }
 
 /**
@@ -379,6 +406,7 @@ export type CardsState = {
   mutate: (cardKey: string, patch: CardPatch) => Promise<void>;
   /** Push one card into a stage, or through the whole sequence (RFC-0020 §3.7). */
   runStage: (cardKey: string, action: StageAction) => Promise<void>;
+  stopStage: (card: Card, stage: CardStage) => Promise<void>;
   /** True while an import is in flight, so the trigger can disable itself. */
   importing: boolean;
   /** How current the board is, per repository (#374). Null until the first read. */
@@ -526,6 +554,26 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
     }
   }, [reload]);
 
+  // The answer carries no card, so the list is read again for what was stored.
+  const stopStage = useCallback(async (card: Card, stage: CardStage) => {
+    const run = StageRunSchema.safeParse(card.stage_runs[stage]).data;
+    if (!run?.run_id || run.revision === undefined) return;
+    try {
+      const result = await stopCardStage(card.card_key, {
+        stage,
+        run_id: run.run_id,
+        expected_revision: run.revision,
+        repository_id: run.repository_id ?? null,
+      });
+      setError(null);
+      setNotice(stopNotice(card.card_key, stage, result));
+      setTick((t) => t + 1);
+    } catch (e) {
+      setNotice(null);
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
   // Like `runStage` and unlike `mutate`, this is not optimistic: how many issues
   // a repository has is not knowable in advance, so the board is re-read from
   // the server once the import reports what it did. A backend that answers
@@ -556,6 +604,7 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
     notice,
     mutate,
     runStage,
+    stopStage,
     importing,
     importIssues,
     syncState,

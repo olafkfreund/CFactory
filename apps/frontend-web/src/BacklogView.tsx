@@ -96,7 +96,7 @@ export default function BacklogView({
   const [filters, setFilters] = useState<CardFilters>({});
   const [query, setQuery] = useState("");
   const {
-    cards, loading, error, notice, mutate, runStage, reload, setError,
+    cards, loading, error, notice, mutate, runStage, stopStage, reload, setError,
     pendingIssues, confirmPendingIssue,
   } = useCards(filters, reloadSignal);
   const [connections, setConnections] = useState<GitConnections | null>(null);
@@ -370,6 +370,7 @@ export default function BacklogView({
                 onStage={(action) => {
                   void runStage(card.card_key, action);
                 }}
+                onStop={(stage) => stopStage(card, stage)}
                 onEdit={() => {
                   open(card);
                 }}

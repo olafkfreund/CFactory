@@ -214,3 +214,5 @@ None yet.
 - agy-plan r1 F3 medium plan/2026-12-24-695-stop-running-stage.md:116-120: `stopNotice` omits the `upstream_refused` reason code. When an upstream factory returns 409 without a non-empty  => fixed (d10fb24018)
 - agy-plan r1 F4 low plan/2026-12-24-695-stop-running-stage.md:121-123: `stopStage` does not state that it clears `error` on success and `notice` on throw, unlike `runStage` and `importIs => fixed (d10fb24018)
 - agy-plan r2: 0 findings
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 low `apps/frontend-web/src/cardStop.test.tsx:48,159-164`: `answer` is module-level mutable state that is never reset in `beforeEach`, and `"offers the same stop in the Ba => fixed (184386fd6c)

@@ -24,7 +24,8 @@ class Viewer(Protocol):
 
     async def filter_batch(
         self, viewers: list[Any], message: dict[str, Any], progress: Any
-    ) -> list[tuple[dict[str, Any], float] | None]: ...
+    ) -> list[tuple[dict[str, Any], float] | None]:
+        """What each viewer may see, and until when (monotonic seconds)."""
 
 
 class ConnectionManager:

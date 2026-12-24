@@ -45,6 +45,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
@@ -386,6 +387,10 @@ def _issue_number_payload(issue_ref: str | None) -> dict[str, int]:
     return {"number": int(tail)} if tail.isdigit() else {}
 
 
+# The coding agents a caller may name for the code stage (#676, AIFactory#2401).
+AGENTS = ("claude", "codex", "antigravity")
+
+
 def prepare_dispatch(
     card: Card, *, project_id: str | None, repo: str | None = None
 ) -> PreparedAction | None:
@@ -681,6 +686,7 @@ def _dispatch_receipt(card: Card, applied_names: list[str]) -> list[dict[str, An
                     "revision": revision,
                     "repository_id": entry.get("repository_id"),
                     "status": status,
+                    **({"agent": entry["agent"]} if entry.get("agent") else {}),
                 }
             )
     return receipt
@@ -740,6 +746,48 @@ def _upstream_key(body: Any, service: str | None = None) -> str | None:
     return None
 
 
+def _with_agent(
+    action: PreparedAction, agent: str | None, queued: dict[str, Any]
+) -> tuple[PreparedAction, str | None]:
+    """The action with the agent to ask for, and that agent (#676).
+
+    Only AIFactory takes one. A queued attempt keeps the one it was asked for.
+    """
+    if action.target_service != Service.AIFACTORY.value:
+        return action, None
+    agent = agent or queued.get("agent")
+    if agent:
+        action = action.model_copy(update={"payload": {**action.payload, "agent": agent}})
+    return action, agent
+
+
+def _agent_refusal(result: dict[str, Any]) -> str:
+    """AIFactory's own sentence for a 422, to follow the reason; or nothing."""
+    body = result.get("body")
+    said = body.get("detail") if isinstance(body, dict) else None
+    text = (said.get("message") or said.get("error")) if isinstance(said, dict) else None
+    if result.get("status_code") != HTTPStatus.UNPROCESSABLE_ENTITY or not text:
+        return ""
+    return f": {str(text)[:500]}"
+
+
+def _agent_used(agent: str, result: dict[str, Any]) -> str | None:
+    """Put the agent AIFactory answered with into ``result``; a note when it differs.
+
+    An older AIFactory ignores the field, and an issue it already has a task for
+    keeps that task's agent: say so, and never send a second time.
+    """
+    body = result.get("body")
+    named = body.get("agent") if isinstance(body, dict) else None
+    used = named[:64] if isinstance(named, str) else None
+    result["agent_used"] = used
+    if used == agent:
+        return None
+    note = f"agent {agent} was not honoured: AIFactory answered {used or 'no agent'}"
+    result["warnings"] = [note]
+    return note
+
+
 def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
     store: CardStore,
     card: Card,
@@ -749,6 +797,7 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
     settings: Settings,
     transport: httpx.BaseTransport | None,
     advancing: bool = False,
+    agent: str | None = None,
 ) -> dict[str, Any]:
     """Execute one prepared stage write and record what happened. Never raises.
 
@@ -766,6 +815,9 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
         "run_id": entry["run_id"] if queued else str(uuid4()),
         "repository_id": repository_id,
     }
+    action, agent = _with_agent(action, agent, entry if queued else {})
+    if agent:
+        identity["agent"] = agent
     if _stop_in_flight(entry):
         # The one place every dispatch path goes through (promotion to ready, a
         # stage action, a sequence advancing): nothing is sent upstream while a
@@ -802,6 +854,9 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
         # the record, and the audit entry the caller writes carries the upstream
         # status.
         reason = f"dispatch failed: HTTP {result.get('status_code', 0)}"
+        if agent:
+            result["agent"] = agent
+            reason += _agent_refusal(result)
         _write_runs(
             store,
             card,
@@ -834,7 +889,13 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
     # TFactory's intake names its own project; `project_id` there is AIFactory's (#672).
     project = None
     if action.target_service == Service.TFACTORY.value and isinstance(body, dict):
-        project = body.get("workspace_project_id") or body.get("workspaceProjectId")
+        named = body.get("workspace_project_id") or body.get("workspaceProjectId")
+        project = named if isinstance(named, str) and named else None
+    note = None
+    if agent:
+        result["agent"] = agent
+        note = _agent_used(agent, result)
+        identity["agent_used"] = result["agent_used"]
     applied_names: list[str] = []
     written = _write_runs(
         store,
@@ -849,8 +910,8 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
                 # The id the upstream's task list shows (#673). The key being there
                 # also says polling may dispatch what follows this attempt.
                 "listed_id": _listed_id(body),
-                "upstream_project": project if isinstance(project, str) and project else None,
-                "detail": None,
+                "upstream_project": project,
+                "detail": note,
                 **identity,
             }
         },
@@ -865,14 +926,26 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
         or stored.get("status") != DISPATCHED
     ):
         # A concurrent dispatch, stop or replacement can make this write stale.
-        return {
+        lost = {
             "dispatched": False,
             "ok": False,
             "stage": stage.value,
             "target_service": action.target_service,
             "status_code": result.get("status_code", 0),
             "reason": "superseded: the stage changed while it was being dispatched",
+            **({"agent": agent} if agent else {}),
         }
+        # The upstream took the work: name it, so a person can stop it (#669).
+        orphan = _listed_id(body) or ref
+        # Only a live record counts: TFactory reuses one id for every attempt of a card.
+        live = _entry(_runs(written), stage.value)
+        ids = (live.get("upstream_id"), live.get("listed_id"), live.get("ref"))
+        held = live.get("status") in (DISPATCHED, DONE, STOPPING) and orphan in ids
+        # The same id in another TFactory project is another task (#672).
+        elsewhere = project and live.get("upstream_project") not in (None, project)
+        if orphan and (not held or elsewhere):
+            lost["orphaned_upstream_id"] = task_ref(orphan, project)
+        return lost
     if receipt := _dispatch_receipt(written, applied_names):
         result["receipt"] = receipt
     return {
@@ -966,6 +1039,7 @@ def dispatch_stage(  # noqa: PLR0913 — independent dispatch inputs
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
     advancing: bool = False,
+    agent: str | None = None,
 ) -> dict[str, Any]:
     """Send a card into ONE named stage, overriding tier routing.
 
@@ -1018,27 +1092,27 @@ def dispatch_stage(  # noqa: PLR0913 — independent dispatch inputs
             StageRefusal("no_intake_project", f"no payload can be built for {stage.value}"), stage
         )
     warnings = stage_warnings(card, stage)
-    return {
-        **_send(
-            store,
-            card,
-            action,
-            repository_id=target.repository_id,
-            settings=settings,
-            transport=transport,
-            advancing=advancing,
-        ),
-        "warnings": warnings,
-    }
+    sent = _send(
+        store,
+        card,
+        action,
+        repository_id=target.repository_id,
+        settings=settings,
+        transport=transport,
+        advancing=advancing,
+        agent=agent,
+    )
+    return {**sent, "warnings": [*warnings, *sent.get("warnings", [])]}
 
 
-def start_sequence(
+def start_sequence(  # noqa: PLR0913 — independent dispatch inputs
     store: CardStore,
     card: Card,
     *,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
     enforce_project: bool = False,
+    agent: str | None = None,
 ) -> dict[str, Any]:
     """Queue plan -> code -> test and dispatch the first stage still owed.
 
@@ -1069,6 +1143,15 @@ def start_sequence(
             refusal = _stopping if _stop_in_flight(entry) else _being_sent
             return _refused(refusal(card, held), held)
     todo = [s for s in SEQUENCE if stage_status(card, s) != DONE]
+    ignored = (
+        [f"agent {agent} ignored: the code stage already completed"]
+        if agent and Stage.CODE not in todo
+        else []
+    )
+    # A run without an agent keeps the one a still queued code stage holds (#676).
+    held_code = _entry(runs, Stage.CODE.value)
+    if agent is None and held_code.get("status") == QUEUED:
+        agent = held_code.get("agent")
     if not todo:
         return {
             "dispatched": False,
@@ -1076,6 +1159,7 @@ def start_sequence(
             "reason": f"every stage of {card.card_key} has already completed",
             "skipped": "sequence_already_complete",
             "sequence": [],
+            **({"warnings": ignored} if ignored else {}),
         }
     repository_id = (
         store.git_target_for_card(card, settings).repository_id
@@ -1090,6 +1174,7 @@ def start_sequence(
             "run_id": str(uuid4()),
             "repository_id": repository_id,
             **({"authorized_project_id": card.project_id} if enforce_project else {}),
+            **({"agent": agent} if agent and s is Stage.CODE else {}),
         }
         for s in todo
     }
@@ -1118,6 +1203,8 @@ def start_sequence(
     ]
     if receipt:
         result["receipt"] = receipt
+    if ignored:
+        result["warnings"] = [*result.get("warnings", []), *ignored]
     return {"sequence": [s.value for s in todo], **result}
 
 

@@ -119,6 +119,12 @@ A browser socket is identified by `X-Forwarded-Id-Token` on the upgrade, closes
 when the token expires, and a `cockpit`-key upgrade needs an `Origin` whose host
 is the request's `Host` or is on the CORS allow list.
 
+Grants are cached for at most 60 seconds, counted from when the read from
+AIFactory began. No live push or console frame is sent on an older read: the
+caller is judged again, and if that decision has also expired the push is
+dropped or the console closes. A console also closes when the item lookup takes
+longer than its 5 seconds twice in a row.
+
 Before enabling grants mode, check:
 
 - PFactory#1224, TFactory#1828 and AIFactory#2364 are done; until factories

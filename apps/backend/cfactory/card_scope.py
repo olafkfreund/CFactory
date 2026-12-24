@@ -33,6 +33,7 @@ def effective_repository_id(cards: CardStore, card: Card) -> int | None:
     while it is the tenant's single repository: otherwise changing the default
     would re-attribute every unpinned card's past runs.
     """
+    cards = cards.scoped(card.tenant_id)  # #684: never another tenant's repository
     project = _issue_project(card.issue_ref)
     try:
         resolved = cards.resolve_repository(repository_id=card.repository_id, project=project)
@@ -47,6 +48,11 @@ def effective_repository_id(cards: CardStore, card: Card) -> int | None:
     return repo.id if pinned or len(cards.repositories()) == 1 else None
 
 
+def card_id(card: Card) -> tuple[str, str]:
+    """What names one card: card keys repeat across tenants (#684)."""
+    return card.tenant_id, card.card_key
+
+
 def matches_event(card: Card, event: CompletionEvent, *, include_history: bool = False) -> bool:
     """Match a current dispatch, or also check retained attempts for conflicts."""
     if not event.task_id:
@@ -57,7 +63,8 @@ def matches_event(card: Card, event: CompletionEvent, *, include_history: bool =
         return (
             isinstance(attempt, dict)
             and attempt.get("service") == event.service.value
-            and attempt.get("ref") in refs
+            # ``ref`` may be the shared correlation key; the run's own ids tell cards apart.
+            and any(attempt.get(k) in refs for k in ("ref", "upstream_id", "listed_id"))
         )
 
     for entry in (card.stage_runs or {}).values():
@@ -101,7 +108,7 @@ def other_claimants(cards: CardStore, card: Card, key: str) -> list[tuple[Card, 
     return [
         (other, effective_repository_id(cards, other))
         for other in claimants(cards, key)
-        if other.card_key != card.card_key
+        if card_id(other) != card_id(card)
     ]
 
 

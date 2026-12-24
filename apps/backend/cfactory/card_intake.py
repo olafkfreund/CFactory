@@ -1673,12 +1673,14 @@ def _card_for_event(cards: CardStore, key: str, event: CompletionEvent | None) -
         return None
     every = card_scope.claimants(cards, key)
     # The two reads are separate queries: a card re-keyed between them is still judged.
-    every += [c for c in live if c.card_key not in {e.card_key for e in every}]
-    repos = {c.card_key: card_scope.effective_repository_id(cards, c) for c in every}
+    seen = set(map(card_scope.card_id, every))
+    every += [c for c in live if card_scope.card_id(c) not in seen]
+    repos = {card_scope.card_id(c): card_scope.effective_repository_id(cards, c) for c in every}
     if event is not None and any(card_scope.matches_event(c, event) for c in live):
         for card in live:
-            others = [(o, repos[o.card_key]) for o in every if o.card_key != card.card_key]
-            if card_scope.owns_event(card, event, others, repos[card.card_key]):
+            mine = card_scope.card_id(card)
+            others = [(o, repos[i]) for o in every if (i := card_scope.card_id(o)) != mine]
+            if card_scope.owns_event(card, event, others, repos[mine]):
                 return card
     else:
         shared = set(repos.values())
@@ -1712,7 +1714,9 @@ def apply_status(  # noqa: PLR0913
     card = _card_for_event(cards, item.correlation_key, event)
     if card is None or card.is_investigation:
         return None
-    item = card_scope.scoped_item(cards, card, item)[0]
+    item = card_scope.scoped_item(cards, card, item)[0]  # unscoped: every claimant
+    # #684: card keys repeat across tenants. Every read and write below is the card's tenant's.
+    cards = cards.scoped(card.tenant_id)
     key = item.correlation_key
     settled = _settle(cards, card, item, correlation_key=key)
     if settled.correlation_key != key:

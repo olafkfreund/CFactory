@@ -26,6 +26,22 @@ An event creates a new work item only with a factory key: a browser key, or an
 unsigned event under `CFACTORY_EVENTS_AUTH_MODE=warn`, gets 403 for a key the
 caller's tenant does not have yet. Sign every producer before turning the flag on.
 
+## Cards and events with no tenant
+
+Card keys are numbered per tenant, so two tenants can both have `FCT-1`. The
+upstream socket with no org binding and the progress poll carry no tenant. Once
+they have found a card, they read and write it as that card's tenant only.
+
+If cards in more than one tenant claim one correlation key, an event settles a
+card only when exactly one of them sent that run. Otherwise no card changes and
+the backend logs `no card settled for shared correlation key`.
+
+The background issue poll is the `default` tenant's: it reads and writes only
+that tenant's cards.
+An issue that only another tenant's card tracks is no longer synced by this poll.
+If a repository of `default` holds that issue, it can appear as a new card in
+`default`.
+
 ## `X-Tenant-Id` resolution
 
 CFactory never trusts the browser for tenancy. The header is injected by the

@@ -220,3 +220,5 @@ None yet.
 - agy-plan r2 F2 medium spec/2026-12-24-696-stage-stuck-stopping.md:25-27,46,69-72, plan/2026-12-24-696-stage-stuck-stopping.md:122-125,134-139: A mark on a `stopping` test stage hides th => fixed (9d310c4)
 - agy-plan r2 F3 medium plan/2026-12-24-696-stage-stuck-stopping.md:114-115, spec/2026-12-24-696-stage-stuck-stopping.md:40-41: `_release_stop` (`apps/backend/cfactory/card_intake.py:1459 => fixed (9d310c4)
 - agy-plan r2 F4 low plan/2026-12-24-696-stage-stuck-stopping.md:48,118: Step 1 specifies "status not 0/502/503/504 or no `steps`", but `execute_action` (`apps/backend/cfactory/actions.py => fixed (9d310c4)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 low `apps/frontend-web/src/CardParts.tsx:282-290`: The cancel button in `StopControl` always reads `"Keep running"`, including when `markEnded` is set on a `stopped` stag => fixed (b2e8a87)

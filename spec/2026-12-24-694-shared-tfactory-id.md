@@ -49,8 +49,9 @@ Other services are unchanged.
   nothing. Today's rule does not count history at all.
 - A claimed or failed test stage with no recorded project still blocks other
   cards with the same id. This is kept: it is unclear whether TFactory got it.
-- A failed send (for example a timeout after TFactory took the work) records no
-  `dispatched_at` and no project. Once it moves to `history` behind a sent
+- A failed send (for example a timeout after TFactory took the work), or a claim
+  whose worker died before it recorded the send, has no `dispatched_at` and no
+  project. Once it moves to `history` behind a sent
   attempt it claims nothing. Today the current entry claims the key in every
   project, so this is looser. Harm needs that card to have changed TFactory
   project, and another card with the same key in the old one. Counting these
@@ -66,6 +67,7 @@ In `tests/test_card_poll_shared_id.py`:
   `test_a_card_with_no_row_of_its_own_project_waits`,
   `test_an_earlier_attempt_elsewhere_still_claims_its_project`,
   `test_a_queued_test_that_may_have_been_sent_still_blocks`
+- O4: `test_a_card_that_never_sent_its_test_does_not_block`
 - No over-blocking: `test_a_card_that_never_sent_its_test_does_not_block`,
   `test_a_refused_earlier_send_claims_nothing`,
   `test_a_cards_own_earlier_attempts_do_not_block_it`

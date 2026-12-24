@@ -28,6 +28,7 @@ Reproduced at a89fbbd. Two other things in the same path cause the same drop:
 - **O2.** Two cards with one id in two projects each take their own result.
 - **O3.** A result never reaches a card of another tenant or project. When it is
   unclear which card owns a result, the poll skips it.
+- **O4.** A card that sent nothing to TFactory does not block another card.
 
 ## Affected users and systems
 

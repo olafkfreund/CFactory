@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 662
 spec: spec/2026-12-23-662-scoped-read-followups.md
 tiers:
@@ -162,3 +162,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 [blocker] A key set during a first send on a card without a key is still overwritten => fixed (735a640a95)
+- agy-plan r1 F2 No separate tests for the blocked write and the final status write => fixed (735a640a95)
+- agy-plan r1 F3 Two O1 rows in the Done when table => fixed (735a640a95)
+- agy-plan r1 F4 After a re-key during a send the answer and the audit record name the old key => fixed (735a640a95)

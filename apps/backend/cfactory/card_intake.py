@@ -865,7 +865,7 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
         or stored.get("status") != DISPATCHED
     ):
         # A concurrent dispatch, stop or replacement can make this write stale.
-        return {
+        lost = {
             "dispatched": False,
             "ok": False,
             "stage": stage.value,
@@ -873,6 +873,14 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             "status_code": result.get("status_code", 0),
             "reason": "superseded: the stage changed while it was being dispatched",
         }
+        # The upstream took the work: name it, so a person can stop it (#669).
+        orphan = _listed_id(body) or ref
+        # Only a live record counts: TFactory reuses one id for every attempt of a card.
+        live = _entry(_runs(written), stage.value)
+        ids = (live.get("upstream_id"), live.get("listed_id"), live.get("ref"))
+        if orphan and not (live.get("status") in (DISPATCHED, DONE, STOPPING) and orphan in ids):
+            lost["orphaned_upstream_id"] = orphan
+        return lost
     if receipt := _dispatch_receipt(written, applied_names):
         result["receipt"] = receipt
     return {

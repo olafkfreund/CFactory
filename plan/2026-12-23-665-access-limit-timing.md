@@ -83,7 +83,7 @@ tests use the `clock` fixture of `tests/test_visibility_sockets.py`; no sleeping
    - `apps/backend/cfactory/access.py`: `CardAccess` gets
      `expires: float = inf`; `access_for` passes `grants.expires`.
    - `apps/backend/cfactory/visibility.py`: `Viewer.filter_batch` and
-     `filter_for` return `list[tuple[dict, float] | None]`. `filter_for` pairs
+     `filter_for` return `list[tuple[dict[str, Any], float] | None]`. `filter_for` pairs
      each non-None payload with that viewer's `access.expires`.
    - `apps/backend/cfactory/ws.py`: the `Viewer` protocol follows. Delete
      `_RETRY_SECONDS`. In `_deliver`:
@@ -134,7 +134,8 @@ tests use the `clock` fixture of `tests/test_visibility_sockets.py`; no sleeping
    The old second `access_for` after `_load` goes: the loop covers it.
 
    `apps/backend/cfactory/live_agent_proxy.py`: `Permitted` and `allowed` return
-   `float | None`. The connect check is `await permitted() is None`. The frame
+   `float | None`. The connect check is
+   `not await _still_permitted(permitted)`, so an answer that has run out never dials upstream. The frame
    pump calls a new helper, then checks the token deadline as before:
 
    ```python

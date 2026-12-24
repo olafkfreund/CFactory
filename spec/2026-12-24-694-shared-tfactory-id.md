@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 694
 intent: intent/2026-12-24-694-shared-tfactory-id.md
 ---

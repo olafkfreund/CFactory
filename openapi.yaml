@@ -120,6 +120,8 @@ paths:
       description: >-
         Best-effort: an unreachable service is reported in the result map, not
         fatal. Broadcasts a board snapshot to connected cockpits.
+        The result covers every tenant, so in multi-tenant mode only the
+        `default` tenant gets it; other tenants get an empty `refreshed` (#679).
       responses:
         "200":
           description: Per-service refresh result.
@@ -1244,6 +1246,8 @@ paths:
         `unattributed:key-<digest>` for a non-reversible reference to the API
         key that acted, or `local` in single-user mode. It is never the key
         itself — a read of this trail must not grant write access to the fleet.
+        In multi-tenant mode the list holds only the caller's tenant's entries;
+        the `default` tenant also sees entries no tenant owns (#679).
       responses:
         "200":
           description: Audit entries, newest first.
@@ -1275,8 +1279,11 @@ paths:
         latest hundred. The result is cached for 30s, so this cannot be turned
         into a full-table scan per request. Same `read` scope as the rest of
         `/api/*`; carries counts, ids, kinds and hash prefixes — never a field of
-        an entry, and never the HMAC secret.
+        an entry, and never the HMAC secret. The chain covers every tenant, so
+        in multi-tenant mode only the `default` tenant may read it (#679).
       responses:
+        "403":
+          description: Not an org admin, or (multi-tenant) not the `default` tenant.
         "200":
           description: The verdict, with everything it was derived from.
           content:

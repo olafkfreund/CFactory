@@ -27,6 +27,7 @@ from .api_deps import (
     action_transport_dep,
     audit_dep,
     cards_store_dep,
+    deployment_admin_dep,
     store_dep,
 )
 from .audit import AuditStore, ChainReport
@@ -325,6 +326,7 @@ def list_audit(
 def audit_chain(
     audit: Annotated[AuditStore, Depends(audit_dep)],
     access: Annotated[CardAccess, Depends(visible_access_dep)],
+    deployment_admin: Annotated[bool, Depends(deployment_admin_dep)],
 ) -> ChainReport:
     """The tamper-evidence verdict for the whole trail (#309).
 
@@ -341,8 +343,13 @@ def audit_chain(
     and never appears in it.
 
     Under project grants both are for org admins only (#636).
+
+    The chain covers every tenant, so in multi-tenant mode only the default
+    tenant reads this report (#679).
     """
     access.require_org_admin()
+    if not deployment_admin:
+        raise HTTPException(status_code=403, detail="Deployment administrator required")
     return audit.report()
 
 

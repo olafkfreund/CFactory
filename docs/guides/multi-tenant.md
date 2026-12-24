@@ -39,6 +39,30 @@ infrastructure in front of it:
 
 With the flag off, the header — whatever a client sends — is ignored entirely.
 
+## Audit trail and refresh
+
+Each entry written with multi-tenant on records a tenant. A dispatch records the
+tenant of its card, whichever way the event that caused it arrived.
+
+- `GET /api/audit` lists the caller's own tenant's entries.
+- The `default` tenant is the deployment's administrator. It also sees the
+  entries that no tenant owns: those written before the tenant column, or with
+  multi-tenant off, and a failed git install callback: that route has no
+  login, so it never takes a tenant from a request header.
+- `GET /api/audit/chain` covers every tenant's rows, so only the `default`
+  tenant may read it; others get 403. The hash chain is one chain.
+- `POST /api/refresh` answers other tenants with no counts.
+
+A caller without a tenant claim resolves to `default`, so give every tenant user
+the claim. The column is Alembic revision `b4f7a1c92d35`, or the store adds it on
+startup.
+
+**Do not roll back to an older image.** It does not know revision `b4f7a1c92d35`
+and will not start. Never downgrade that revision on a database that holds
+entries with a tenant: the tenant is signed, so dropping the column makes those
+entries read as `mutated` for good. To undo the behaviour, keep the migration,
+the column and `tenant_id` in the entry signature.
+
 ## Schema migration
 
 The `work_items.tenant_id` column arrives by either of two equivalent paths:
@@ -74,8 +98,6 @@ Documented, deliberate, and tracked for when a second tenant onboards:
   the tenant that owns the row for their correlation key. A key with no row has
   no owner, so no tenant sees it until an event or a poll creates the row. Progress
   recorded on a row that was since deleted and recreated is not shown either.
-- **The audit trail is not limited.** `GET /api/audit` and `/api/audit/chain`
-  have no tenant column, and `/api/refresh` replies with fleet-wide counts.
 - **No API keys, no ownership.** With no keys configured (dev-open) any caller
   can create a work item for any tenant.
 - **Correlation keys are globally unique across tenants.** A cross-tenant key

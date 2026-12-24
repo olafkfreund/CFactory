@@ -1577,7 +1577,7 @@ def _advance(
     if result.pop("unclaimed", False):
         return store.get(card.card_key) or card  # another caller has it
     if on_dispatch is not None:
-        on_dispatch(card.card_key, result)
+        on_dispatch(card.card_key, {**result, "tenant_id": card.tenant_id})  # #679: its owner
     return store.get(card.card_key) or card
 
 

@@ -335,7 +335,7 @@ def test_migration_up_and_down(tmp_path):
 
     command.upgrade(alembic_config(url), "head")
     assert "repo_reports" in columns()
-    command.downgrade(alembic_config(url), "-1")
+    command.downgrade(alembic_config(url), "4a9f3e6b21c8")
     assert "repo_reports" not in columns()
 
 

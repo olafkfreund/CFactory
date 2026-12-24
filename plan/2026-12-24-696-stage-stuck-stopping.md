@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 696
 spec: spec/2026-12-24-696-stage-stuck-stopping.md
 tiers:
@@ -197,3 +197,14 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 [blocker] high `intent/2026-12-24-696-stage-stuck-stopping.md:40`, `spec/2026-12-24-696-stage-stuck-stopping.md:25`, `plan/2026-12-24-696-stage-stuck-stopping.md:41,55`: Contradict => fixed (1edd726)
+- agy-plan r1 F2 medium `plan/2026-12-24-696-stage-stuck-stopping.md:79-80`, `apps/backend/cfactory/card_ops.py:1066-1104`, `apps/backend/cfactory/audit.py:478-481`: Audit handling for ta => rejected: the tried code already writes the right audit kind and ok value; the rule is now in the plan and tested
+- agy-plan r1 F3 medium `plan/2026-12-24-696-stage-stuck-stopping.md:74-75`, `apps/backend/cfactory/card_intake.py:601-606,1437-1461`: Two concrete traps in `_settle` when storing `ended` => fixed (1edd726)
+- agy-plan r1 F4 low `plan/2026-12-24-696-stage-stuck-stopping.md:39,81-82`: REST vs MCP strict-boolean parity gap. `routes_cards.py` uses `StrictBool = False` (422 on `"true"` or `1`), w => fixed (1edd726)
+- agy-plan r2: 4 findings
+- agy-plan r2 F1 [blocker] high spec/2026-12-24-696-stage-stuck-stopping.md:60-63, plan/2026-12-24-696-stage-stuck-stopping.md:61-63,127: MCP silently treats any non-boolean `mark_ended` (such as ` => fixed (9d310c4)
+- agy-plan r2 F2 medium spec/2026-12-24-696-stage-stuck-stopping.md:25-27,46,69-72, plan/2026-12-24-696-stage-stuck-stopping.md:122-125,134-139: A mark on a `stopping` test stage hides th => fixed (9d310c4)
+- agy-plan r2 F3 medium plan/2026-12-24-696-stage-stuck-stopping.md:114-115, spec/2026-12-24-696-stage-stuck-stopping.md:40-41: `_release_stop` (`apps/backend/cfactory/card_intake.py:1459 => fixed (9d310c4)
+- agy-plan r2 F4 low plan/2026-12-24-696-stage-stuck-stopping.md:48,118: Step 1 specifies "status not 0/502/503/504 or no `steps`", but `execute_action` (`apps/backend/cfactory/actions.py => fixed (9d310c4)

@@ -574,6 +574,8 @@ def test_a_stage_dispatched_over_mcp_is_visible_over_rest(client, cards):
 # ── run identity and the exact-run stop (#584) ────────────────────────────────
 
 STOP_PATH = "/api/tasks/task-7/stop"
+SESSION_PATH = "/api/plan/sessions/task-7"
+DISCARD_PATH = f"{SESSION_PATH}/discard"
 
 
 def _entry(cards, card_key: str, stage: str = "code") -> dict:
@@ -798,9 +800,9 @@ def test_dispatch_keeps_the_repository_used_to_prepare_its_target(
 def test_stopping_a_running_plan_holds_the_rest_of_the_sequence(client, cards, upstream):
     key = _card(client, tier="hard")["card_key"]
     act(client, key, "run")
+    upstream.fail_at(DISCARD_PATH, 503)
     answer = stop(client, key, _entry(cards, key, "plan"), "plan")
-    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "upstream_stop_unsupported")
-    assert upstream.paths == [PLAN_DOOR], "plan sessions have no stop route: nothing is sent"
+    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "upstream_unconfirmed")
 
     for action in ("plan", "run"):
         refused = act(client, key, action)
@@ -816,22 +818,23 @@ def test_stopping_a_running_plan_holds_the_rest_of_the_sequence(client, cards, u
     assert row.stage_runs["plan"]["detail"] == "upstream ended: completed"
     assert row.stage_runs["code"]["status"] == "queued"
     assert row.status == "blocked"
-    assert upstream.paths == [PLAN_DOOR], "a stopped sequence must not advance"
+    assert CODE_DOOR not in upstream.paths, "a stopped sequence must not advance"
 
 
 def test_an_unsent_stop_is_not_audited_as_succeeded(
     client: TestClient, cards: CardStore, audit: AuditStore, upstream: Upstream
 ) -> None:
-    """Nothing is sent to stop a plan session, so the trail must not say it worked (#640)."""
+    """No stop is sent when the session cannot be read, and the trail says so (#640)."""
     key = _card(client, tier="hard")["card_key"]
     act(client, key, "run")
+    upstream.fail_at(SESSION_PATH, 503)
     answer = stop(client, key, _entry(cards, key, "plan"), "plan")
-    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "upstream_stop_unsupported")
-    assert upstream.paths == [PLAN_DOOR]
+    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "upstream_unconfirmed")
+    assert upstream.paths == [PLAN_DOOR, SESSION_PATH]
     assert _entry(cards, key, "plan")["status"] == "stopping"
 
     (entry,) = (row for row in audit.list() if row.kind == "stop_card_stage")
-    assert (entry.status_code, entry.ok) == (0, False)
+    assert (entry.status_code, entry.ok) == (503, False)
     assert audit.verify() == []
 
 
@@ -854,6 +857,7 @@ def test_a_stop_landing_during_a_completion_event_is_not_overwritten(
     act(client, key, "code")
     act(client, key, "plan")  # a second stage in flight, the one stopped mid-event
     plan = _entry(cards, key, "plan")
+    upstream.fail_at(DISCARD_PATH, 503)
     advance = card_intake._advance
 
     def advance_then_stop(store, card, **kwargs):
@@ -1219,13 +1223,15 @@ def test_mcp_does_not_read_a_missing_repository_id_as_null(client, cards, upstre
     assert upstream.paths == calls
 
 
-def test_a_completion_that_read_the_card_before_a_stop_still_settles_it(client, cards):
+def test_a_completion_that_read_the_card_before_a_stop_still_settles_it(client, cards, upstream):
     """Diff review round 2: the event is not delivered twice, so a stop reserved
     after the handler read the card must not leave the run `stopping` for good."""
     key = _card(client, tier="hard")["card_key"]
     act(client, key, "plan")
     before_stop = cards.get(key)
-    stop(client, key, before_stop.stage_runs["plan"], "plan")  # plan: stays stopping
+    upstream.fail_at("/api/plan/sessions/task-7/discard", 503)
+    stop(client, key, before_stop.stage_runs["plan"], "plan")
+    assert _entry(cards, key, "plan")["status"] == "stopping"
 
     card_intake._settle(cards, before_stop, _plan_event())
 

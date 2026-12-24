@@ -24,6 +24,11 @@ from fastapi.testclient import TestClient
 from cfactory.api_deps import action_transport_dep  # isort: skip
 
 
+# What PFactory answers for a session, both on ingest and on GET: its dumped
+# ``PlanSession``, which names ``session_id`` and no ``task_id``.
+PF_SESSION_ANSWER = {"session_id": "task-7", "status": "ingested"}
+
+
 class Upstream:
     """Records every intake POST and answers with a canned response.
 
@@ -37,6 +42,7 @@ class Upstream:
     def __init__(self, status_code: int = 200, body: dict | None = None) -> None:
         self.status_code = status_code
         self.body = {"task_id": "task-7"} if body is None else body
+        self.canned = body is None
         self.overrides: dict[str, tuple[int, dict]] = {}
         self.calls: list[tuple[str, dict]] = []
 
@@ -52,7 +58,9 @@ class Upstream:
         def handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path
             self.calls.append((path, json.loads(request.content or b"{}")))
-            code, body = self.overrides.get(path, (self.status_code, self.body))
+            pfactory = self.canned and path.startswith("/api/plan/sessions")
+            answer = PF_SESSION_ANSWER if pfactory else self.body
+            code, body = self.overrides.get(path, (self.status_code, answer))
             return httpx.Response(code, json=body)
 
         return httpx.MockTransport(handler)

@@ -76,6 +76,8 @@ STOP_TASK_ENDPOINT = "/api/tasks/{task_id}/stop"
 PF_SESSION_APPROVE = "/api/plan/sessions/{sid}/approve"
 PF_SESSION_REJECT = "/api/plan/sessions/{sid}/reject"
 PF_SESSION_PROCESS = "/api/plan/sessions/{sid}/process"
+PF_SESSION = "/api/plan/sessions/{sid}"
+PF_SESSION_DISCARD = "/api/plan/sessions/{sid}/discard"
 
 _PFACTORY = Service.PFACTORY.value
 
@@ -433,7 +435,7 @@ def _refusal_in_body(body: Any) -> str | None:
 def _do(
     client: httpx.Client, method: str, endpoint: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
-    resp = client.request(method, endpoint, json=payload)
+    resp = client.request(method, endpoint, json=None if method == "GET" else payload)
     try:
         body: Any = resp.json()
     except ValueError:

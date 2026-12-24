@@ -140,7 +140,6 @@ describe("stopping a running stage from the card", () => {
   });
 
   it.each([
-    ["plan", "dispatched"],
     ["test", "done"],
     ["test", "queued"],
   ] as const)("offers no stop for %s %s", async (stage, status) => {
@@ -150,6 +149,8 @@ describe("stopping a running stage from the card", () => {
   });
 
   it.each([
+    ["plan", "dispatched"],
+    ["plan", "stopping"],
     ["code", "dispatched"],
     ["test", "stopping"],
   ] as const)("offers a stop for %s %s", async (stage, status) => {
@@ -183,6 +184,12 @@ describe("stopping a running stage from the card", () => {
     expect(dom.window.document.getElementById(hint)?.textContent).toContain(
       "may need to be run again",
     );
+  });
+
+  it("warns that stopping a plan discards the session", async () => {
+    await show(card("plan", { status: "dispatched" }));
+    await click("Stop plan");
+    expect(text()).toContain("session is discarded");
   });
 
   it("says so when the factory refuses without a reason", async () => {
@@ -346,6 +353,20 @@ describe("stopping a running stage from the card", () => {
     await show(card("test", { status, marked_ended }));
     expect(text()).toContain(`test · ${status}`);
     expect(text().includes("marked ended, not confirmed")).toBe(said);
+  });
+
+  it.each(["dispatched", "done", "failed", "stopped"] as const)(
+    "says on a %s chip that an earlier snapshot was tested",
+    async (status) => {
+      await show(card("test", { status, reran: true }));
+      expect(text()).toContain(`test · ${status}`);
+      expect(text()).toContain("re-ran the earlier snapshot");
+    },
+  );
+
+  it("says nothing about a snapshot on an ordinary run", async () => {
+    await show(card("test", { status: "done" }));
+    expect(text()).not.toContain("earlier snapshot");
   });
 
   it("sends the mark from the backlog view too", async () => {

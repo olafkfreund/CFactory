@@ -39,6 +39,7 @@ never left sitting in ``ready`` as though it had been dispatched, never a 500.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from collections.abc import Callable
@@ -54,7 +55,15 @@ from factory_common.logsafe import sanitize_log
 from sqlalchemy.orm import Session
 
 from . import card_scope
-from .actions import STOP_TASK_ENDPOINT, PreparedAction, execute_action, task_ref
+from .actions import (
+    PF_SESSION,
+    PF_SESSION_DISCARD,
+    RECOVER_ENDPOINT,
+    STOP_TASK_ENDPOINT,
+    PreparedAction,
+    execute_action,
+    task_ref,
+)
 from .adapters.base import AdapterItem
 from .cards import Card, CardStore
 from .config import Settings, get_settings
@@ -599,6 +608,9 @@ def _merge_run(stored: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]
         return None
     if not new_attempt:
         merged = {**stored, **fields}
+        # #700: whatever writes the detail (a result, a stop, a mark, a refusal).
+        if merged.get("reran") and "detail" in fields:
+            merged["detail"] = _noted(merged, fields["detail"])
         if stored.get("run_id"):
             merged["revision"] = int(stored.get("revision") or 0) + 1
         return merged
@@ -697,6 +709,165 @@ def _dispatch_receipt(card: Card, applied_names: list[str]) -> list[dict[str, An
                 }
             )
     return receipt
+
+
+_RERUN_NOTE = "TFactory re-ran the earlier task: its spec and source are those of that run"
+
+
+def _session_id(attempt: dict[str, Any]) -> object:
+    """A plan attempt's PFactory session. Before #700 only ``listed_id`` held it."""
+    return attempt.get("upstream_id") or attempt.get("listed_id")
+
+
+def _noted(attempt: dict[str, Any], detail: object) -> object:
+    """``detail`` of a re-run, still saying which spec and source were tested (#700)."""
+    if _RERUN_NOTE in str(detail):
+        return detail
+    note = _rerun_note(attempt)
+    return f"{detail}; {note}" if detail else note
+
+
+def _rerun_note(attempt: dict[str, Any]) -> str:
+    """What a re-run says about itself, also once it has a result (#700)."""
+    if attempt.get("spec_sha"):
+        return _RERUN_NOTE
+    return f"{_RERUN_NOTE}; whether the card's text changed since then was not recorded"
+
+
+def _stopped_test(
+    entry: dict[str, Any], repository_id: int | None, spec_sha: str | None
+) -> dict[str, Any] | None:
+    """The attempt TFactory's Recover may re-run, or None (#700): the newest one
+    TFactory named, if it was stopped, marked, or a re-run that failed, in the
+    same repository and for the same card text. An attempt from before #700 has
+    no ``spec_sha``."""
+    history = entry.get("history")
+    for attempt in [entry, *(history if isinstance(history, list) else [])]:
+        if not isinstance(attempt, dict) or not attempt.get("upstream_id"):
+            continue
+        usable = (
+            (
+                attempt.get("status") == STOPPED
+                or attempt.get("marked_ended")
+                or (attempt.get("reran") and attempt.get("status") == FAILED)
+            )
+            and attempt.get("upstream_project")
+            and attempt.get("repository_id") == repository_id
+            and attempt.get("spec_sha") in (None, spec_sha)
+        )
+        return attempt if usable else None
+    return None
+
+
+def _built_since(code: dict[str, Any], attempt: dict[str, Any]) -> bool:
+    """Whether the card's code stage was sent after the source ``attempt`` tests
+    was taken (#700). Recover does not fetch, so it would test the old checkout."""
+    taken = str(attempt.get("snapshot_at") or attempt.get("dispatched_at") or "")
+    history = code.get("history")
+    return any(
+        isinstance(sent, dict) and str(sent.get("dispatched_at") or "") > taken
+        for sent in [code, *(history if isinstance(history, list) else [])]
+    )
+
+
+def _rerun_test(
+    card: Card,
+    earlier: dict[str, Any],
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> dict[str, Any]:
+    """Run TFactory's Recover on ``earlier`` (#700). TFactory refuses with 409
+    while that task may still be running. ``ok`` only when it started again, and
+    then ``body`` reads like an intake answer."""
+    ref = task_ref(str(earlier["upstream_id"]), earlier["upstream_project"])
+    action = PreparedAction(
+        kind="recover",
+        correlation_key=card.correlation_key or card.card_key,
+        target_service=Service.TFACTORY.value,
+        method="POST",
+        endpoint=RECOVER_ENDPOINT.format(task_id=quote(ref, safe=":")),
+        payload={"source": "cockpit"},
+        rationale=f"Re-run the test of {card.card_key}",
+    )
+    result = execute_action(action, settings=settings, transport=transport)
+    if not result.get("ok"):
+        return result
+    body = result.get("body")
+    data = body.get("data") if isinstance(body, dict) else None
+    if not (isinstance(data, dict) and data.get("recovered") and data.get("autoRestarted")):
+        return {**result, "ok": False}
+    return {
+        **result,
+        "reran": True,
+        "body": {
+            "task_id": earlier["upstream_id"],
+            "workspace_project_id": earlier["upstream_project"],
+        },
+    }
+
+
+def _rerun_refusal(result: dict[str, Any]) -> str:
+    """What TFactory said when it did not re-run the task, for the stage detail."""
+    body = result.get("body")
+    detail = body.get("detail") if isinstance(body, dict) else None
+    data = body.get("data") if isinstance(body, dict) else None
+    if isinstance(data, dict):
+        detail = data.get("autoRestartError") or detail
+    said = f": {detail}" if isinstance(detail, str) else ""
+    return f" (TFactory did not re-run the earlier task{said})"
+
+
+def _send_again(  # noqa: PLR0913 — the attempt, its refusal and the transport settings
+    card: Card,
+    entry: dict[str, Any],
+    refused: dict[str, Any],
+    identity: dict[str, Any],
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> tuple[dict[str, Any], str | None, str]:
+    """Answer a refused test ingest with TFactory's Recover, where that is safe
+    (#700): ``(result, note of a re-run, why the refusal stands)``. A re-run also
+    takes over what the earlier attempt recorded about itself in ``identity``."""
+    earlier = _stopped_test(entry, identity.get("repository_id"), identity.get("spec_sha"))
+    if earlier is None:
+        return refused, None, ""
+    if _built_since(_entry(_runs(card), Stage.CODE.value), earlier):
+        why = (
+            " (code ran again after the earlier test, and TFactory's re-run would test"
+            " the old source: start this test in TFactory)"
+        )
+        return refused, None, why
+    result = _rerun_test(card, earlier, settings=settings, transport=transport)
+    if not result.get("ok"):
+        return result, None, _rerun_refusal(result)
+    identity["spec_sha"] = earlier.get("spec_sha")
+    identity["snapshot_at"] = earlier.get("snapshot_at") or earlier.get("dispatched_at")
+    identity["reran"] = True
+    return result, _rerun_note(earlier), ""
+
+
+def _relay_dispatch(  # noqa: PLR0913 — the attempt and the transport settings
+    stage: Stage,
+    card: Card,
+    entry: dict[str, Any],
+    action: PreparedAction,
+    identity: dict[str, Any],
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> tuple[dict[str, Any], str | None, str]:
+    """Send ``action``; a test also records the card text it was sent with, and a
+    409 is answered by :func:`_send_again` (#700). Returns as that does."""
+    if stage is Stage.TEST:
+        text = str(action.payload.get("spec_text"))
+        identity["spec_sha"] = hashlib.sha256(text.encode()).hexdigest()
+    result = execute_action(action, settings=settings, transport=transport)
+    if stage is Stage.TEST and result.get("status_code") == 409:  # noqa: PLR2004
+        # TFactory still holds the workspace of the stopped attempt.
+        return _send_again(card, entry, result, identity, settings=settings, transport=transport)
+    return result, None, ""
 
 
 def _refused(refusal: StageRefusal, stage: Stage) -> dict[str, Any]:
@@ -854,13 +1025,16 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             "status_code": 0,
             "reason": "the stage was claimed too long ago to send safely",
         }
-    result = execute_action(action, settings=settings, transport=transport)
+    result, note, why = _relay_dispatch(
+        stage, card, entry, action, identity, settings=settings, transport=transport
+    )
     if not result.get("ok"):
         # Fail-safe and truthful: a card that could NOT enter the factory must
         # not sit in `ready` looking dispatched. It is blocked with the reason on
         # the record, and the audit entry the caller writes carries the upstream
         # status.
         reason = f"dispatch failed: HTTP {result.get('status_code', 0)}"
+        reason += why
         if agent:
             result["agent"] = agent
             reason += _agent_refusal(result)
@@ -892,13 +1066,14 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
     # the card's own stable id.
     correlation_key = card.correlation_key or ref or card.card_key
     body = result.get("body")
-    task_id = body.get("task_id") if isinstance(body, dict) else None
+    # PFactory answers its session, which has ``session_id`` and no ``task_id`` (#700).
+    id_key = "session_id" if action.target_service == Service.PFACTORY.value else "task_id"
+    task_id = body.get(id_key) if isinstance(body, dict) else None
     # TFactory's intake names its own project; `project_id` there is AIFactory's (#672).
     project = None
     if action.target_service == Service.TFACTORY.value and isinstance(body, dict):
         named = body.get("workspace_project_id") or body.get("workspaceProjectId")
         project = named if isinstance(named, str) and named else None
-    note = None
     if agent:
         result["agent"] = agent
         note = _agent_used(agent, result)
@@ -1327,11 +1502,13 @@ def _relay_stop(
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     """Ask the upstream to stop the reserved attempt: ``(stopped, reason, relay)``.
     ``relay`` is the ``execute_action`` result, or None when nothing was sent."""
-    service, upstream_id = str(entry.get("service")), entry.get("upstream_id")
-    if service == Service.PFACTORY.value:
-        return False, "upstream_stop_unsupported", None  # plan sessions have no stop route
+    service = str(entry.get("service"))
+    plan = service == Service.PFACTORY.value
+    upstream_id = _session_id(entry) if plan else entry.get("upstream_id")
     if not upstream_id:
         return False, "no_upstream_id", None
+    if plan:
+        return _discard_plan(card, entry, settings=settings, transport=transport)
     ref = task_ref(str(upstream_id), entry.get("upstream_project"))
     action = PreparedAction(
         kind="stop_stage",
@@ -1348,6 +1525,56 @@ def _relay_stop(
         return False, "upstream_refused", relay
     if relay.get("status_code") == 404:  # noqa: PLR2004 — the HTTP status itself
         return service in _NOT_RUNNING_MEANS_STOPPED, "upstream_not_running", relay
+    return False, "upstream_unconfirmed", relay
+
+
+# #700: PFactory lets a session be discarded from any status, and that would
+# rewrite the record of a plan a person already accepted.
+_PLAN_ACCEPTED = frozenset({"approved", "emitted"})
+
+
+def _discard_plan(
+    card: Card,
+    entry: dict[str, Any],
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """Stop a plan by discarding its PFactory session (#700). Answers like
+    :func:`_relay_stop`. PFactory refuses with 409 while a run holds the session."""
+    sid = quote(str(_session_id(entry)), safe="")
+    key = card.correlation_key or card.card_key
+
+    def send(method: str, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+        action = PreparedAction(
+            kind="stop_stage",
+            correlation_key=key,
+            target_service=Service.PFACTORY.value,
+            method=method,
+            endpoint=endpoint.format(sid=sid),
+            payload=payload,
+            rationale=f"Stop run {entry.get('run_id')} of {card.card_key}",
+        )
+        return execute_action(action, settings=settings, transport=transport)
+
+    # shortcut: read, then discard. A session approved in between is discarded
+    # too, until PFactory's discard takes an expected status.
+    probe = send("GET", PF_SESSION, {})
+    body = probe.get("body")
+    found = body.get("status") if probe.get("ok") and isinstance(body, dict) else None
+    if not (isinstance(found, str) and found.strip()):
+        # An unread status may be an accepted plan. Nothing was changed, so this
+        # is not an attempted stop (no ``steps``).
+        return False, "upstream_unconfirmed", {"status_code": probe.get("status_code", 0)}
+    if found in _PLAN_ACCEPTED:
+        detail = f"the plan is already {found}; PFactory keeps it"
+        return False, "upstream_refused", {"status_code": 409, "body": {"detail": detail}}
+    reason = f"Stopped from CFactory: run {entry.get('run_id')} of {card.card_key}"
+    relay = send("POST", PF_SESSION_DISCARD, {"actor": "cfactory", "reason": reason})
+    if relay.get("ok"):
+        return True, None, relay
+    if relay.get("status_code") == 409:  # noqa: PLR2004 — the HTTP status itself
+        return False, "upstream_refused", relay
     return False, "upstream_unconfirmed", relay
 
 
@@ -1390,7 +1617,10 @@ def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport 
         if verdict[0] == "ended":
             # Written past :func:`_merge_run`, like :func:`_release_stop`.
             revision = int(entry.get("revision") or 0) + 1
-            runs[stage.value] = {**entry, **verdict[1], "revision": revision}
+            taken = {**entry, **verdict[1], "revision": revision}
+            if entry.get("reran"):
+                taken["detail"] = _noted(entry, taken["detail"])
+            runs[stage.value] = taken
             return runs, _fields_after_stop(runs, verdict[1]["status"])
         runs[stage.value] = _merge_run(entry, verdict[1])
         return runs, ({"status": "blocked"} if verdict[0] == "stopped" else {})
@@ -1520,6 +1750,8 @@ def _release_stop(
             update = {"status": status, "detail": ended}
         else:
             return None  # another call's confirmed stop stands
+        if entry.get("reran"):
+            update["detail"] = _noted(entry, update["detail"])
         runs[stage.value] = {
             **entry,
             **update,
@@ -1570,6 +1802,40 @@ def _write_polled_status(store: CardStore, card: Card) -> None:
     store.update_stage_runs(card.card_key, mutate)
 
 
+def _reported_since(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
+    """Whether this stage's service reported after this attempt was sent (#700)."""
+    try:
+        sent = datetime.fromisoformat(str(entry.get("dispatched_at")))
+    except ValueError:
+        return False
+    service = STAGE_SERVICE[stage]
+    return any(
+        e.service == service
+        and e.phase != "worker"  # a heartbeat leaves the old status standing
+        and e.task_id == str(entry.get("upstream_id"))
+        and e.project_id in (None, entry.get("upstream_project"))
+        and e.updated_at
+        and e.updated_at >= sent
+        for e in item.timeline
+    )
+
+
+def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
+    """Whether the stage's slice is about an earlier run, not this attempt (#700):
+    a re-run keeps its task id, and a discarded plan session still reports."""
+    if entry.get("reran"):
+        return not _reported_since(item, stage, entry)
+    if stage is not Stage.PLAN:
+        return False
+    history = entry.get("history")
+    earlier = {
+        _session_id(old)
+        for old in (history if isinstance(history, list) else [])
+        if isinstance(old, dict)
+    } - {_session_id(entry), None}
+    return bool(earlier) and item.pfactory.task_id in earlier
+
+
 def _settle(  # noqa: PLR0913 — independent write options
     store: CardStore,
     card: Card,
@@ -1602,7 +1868,10 @@ def _settle(  # noqa: PLR0913 — independent write options
             status = getattr(item, STAGE_SERVICE[stage].value).status
             if not isinstance(entry, dict) or not status:
                 continue
-            if entry.get("run_id") != seen.get(stage.value, {}).get("run_id"):
+            # #700: the slice may also still hold an earlier run; a poll checks that itself.
+            if entry.get("run_id") != seen.get(stage.value, {}).get("run_id") or (
+                not polled and _stale(item, stage, entry)
+            ):
                 continue
             update = None
             # #696: a marked run may report after all: keep it for a person to take.
@@ -1858,7 +2127,15 @@ def apply_status(  # noqa: PLR0913
 
     def status_for(runs: dict[str, Any]) -> str | None:
         owed = any(_entry(runs, s.value).get("status") in _PENDING for s in SEQUENCE)
-        return card_status_for(item, remaining=owed, refused=_holds_refused(runs, item))
+        seen = item
+        for stage in SEQUENCE:
+            entry = _entry(runs, stage.value)
+            if entry.get("status") == DISPATCHED and _stale(item, stage, entry):
+                # #700: an earlier run's result must not block or finish the card.
+                name = STAGE_SERVICE[stage].value
+                slice_ = getattr(seen, name).model_copy(update={"status": "running"})
+                seen = seen.model_copy(update={name: slice_})
+        return card_status_for(seen, remaining=owed, refused=_holds_refused(runs, seen))
 
     status = status_for(_runs(advanced))
     if status is None or status == advanced.status:

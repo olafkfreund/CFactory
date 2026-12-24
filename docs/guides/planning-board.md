@@ -349,9 +349,10 @@ with `cfactory_get_card_stage_run` before retrying with its current revision.
 
 ### Stopping a running stage from the board
 
-A card whose `code` or `test` stage is `dispatched` or `stopping` shows
-**Stop code** or **Stop test**. The button asks for **Confirm stop** first and
-warns that the stage may need to be run again. Then it shows what the stop
+A card whose `plan`, `code` or `test` stage is `dispatched` or `stopping` shows
+**Stop plan**, **Stop code** or **Stop test**. The button asks for **Confirm
+stop** first and warns that the stage may need to be run again (for `plan`, that
+the PFactory session is discarded). Then it shows what the stop
 answered:
 
 - `stage stopped`: the stage is `stopped`, the card is `blocked`, and the stage
@@ -371,6 +372,22 @@ When TFactory answers 404 (it has no running task) or cannot be reached:
 After no answer, stopping again can still succeed. After a 404 it will most
 likely get the same answer. For `code`, a 404 from AIFactory means the task has
 ended, so the stage is `stopped`.
+
+#### Stopping a plan
+
+PFactory has no stop route for a running planner, so a stop **discards** the
+plan session. PFactory keeps it as `discarded`, and planning again starts a new
+session.
+
+- PFactory refuses (409) while a run holds the session. The stage stays
+  `dispatched`; stop again when the run ends.
+- A session PFactory shows as `approved` or `emitted` is not discarded: the stop
+  is refused. When the status cannot be read, nothing is discarded and the stage
+  stays `stopping`. A session approved in the instant between that check and the
+  discard is discarded.
+- When PFactory gives no answer, the stage stays `stopping`; stop again. This
+  also works for a `plan` stage left `stopping` by an earlier version, unless
+  that version stored no session id at all.
 
 #### Marking a run ended
 
@@ -397,22 +414,38 @@ on. The answer's `detail`, the board notice and the card's stage chip say
   not be run again. The confirm text names the result. A queued next stage does
   not start by itself: press its button.
 - A `stopping` `code` run cannot be marked, because a second build could run
-  beside it. A `plan` run cannot either: PFactory has no stop route. A run with
-  no task id cannot either: no stop can be sent for it. Only a report ends a
-  `plan` run or a run with no task id, so it can stay `stopping` for good.
+  beside it. A `plan` run is not marked: stop it again instead. A run with no
+  task id cannot be marked: the factory accepted it and no stop can be sent for
+  it. Only a report ends such a run, so it can stay `stopping` for good.
 
-**Sending the test again after a mark usually fails.** TFactory refuses a second
-test of a card while it still holds the first one's workspace, also when that run
-has finished or died (HTTP 409, the new attempt is `failed`). A workspace of a
-planner that was stopped is the exception. So do not press **Test** first: re-run
-the task in TFactory (**Recover**), and when it reports, press **Mark test
-ended** to take the result. A second run never starts beside a marked one.
+**Sending a stopped or marked test again.** Take a reported result first, if the
+stage offers one. Then press **Test**. TFactory refuses a second test of a card
+while it holds the first one's workspace (a workspace of a planner that was
+stopped is the exception). CFactory then asks TFactory's **Recover** to run that
+same task again:
+
+- The re-run tests the spec and source of the earlier run, and the stage detail
+  says so, also after a result, a stop or a mark. The stage chip reads
+  **re-ran the earlier snapshot**. TFactory does not fetch again, so
+  commits pushed since that run are **not tested**. If the card's title,
+  description or criteria changed, nothing is recovered and the new attempt is
+  `failed`: delete the task in TFactory first. A run sent before this version did
+  not record the card's text, so it is re-run without that check.
+- If the card's `code` stage was sent again after the earlier test, nothing is
+  recovered: start the test in TFactory.
+- A re-run that ends `failed` can be run again. If TFactory's answer to the
+  re-run is lost, the attempt is `failed` although the run may be going; look in
+  TFactory.
+- TFactory refuses while the task may still be running, so a second run never
+  starts beside a live one. The attempt is `failed` with TFactory's reason;
+  press **Test** again later.
+- TFactory also refuses a task that finished with results (`triaged`,
+  `triaged_empty`), and one that a dead process left in a running state. Those
+  need TFactory's portal.
 
 If the marked run was still alive, its later report is kept on the `stopped`
 stage, and you can take it the same way. Once a new attempt has replaced the
 marked one, the old result can no longer be taken.
-
-There is no button for `plan`: PFactory has no stop route.
 
 ---
 

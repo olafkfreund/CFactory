@@ -157,9 +157,18 @@ Revert the merge. No data or schema change.
 
 ## Deviations
 
-None yet.
+- Step 1: built on dev with #669 and #676 merged. The `PLR0915` finding named
+  under Tests is gone, because #676 moved the agent handling out of `_send`.
 
 ## Evidence
+
+- 1 red: `pytest tests/test_scoped_reads.py` on dev without this change → 11 failed, 43 passed
+- 1: `pytest tests/test_scoped_reads.py tests/test_card_stage_agent.py tests/test_orphaned_dispatch.py tests/test_card_stage_actions.py tests/test_card_poll_settle.py` → 244 passed
+- 2: apps/backend/cfactory/mcp.py
+- 3: docs/guides/planning-board.md
+- 4: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest tests/test_scoped_reads.py -k "re_key or key_set"` → all passed
+- O2: `pytest tests/test_scoped_reads.py -k test_aggregate_tools_run_off_the_event_loop` → all passed
 
 ## Review triage
 

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 679
 spec: spec/2026-12-23-679-tenant-audit-trail.md
 tiers:
@@ -205,3 +205,9 @@ Tried on top of 54ae840 (#669).
 - `tests/test_card_lifecycle_model.py`: 4 fail as said in step 2.
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 The install callback without a session records a failure under the tenant of a request header => fixed (51d6683216)
+- agy-plan r1 F2 _canonical must read the tenant with values.get => fixed (51d6683216)
+- agy-plan r1 F3 The Done when table leaves out tests the spec names => fixed (51d6683216)
+- agy-plan r1 F4 The rollback section leaves out the downgrade target in test_visibility.py => fixed (51d6683216)

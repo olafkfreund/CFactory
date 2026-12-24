@@ -12,9 +12,9 @@ import logging
 import os
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import cache
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from factory_common.logsafe import sanitize_log
 from sqlalchemy import DateTime, Integer, Select, String, inspect, select, text
@@ -231,6 +231,59 @@ def _already_recorded(timeline: list | None, event: CompletionEvent) -> bool:
         event.correlation_key,
         event.status,
     )
+    return False
+
+
+# Clock drift allowed between TFactory pods before a stored time is not believed.
+_CLOCK_SKEW = timedelta(minutes=5)
+# Timeline key for an event that came without a time (kept by the JSON column).
+_UNTIMED = "untimed"
+
+# Card write-backs one delivery makes before it leaves a moving item to the next.
+_APPLY_ROUNDS = 3
+
+
+def _card_input(item: WorkItem) -> tuple[list[str | None], list[CompletionEvent]]:
+    """What a card write reads. Cards that share an item use its timeline."""
+    return [getattr(item, service.value).status for service in Service], item.timeline
+
+
+def _event_time(event: CompletionEvent) -> datetime:
+    """``updated_at``, which the model fills in for every event."""
+    return event.updated_at or _now()
+
+
+def _entry(event: CompletionEvent) -> dict[str, Any]:
+    """``event`` as stored in the timeline, marked if its time is only arrival time."""
+    entry = event.model_dump(mode="json")
+    return {**entry, _UNTIMED: True} if event.untimed else entry
+
+
+def _is_older_attempt(timeline: list[dict[str, Any]] | None, event: CompletionEvent) -> bool:
+    """True if a newer TFactory result for this task is already recorded (TFactory#1718).
+
+    A rerun reuses the task id and its envelope has no attempt number, so the
+    event time is the order: reruns never overlap (TFactory#1853). Events with no
+    ``id`` (the live-feed bridge) or no time of their own (stamped on arrival)
+    take no part, and a stored time in the future is ignored, so one bad value
+    cannot freeze a task.
+    """
+    if event.service != Service.TFACTORY or not event.id or event.untimed:
+        return False
+    if _is_worker_event(event) or _is_worker_progress_event(event):
+        return False
+    latest = _now() + _CLOCK_SKEW
+    for entry in timeline or []:
+        past = CompletionEvent(**entry)
+        if (
+            past.id
+            and not entry.get(_UNTIMED)
+            and not _is_worker_event(past)
+            and (past.service, past.task_id, past.project_id)
+            == (event.service, event.task_id, event.project_id)
+            and _event_time(event) < _event_time(past) <= latest
+        ):
+            return True
     return False
 
 
@@ -562,6 +615,10 @@ class WorkItemStore:
         recorded without id-dedup rather than collapsed onto the removed legacy
         key. Returns ``(work_item, applied)``.
 
+        A late result from an older TFactory attempt (``_is_older_attempt``) is
+        added to the timeline only, in time order: the slice stays and ``applied`` is False,
+        so no card is moved.
+
         ``trusted=False`` (an event no factory key vouches for) records its writer
         without a repository, plus :data:`UNAUTHENTICATED_WRITER`.
         """
@@ -589,6 +646,26 @@ class WorkItemStore:
                     if not trusted:
                         _record(row, UNAUTHENTICATED_WRITER)
 
+                    if _is_older_attempt(row.timeline, event):
+                        # In time order: readers take the last entry as the newest.
+                        entries = list(row.timeline)
+                        at = next(
+                            i
+                            for i, entry in enumerate(entries)
+                            if _event_time(CompletionEvent(**entry)) > _event_time(event)
+                        )
+                        entries.insert(at, event.model_dump(mode="json"))
+                        row.timeline = entries
+                        logger.warning(
+                            "late TFactory result %r for %r kept in the timeline only",
+                            event.id,
+                            event.correlation_key,
+                        )
+                        # No slice changed: keep the stall clock (#105).
+                        flag_modified(row, "updated_at")
+                        session.flush()
+                        return row.to_model(), False
+
                     prev = getattr(row, event.service.value) or {}
                     if _is_worker_progress_event(event):
                         # A heartbeat is a high-frequency STREAM: it updates the
@@ -615,7 +692,7 @@ class WorkItemStore:
                     # Reassign (not .append) so SQLAlchemy detects the JSON column change.
                     row.timeline = [
                         *(row.timeline or []),
-                        event.model_dump(mode="json"),
+                        _entry(event),
                     ]
                     row.updated_at = _now()
                     session.flush()
@@ -624,6 +701,23 @@ class WorkItemStore:
                 if attempt == 1:
                     raise
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def apply_latest(self, item: WorkItem, apply: Callable[[WorkItem], object]) -> WorkItem:
+        """Run ``apply`` (the card write) until the state it used is still stored.
+
+        Two deliveries can commit in one order and write the card in the other,
+        so each one reads the item again after its own write. Returns the newest
+        item read (TFactory#1718).
+        """
+        for _ in range(_APPLY_ROUNDS):
+            apply(item)
+            latest = self.get(item.correlation_key)
+            if latest is None or _card_input(latest) == _card_input(item):
+                break
+            item = latest
+        else:
+            logger.warning("card write gave up following a fast-changing work item")
+        return item
 
     def upsert_snapshot(
         self,

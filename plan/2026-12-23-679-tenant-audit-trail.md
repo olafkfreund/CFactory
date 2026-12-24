@@ -196,13 +196,15 @@ None yet.
 
 ## Evidence
 
-Tried on top of 54ae840 (#669).
-
-- Step 1 tests: 19 failed, 90 passed on the old code; all pass with the change.
-- Each guard was removed alone on a copy, and a test failed every time.
-- `mypy --strict` on the changed modules: the same errors before and after.
-- `openapi-spec-validator` 0.9.0: OK.
-- `tests/test_card_lifecycle_model.py`: 4 fail as said in step 2.
+- 1 red: `pytest tests/test_audit_tenant.py tests/test_card_stage_actions.py` on dev without this change → 20 failed, 90 passed
+- 1: `pytest tests/test_audit_tenant.py tests/test_audit.py tests/test_visibility.py tests/test_card_stage_actions.py tests/test_investigation_store.py tests/test_notes_publication_store.py` → 200 passed
+- 1: `scripts/ratchet_lint.py` with ruff and with mypy → PASSED
+- 2: `factory verify run model-cfactory-card-lifecycle` → holds
+- 3: docs/guides/multi-tenant.md
+- O1: `pytest tests/test_audit_tenant.py` → all passed
+- O2: `pytest tests/test_audit_tenant.py` → all passed
+- O3: `pytest tests/test_audit_tenant.py tests/test_audit.py` → all passed
+- O4: `pytest tests/test_audit_tenant.py -k single` → all passed
 
 ## Review triage
 

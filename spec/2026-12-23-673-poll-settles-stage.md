@@ -54,7 +54,9 @@ a new entry field `listed_id` (from the intake answer's `task_id`,
 `af-` or `pf-` prefix), and for TFactory the card key, which is sent as
 `spec_id`. Nothing is settled when two listed rows have the id, or when two
 stage records claim it. Every card with a dispatch record in every tenant is
-counted, whether its stage is in flight or not.
+counted, whether its stage is in flight or not, soft-deleted cards too. A
+soft-deleted card itself is not settled. The write goes through the card's
+tenant-scoped store.
 
 A TFactory id repeats across TFactory projects. So a TFactory result also needs
 the entry's `upstream_project` (recorded since #672) to equal the row's project.
@@ -71,31 +73,49 @@ PFactory makes a new session id on every ingest, so the id is enough.
 Every write by the poll checks the attempt again under the card's row lock: the
 same run id, still in flight. Nothing is written when nothing changed.
 
-`_settle` already runs under the card's row lock. `_advance` had no
-reservation, so two callers could both send the queued stage. It now claims the
-stage in one locked write (`claimed_at`) before sending.
-The poller also goes on only when its own `_settle` call changed that stage:
-if an event or a stop settled it meanwhile, the poll writes nothing more. The claim lapses after
-the stop relay grace (15 s, longer than the 10 s send timeout). It applies to
-the event path too. A claim older than 5 s when the request is about to go out
-sends nothing: the same send window `stop_stage` uses. So the first request has
-ended before the claim can lapse.
+`_settle` already runs under the card's row lock. Sending had no reservation, so
+two callers could both send a queued stage. Every send now takes a claim
+(`claimed_at`) in one locked write, just before the request (decided by the
+manager on the owner's pre-approval of 2026-12-23):
+
+- A queued attempt is claimed only if it is still as the caller read it.
+- An advance also needs: no stage dispatched, failed, stopping or stopped, and
+  no earlier stage queued, in the same write.
+- While the claim is active (15 s, longer than the 10 s send timeout), a stop is
+  refused (`stop_in_progress`), and a person's `run` or stage action is refused
+  with a try-again conflict (`stage_already_running`). A `run` that read the
+  card earlier cannot requeue the stage either.
+- After that the claim has no effect. A process that died between claim and send
+  leaves a queued stage that a person can run or stop.
+- A claim older than 5 s when the request is about to go out sends nothing: the
+  same send window `stop_stage` uses.
+- The claim does not change the revision.
+
+The poller also goes on only when its own `_settle` call changed that stage: if
+an event or a stop settled it meanwhile, the poll writes nothing more.
 
 ### The card status
 
-The poll lists one stage, so it cannot map a whole work item. `_settle` sets the
-status from all stage records, in the same locked write:
+The poll lists one stage, so it cannot map a whole work item. It makes the
+slices from the stage records and uses `card_status_for`, the function an event
+uses (decided by the manager on the owner's pre-approval of 2026-12-23):
 
-| Stage records | Card status |
+| Stage record | Slice |
 |---|---|
-| any `stopping` or `stopped` | left as it is |
-| else any `dispatched` | `in_progress` |
-| else any `failed` | `blocked` |
-| else any `queued`, or only a plan is `done` | `in_progress` |
-| else | `done` |
+| `dispatched` | `running` |
+| `done` | `completed` |
+| `failed`, was dispatched | `failed` |
+| `failed`, the dispatch was refused | none: no task exists |
+| `queued` or no record | none |
+| any `stopping` or `stopped` | the card status is left as it is |
 
-With a failed stage the poll does not call `_advance`: `_advance` would only
-write `blocked`, outside the lock.
+`remaining` is true when a stage is `queued` or `dispatched`, as for an event.
+The status is written in the same locked write as the verdict, and again after
+the advance, which writes its own.
+
+A table test runs the event path and the poll path on every combination and
+compares them. One result of that rule looks wrong and is today's event
+behaviour: a finished build whose test dispatch is refused shows `done`.
 
 ### Stranded cards
 
@@ -123,6 +143,9 @@ through `_settle`, so the release restores it too.
   AIFactory has decided that it failed.
 - Map the status with `card_status_for` on the one listed stage: it cannot see a
   failed or running stage, and would mark such a card `done`.
+- A separate status rule for the poll: it drifted from the event rule.
+- Claim only in `_advance`: a person's action could still send the same stage.
+- Bump the revision on a claim: revisions of every dispatch would change.
 - Settle a TFactory entry without a project when the id looks unique: a task
   from a deleted or unknown card can share it.
 - Age from the row's `updated_at` instead of a first sighting: see "The wait".
@@ -144,9 +167,10 @@ through `_settle`, so the release restores it too.
   This includes every entry dispatched before #672.
 - The same TFactory project can hold a task with the same spec id that no card
   here sent. The fresh time is then the only guard.
-- A person's `run` or stage action does not look at the claim. Pressed while a
-  claimed send is in flight, it can send the stage again, as two such actions
-  can today.
+- Two people's actions on a stage that is not queued can still both send, as
+  today.
+- A process that dies after claiming blocks `run` and `stop` on that stage for
+  15 s.
 - A claim that is too old sends nothing. After a polled result no later poll
   retries it, so the stage stays `queued` until a person presses `run`.
 - The send window bounds a 10 s timeout that applies per network operation.
@@ -160,8 +184,9 @@ through `_settle`, so the release restores it too.
 - Each listing reads every card that has a dispatch record (cards without one
   are skipped in SQL). Fine at today's size.
 - `card_intake.py` and `cards.py` are covered by the card lifecycle model, so
-  its recorded evidence must be run again. No lifecycle rule changes; the model
-  itself was not run in the trial.
+  its recorded evidence must be run again, by the manager after the code commit.
+  No lifecycle rule changes: the model has no time and no stops, so it does not
+  learn the claim. It was not run in the trial.
 - Rows written by the new code carry three extra JSON keys. Old code ignores them.
 
 ## Verification
@@ -174,7 +199,10 @@ through `_settle`, so the release restores it too.
   another or no TFactory project, the tenant scope, an event landing during a
   poll, a broken card, a failing settle.
 - Writes: nothing is written for a stopped or newer attempt, or when nothing
-  changed. Each card status rule has a test. A stale claim sends nothing.
+  changed. The status table compares event and poll. A stale claim sends
+  nothing.
+- Claim: each sequence state blocks an advance; stop, `run` and a stage action
+  are refused during a claim and work after it.
 - O2: a late event and a second poll add no upstream call; two `_advance`
   calls from one read send one stage.
 - O3: a result dated before the dispatch changes nothing; so do `stuck`,

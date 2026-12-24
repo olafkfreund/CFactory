@@ -215,3 +215,4 @@ None yet.
 - agy-plan r1 F2 the expired test answer must be a truthy time => fixed (tests/test_live_agent_proxy.py)
 - agy-plan r1 F3 the return type is not complete for strict mypy => fixed (ad7758c18e)
 - agy-plan r1 F4 the merge order is already satisfied => rejected: only a remark, nothing to change
+- agy-diff r1: 0 findings

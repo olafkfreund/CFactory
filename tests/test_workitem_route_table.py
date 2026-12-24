@@ -10,7 +10,6 @@ The behaviour tests in test_visibility*.py cover the reads that exist today.
 import ast
 from pathlib import Path
 
-import cfactory
 from cfactory import config
 from cfactory.api_deps import copilot_dep, store_dep
 from cfactory.app import create_app
@@ -99,7 +98,7 @@ def test_only_listed_routes_read_the_unfiltered_store(monkeypatch) -> None:
 
 
 def test_no_other_module_builds_the_store() -> None:
-    package = Path(cfactory.__file__).parent
+    package = Path(config.__file__).parent
     found = {
         p.relative_to(package).as_posix()
         for p in package.rglob("*.py")

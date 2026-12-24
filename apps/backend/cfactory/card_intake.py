@@ -834,7 +834,8 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
     # TFactory's intake names its own project; `project_id` there is AIFactory's (#672).
     project = None
     if action.target_service == Service.TFACTORY.value and isinstance(body, dict):
-        project = body.get("workspace_project_id") or body.get("workspaceProjectId")
+        named = body.get("workspace_project_id") or body.get("workspaceProjectId")
+        project = named if isinstance(named, str) and named else None
     applied_names: list[str] = []
     written = _write_runs(
         store,
@@ -849,7 +850,7 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
                 # The id the upstream's task list shows (#673). The key being there
                 # also says polling may dispatch what follows this attempt.
                 "listed_id": _listed_id(body),
-                "upstream_project": project if isinstance(project, str) and project else None,
+                "upstream_project": project,
                 "detail": None,
                 **identity,
             }
@@ -865,7 +866,7 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
         or stored.get("status") != DISPATCHED
     ):
         # A concurrent dispatch, stop or replacement can make this write stale.
-        return {
+        lost = {
             "dispatched": False,
             "ok": False,
             "stage": stage.value,
@@ -873,6 +874,17 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             "status_code": result.get("status_code", 0),
             "reason": "superseded: the stage changed while it was being dispatched",
         }
+        # The upstream took the work: name it, so a person can stop it (#669).
+        orphan = _listed_id(body) or ref
+        # Only a live record counts: TFactory reuses one id for every attempt of a card.
+        live = _entry(_runs(written), stage.value)
+        ids = (live.get("upstream_id"), live.get("listed_id"), live.get("ref"))
+        held = live.get("status") in (DISPATCHED, DONE, STOPPING) and orphan in ids
+        # The same id in another TFactory project is another task (#672).
+        elsewhere = project and live.get("upstream_project") not in (None, project)
+        if orphan and (not held or elsewhere):
+            lost["orphaned_upstream_id"] = task_ref(orphan, project)
+        return lost
     if receipt := _dispatch_receipt(written, applied_names):
         result["receipt"] = receipt
     return {

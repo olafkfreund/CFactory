@@ -314,6 +314,18 @@ A refusal includes `dispatch_receipt` only when the call queued stages and those
 attempts can still be shown to the caller. A failed or superseded dispatch may
 still have reached the upstream.
 
+When the upstream accepted a send but no stage record keeps it (another send won,
+a stop landed, or the card was deleted while the request was on its way), the
+stage result carries `orphaned_upstream_id` and the audit entry has the kind
+`orphaned_dispatch`, with that id as its correlation key and the card key at the
+end of its endpoint. Nothing stops that task automatically. An org admin finds
+the entry in the audit trail; stop the task in the upstream factory, after
+checking that no other card or later attempt uses it. TFactory gives every attempt
+of a card the same id, so its id has the TFactory project in front
+(`<project>:<task>`) when the answer named one. No id is recorded when there was no answer
+(a timeout), or when the record write itself never finished (a restart, a
+database error, or the caller losing access to the card during the send).
+
 To stop an attempt from `dispatch_receipt`, pass its `stage`, `run_id` and
 `repository_id` to `cfactory_stop_card_stage`, map `revision` to
 `expected_revision`, and supply the card's `card_key`. For example, this

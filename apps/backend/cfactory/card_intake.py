@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import logging
 import re
-from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1843,6 +1842,46 @@ def _in_flight(cards: list[Card]) -> list[tuple[Card, Stage, dict[str, Any], set
     ]
 
 
+def _never_sent(attempt: dict[str, Any]) -> bool:
+    """Whether no send of this attempt can have reached its upstream."""
+    if attempt.get("status") not in (QUEUED, STOPPED):
+        return False
+    return not attempt.get("claimed_at") and not attempt.get("dispatched_at")
+
+
+def _claims(
+    rows: list[tuple[Card, bool]],
+) -> dict[tuple[Service, str, str | None], set[tuple[str, str, Stage]]]:
+    """Who may own a listed id: ``(service, id, project)`` -> the card stages.
+
+    Every attempt on record counts, in flight or not: an old one can claim the id.
+    A TFactory id repeats across its projects, so its claim is for one project
+    (``None``: not recorded), and earlier sent attempts claim theirs too.
+    """
+    claims: dict[tuple[Service, str, str | None], set[tuple[str, str, Stage]]] = {}
+    for card, _ in rows:
+        for stage in SEQUENCE:
+            if not (entry := _entry(_runs(card), stage.value)):
+                continue
+            service = STAGE_SERVICE[stage]
+            attempts = [entry]
+            if service is Service.TFACTORY:
+                history = entry.get("history") or []
+                # A test that was never sent owns nothing: keys repeat across tenants,
+                # so it would block every project. Kept if an earlier send may have landed.
+                if _never_sent(entry) and all(
+                    a.get("dispatched_at") or _never_sent(a) for a in history
+                ):
+                    attempts = []
+                attempts += [a for a in history if a.get("dispatched_at")]
+            for attempt in attempts:
+                project = attempt.get("upstream_project") if service is Service.TFACTORY else None
+                for i in _listed_ids(card, stage, attempt):
+                    owners = claims.setdefault((service, i, project), set())
+                    owners.add((card.tenant_id, card.card_key, stage))
+    return claims
+
+
 def _held(
     store: CardStore, card: Card, stage: Stage, entry: dict[str, Any], result: str | None
 ) -> bool:
@@ -1899,22 +1938,23 @@ def apply_polled(
     if not listed:
         return
     rows = cards.stage_run_cards()  # soft-deleted too: their attempts still claim ids
-    # Over every attempt on record, in flight or not: an old one can claim the id.
-    claims = Counter(
-        (STAGE_SERVICE[stage], i)
-        for card, _ in rows
-        for stage in SEQUENCE
-        if (entry := _entry(_runs(card), stage.value))
-        for i in _listed_ids(card, stage, entry)
-    )
+    claims = _claims(rows)
     for card, stage, entry, ids in _in_flight([c for c, deleted in rows if not deleted]):
         service = STAGE_SERVICE[stage]
         found = [item for i in ids for item in listed.get((service, i), [])]
-        if len(found) != 1 or claims[(service, found[0].task_id)] > 1:
+        project = None
+        if service is Service.TFACTORY:
+            # Only the row of the project the attempt was sent to can be its result.
+            project = entry.get("upstream_project")
+            if not project:
+                continue
+            found = [item for item in found if item.listed_project == project]
+        if len(found) != 1:
             continue
-        # A TFactory id repeats across its projects: it must be the one sent to.
-        project = entry.get("upstream_project")
-        if service is Service.TFACTORY and (not project or project != found[0].project_id):
+        owners = claims.get((service, found[0].task_id, project), set())
+        if project:  # an attempt with no recorded project could own the row too
+            owners = owners | claims.get((service, found[0].task_id, None), set())
+        if len(owners) > 1:
             continue
         store = cards.scoped(card.tenant_id)
         state = ServiceState(task_id=found[0].task_id, status=found[0].result)

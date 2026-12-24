@@ -58,6 +58,11 @@ async def ingest_event(  # noqa: PLR0913 — FastAPI dependency and header decla
     carries a new ``id`` and is recorded. Both ``/api/events`` and the
     RFC-documented ``/api/events/completion`` resolve here.
 
+    A TFactory result older (by event time) than one already recorded for the
+    same task is kept in the timeline, changes nothing else and also answers
+    ``duplicate`` (TFactory#1718). An event sent without a time is never late and
+    never makes another one late.
+
     An applied event is also written back onto the planning card joined to this
     correlation, if there is one (RFC-0019 §3.2) — the board is the live view of
     the same stream, not a second copy of it. That write-back is also where an
@@ -88,16 +93,14 @@ async def ingest_event(  # noqa: PLR0913 — FastAPI dependency and header decla
     work_item, applied = await run_in_threadpool(upsert)
     if applied:
         ctx = card_ops.AuditContext(audit, card_ops.SEQUENCE_ACTOR, endpoint="/api/events")
-        await run_in_threadpool(
-            partial(
-                apply_status,
-                cards,
-                work_item,
-                event=event,
-                transport=transport,
-                on_dispatch=card_ops.dispatch_recorder(ctx),
-            )
+        write_card = partial(
+            apply_status,
+            cards,
+            event=event,
+            transport=transport,
+            on_dispatch=card_ops.dispatch_recorder(ctx),
         )
+        work_item = await run_in_threadpool(store.apply_latest, work_item, write_card)
         manager = get_manager()
         await manager.broadcast_item(
             store,

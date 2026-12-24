@@ -145,15 +145,13 @@ async def handle_message(
         ctx = card_ops.AuditContext(
             get_audit_store(), card_ops.SEQUENCE_ACTOR, endpoint="/ws/upstream"
         )
-        await run_in_threadpool(
-            partial(
-                apply_status,
-                cards,
-                work_item,
-                event=event,
-                on_dispatch=card_ops.dispatch_recorder(ctx),
-            )
+        write_card = partial(
+            apply_status,
+            cards,
+            event=event,
+            on_dispatch=card_ops.dispatch_recorder(ctx),
         )
+        work_item = await run_in_threadpool(store.apply_latest, work_item, write_card)
         # #661: the row's owner, also for the socket with no org binding.
         await manager.broadcast_item(
             store,

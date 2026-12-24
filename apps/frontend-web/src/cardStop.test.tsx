@@ -49,6 +49,7 @@ let answer: object;
 let httpStatus: number;
 
 beforeEach(() => {
+  answer = { outcome: "stopped", reason: null };
   dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "https://cockpit.test/" });
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", dom.window.document);

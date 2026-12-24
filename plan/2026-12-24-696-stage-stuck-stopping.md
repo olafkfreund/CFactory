@@ -196,6 +196,18 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_card_stage_actions.py` with the code of dev → 21 failed, 90 passed
+- 1: aaaf8f7
+- 1: `pytest tests` in four parts → 2510 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails the same way on dev on this machine)
+- 2: `npm test` in apps/frontend-web → 366 passed; typecheck, lint and format check clean
+- 3: docs/guides/planning-board.md
+- 4: `factory verify run model-cfactory-card-lifecycle` → holds
+- 4: 2e1cf3a
+- O1: `pytest tests/test_card_stage_actions.py` → 111 passed
+- O2: `pytest tests/test_card_stage_actions.py` → 111 passed
+- O3: `pytest tests/test_card_stage_actions.py` → 111 passed
+- O4: `pytest tests/test_card_stage_actions.py` → 111 passed; `npm test` → 366 passed
+
 ## Review triage
 
 - agy-plan r1: 4 findings

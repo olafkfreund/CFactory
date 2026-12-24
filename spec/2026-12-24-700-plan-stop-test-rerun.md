@@ -10,12 +10,20 @@ All decisions: Decided by the manager on the owner's pre-approval of 2026-12-23.
 
 ## Design
 
+### The session id of a plan
+
+PFactory's ingest answers its dumped `PlanSession`: `session_id`, `status`, no
+`task_id`. `_send` stores `upstream_id` from `session_id` for `pfactory`, and
+from `task_id` as before for the others. An attempt from before this change has
+no `upstream_id`; for `pfactory`, `listed_id` holds the session id and is used
+(`_session_id`).
+
 ### Stop a plan
 
-`_relay_stop` for `pfactory` with an `upstream_id`:
+`_relay_stop` for `pfactory` with a session id:
 
-1. `GET /api/plan/sessions/{sid}`. Not 2xx: `upstream_unconfirmed`, nothing is
-   sent, the stage stays `stopping`.
+1. `GET /api/plan/sessions/{sid}`. Not 2xx, or a body without a text `status`:
+   `upstream_unconfirmed`, nothing is sent, the stage stays `stopping`.
 2. Status `approved` or `emitted`: handled as a 409 (`upstream_refused`).
 3. `POST .../discard` with `{"actor": "cfactory", "reason": "Stopped from
    CFactory: run <run_id> of <card>"}`. 2xx: stopped. 409: `upstream_refused`,
@@ -44,8 +52,11 @@ in TFactory.
 Accepted only when the answer has `data.recovered` and `data.autoRestarted`.
 The new attempt keeps the old TFactory ids, gets a new `run_id`, stores
 `reran: true` and says in `detail` that the spec and source are those of the
-earlier run, also after it is `done` or `failed`. Without a recorded `spec_sha`
-it adds that a change of the card's text was not recorded. Refused: the attempt
+earlier run. The note stays through a result, a stop, a refused stop and a mark:
+`_merge_run` and `_release_stop` add it back to any `detail` they write. The
+stage chip on the board reads `re-ran the earlier snapshot` (`reran` is in
+`StageRunSchema`). Without a recorded `spec_sha` the detail adds that a change of
+the card's text was not recorded. Refused: the attempt
 is `failed`, with TFactory's reason (`autoRestartError` or `detail`), as a 409
 is today. A later press tries again.
 
@@ -59,9 +70,11 @@ one), not a `worker` heartbeat, with `updated_at` at or after `dispatched_at`. A
 poll already checks this (`_fresh`). Until then the card status reads that
 stage as running, so the old result does not block the card either.
 
-A discarded plan session can report `discarded` after a new plan was sent. A
-`plan` event whose task id belongs to an earlier attempt of the stage is
-ignored the same way, for the stage and the card status.
+A discarded plan session can still report after a new plan was sent.
+`card_scope` already drops such an event, unless a stage entry of the card has
+`ref` equal to the card's key: then the item is not filtered. For that case a
+`plan` slice whose task id belongs to an earlier attempt of the stage is ignored
+the same way, for the stage and the card status.
 
 ### Lifecycle transitions
 
@@ -98,6 +111,8 @@ No new status.
   answer is the same today.
 - A Recover that answers `autoRestarted: false` leaves the task `pending` in
   TFactory, which refuses the next Recover. Only TFactory can move it.
+- A plan attempt from before this change with no `listed_id` either (before
+  #673) has no stored session id. Its stop stays `no_upstream_id`.
 - A PFactory session that no longer exists, or a PFactory without the discard
   route, leaves the plan stage `stopping` for good.
 - A second plan has a new session id while the card keeps the first key, so its
@@ -112,4 +127,5 @@ No new status.
 
 New tests in `tests/test_card_stage_rerun.py`, updated tests in
 `tests/test_card_stage_actions.py`, `cardStop.test.tsx`, and the card lifecycle
-model rerun. Fakes and SQLite only.
+model rerun. Fakes and SQLite only. The fake factory answers the PFactory door
+with `session_id` and `status`, the real shape.

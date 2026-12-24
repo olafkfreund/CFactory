@@ -15,7 +15,9 @@ and against PFactory (2f8f4bb0) and TFactory (fdb246a5) on `origin/dev`.
    `upstream_stop_unsupported`). The stage stays `stopping` and cannot be sent
    again. The reason given, that PFactory has no stop route, is out of date:
    `POST /api/plan/sessions/{id}/discard` ends a session from any status and
-   answers 409 while a run holds it.
+   answers 409 while a run holds it. Also, PFactory (`origin/dev` 2f8f4bb0)
+   answers a plan ingest with its session: `session_id`, no `task_id`. CFactory
+   stores `upstream_id` from `task_id`, so no plan attempt has one.
 2. After a test stage is marked ended, pressing **Test** sends a new ingest.
    TFactory answers 409 while the old workspace exists, unless its planner was
    stopped. The new attempt is `failed`. TFactory has a safe re-run,
@@ -38,6 +40,7 @@ and against PFactory (2f8f4bb0) and TFactory (fdb246a5) on `origin/dev`.
   its own Recover. No second run starts beside a live one.
 - **O4.** A re-run is never read as settled from the old run's result, and a
   card with changed text is not answered by the old spec.
+- **O5.** A person sees on the stage that an earlier snapshot was tested.
 
 ## Not covered
 

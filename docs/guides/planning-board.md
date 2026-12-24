@@ -1043,6 +1043,19 @@ live card the next event puts it back where the pipeline says it is. Move a card
 you want to hold by hand *out of* the factory (or accept that the pipeline owns
 it now).
 
+### When the completion event is lost
+
+The progress poll (only with `CFACTORY_LIVE_PROGRESS` on) also finishes a stage
+that is in flight, from the upstream's task list, and may dispatch the next stage
+of a run. `POST /api/refresh` does not: a read key may call it. Only a finished or
+failed result counts, and only after it has been listed for 10 minutes, so the
+event comes first; a stuck one is left to its event. The result must be from this
+attempt. A card dispatched before this existed is finished but nothing is
+dispatched after it: press `run` again.
+
+While a stage is being sent, and for at most 15 s if the sender died, `stop` and
+`run` for it are refused. Read the card again and try again.
+
 ---
 
 ## The card model: checking admission and board status exhaustively

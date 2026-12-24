@@ -943,6 +943,19 @@ class CardStore:
         with self._session() as session:
             return [self._card(row) for row in session.scalars(stmt)]
 
+    def stage_run_cards(self) -> list[tuple[Card, bool]]:
+        """``(card, soft-deleted)`` for every card with a dispatch record.
+
+        Ignores the tenant scope: the poller settles for every tenant (#673).
+        """
+        view = copy.copy(self)
+        view._tenant = None
+        stmt = view._select(include_deleted=True)
+        with self._session() as session:
+            # The poller calls this every cycle: skip undispatched cards in SQL.
+            rows = session.scalars(stmt.where(CardRow.stage_runs.cast(String) != "{}"))
+            return [(self._card(row), row.deleted_at is not None) for row in rows]
+
     def list(
         self,
         *,

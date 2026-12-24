@@ -338,11 +338,11 @@ None yet.
 ## Review triage
 
 - agy-plan r1: 5 findings
-- agy-plan r1 F1 the TFactory project is not checked and ambiguity counts only stages in flight => fixed (step 3)
-- agy-plan r1 F2 a kept sighting is written without checking the attempt under the lock => fixed (step 3)
-- agy-plan r1 F3 the status write can turn a blocked card into done => fixed (step 3)
-- agy-plan r1 F4 the claim has no send window => fixed (step 2)
-- agy-plan r1 F5 old line numbers and outcome rows without an id => fixed (updated)
+- agy-plan r1 F1 the TFactory project is not checked and ambiguity counts only stages in flight => fixed (85cc778b90)
+- agy-plan r1 F2 a kept sighting is written without checking the attempt under the lock => fixed (85cc778b90)
+- agy-plan r1 F3 the status write can turn a blocked card into done => fixed (85cc778b90)
+- agy-plan r1 F4 the claim has no send window => fixed (85cc778b90)
+- agy-plan r1 F5 old line numbers and outcome rows without an id => fixed (85cc778b90)
 - agy-plan r2: 6 findings
 - agy-plan r2 F1 [blocker] the claim does not check the other stages => fixed (b3a4712d8a)
 - agy-plan r2 F2 a stop during a send leaves paid work running => fixed (b3a4712d8a)

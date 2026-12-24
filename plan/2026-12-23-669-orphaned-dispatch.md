@@ -146,8 +146,8 @@ Revert the PR. Audit entries already written stay; the old code reads any kind.
 
 ## Evidence
 
-- 1 red: `pytest tests/test_orphaned_dispatch.py` on the old code → 5 failed, 3 passed
-- 1: `pytest tests/test_orphaned_dispatch.py` → 8 passed
+- 1 red: `pytest tests/test_orphaned_dispatch.py` on the old code → 6 failed, 4 passed
+- 1: `pytest tests/test_orphaned_dispatch.py` → 10 passed; the test files that use card_intake or card_ops → 1051 passed
 - 1: `pytest tests` → 2339 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails on plain dev on this machine too)
 - 1: `scripts/ratchet_lint.py` with ruff and with mypy → PASSED
 - 2: docs/guides/planning-board.md
@@ -160,3 +160,8 @@ Revert the PR. Audit entries already written stay; the old code reads any kind.
 - agy-plan r1: 2 findings
 - agy-plan r1 F1 the guide does not say that stopping a TFactory task needs its project => fixed (d1c810993a)
 - agy-plan r1 F2 only the dispatched state of a live record is tested => fixed (d1c810993a)
+- agy-diff r1: 4 findings
+- agy-diff r1 F1 A lost test task with the same id in another TFactory project is not named => fixed (86375744bd)
+- agy-diff r1 F2 The retry test does not hold the id in the history => fixed (86375744bd)
+- agy-diff r1 F3 The three not-an-orphan cases pass without the change => rejected: they guard against a false report, which the old code could not make
+- agy-diff r1 F4 Two test counts in the plan text are from the trial => fixed (86375744bd)

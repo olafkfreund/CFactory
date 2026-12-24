@@ -31,7 +31,7 @@ export default function PlanningBoard({
   const [filters, setFilters] = useState<CardFilters>({});
   const [query, setQuery] = useState("");
   const {
-    cards, loading, error, notice, mutate, runStage, importing, importIssues, syncState,
+    cards, loading, error, notice, mutate, runStage, stopStage, importing, importIssues, syncState,
     pendingIssues, confirmPendingIssue,
   } = useCards(filters, reloadSignal);
   const hrefOf = useIssueUrl();
@@ -126,6 +126,7 @@ export default function PlanningBoard({
                       onStage={(action) => {
                         void runStage(card.card_key, action);
                       }}
+                      onStop={(stage) => stopStage(card, stage)}
                     />
                   ))
                 )}

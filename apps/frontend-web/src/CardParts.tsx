@@ -2,9 +2,17 @@
 // (RFC-0019 Phase 1, #302): the filter bar and the card body with its move /
 // reprioritise controls. Split from cards.ts so this file exports components
 // only (react-refresh) and the two views hold nothing but their own layout.
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { fetchCardComments } from "./api";
-import type { Card, CardComment, CardFilters, CardPatch, CardStatus, PendingIssueState } from "./api";
+import type {
+  Card,
+  CardComment,
+  CardFilters,
+  CardPatch,
+  CardStage,
+  CardStatus,
+  PendingIssueState,
+} from "./api";
 import {
   CARD_STAGE_ACTIONS,
   CARD_STAGES,
@@ -140,11 +148,20 @@ export function CardStageActions({
   card,
   busy,
   onStage,
+  onStop,
 }: {
   card: Card;
   busy: boolean;
   onStage: (action: StageAction) => void;
+  onStop?: ((stage: CardStage) => Promise<void>) | undefined;
 }) {
+  // Not `plan`: PFactory has no stop route, so a stop would only leave the stage `stopping`.
+  const running = CARD_STAGES.find((s) => {
+    const run = card.stage_runs[s];
+    return (
+      s !== "plan" && run?.run_id && (run.status === "dispatched" || run.status === "stopping")
+    );
+  });
   return (
     <div className="card-pl__stages" role="group" aria-label={`Stage actions for ${card.card_key}`}>
       {CARD_STAGE_ACTIONS.map(({ key, label, hint }) => {
@@ -166,7 +183,77 @@ export function CardStageActions({
           </button>
         );
       })}
+      {onStop && running && (
+        <StopControl
+          key={String(card.stage_runs[running]?.run_id)}
+          cardKey={card.card_key}
+          stage={running}
+          busy={busy}
+          onStop={onStop}
+        />
+      )}
     </div>
+  );
+}
+
+/** Stop the running stage, asked twice like the other destructive buttons. */
+function StopControl({
+  cardKey,
+  stage,
+  busy,
+  onStop,
+}: {
+  cardKey: string;
+  stage: CardStage;
+  busy: boolean;
+  onStop: (stage: CardStage) => Promise<void>;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [sending, setSending] = useState(false);
+  const hint = useId();
+  if (!confirming) {
+    return (
+      <button
+        className="card-btn card-btn--danger"
+        type="button"
+        disabled={busy || sending}
+        aria-label={`Stop ${stage} of ${cardKey}`}
+        onClick={() => {
+          setConfirming(true);
+        }}
+      >
+        Stop {stage}
+      </button>
+    );
+  }
+  return (
+    <>
+      <span id={hint}>The stage may need to be run again.</span>
+      <button
+        className="card-btn card-btn--danger"
+        type="button"
+        aria-describedby={hint}
+        disabled={busy}
+        onClick={() => {
+          setConfirming(false);
+          setSending(true);
+          void onStop(stage).finally(() => {
+            setSending(false);
+          });
+        }}
+      >
+        Confirm stop
+      </button>
+      <button
+        className="card-btn"
+        type="button"
+        onClick={() => {
+          setConfirming(false);
+        }}
+      >
+        Keep running
+      </button>
+    </>
   );
 }
 
@@ -319,6 +406,7 @@ export function CardBody({
   onConfirmIssueState,
   onMutate,
   onStage,
+  onStop,
   onEdit,
   onDelete,
 }: {
@@ -333,6 +421,7 @@ export function CardBody({
   onConfirmIssueState?: ((pending: PendingIssueState) => Promise<void>) | undefined;
   onMutate: (patch: CardPatch) => void;
   onStage?: ((action: StageAction) => void) | undefined;
+  onStop?: ((stage: CardStage) => Promise<void>) | undefined;
   onEdit?: (() => void) | undefined;
   onDelete?: (() => void) | undefined;
 }) {
@@ -519,7 +608,7 @@ export function CardBody({
           </button>
         )}
       </div>
-      {onStage && <CardStageActions card={card} busy={busy} onStage={onStage} />}
+      {onStage && <CardStageActions card={card} busy={busy} onStage={onStage} onStop={onStop} />}
     </article>
   );
 }

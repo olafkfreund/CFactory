@@ -1,0 +1,293 @@
+// #695: a running stage can be stopped from the board, and the answer is shown as it is.
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { JSDOM } from "jsdom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CardSchema, GitConnectionsSchema } from "./api";
+import type { Card, StageRun } from "./api";
+import BacklogView from "./BacklogView";
+import { CardStageActions } from "./CardParts";
+import PlanningBoard from "./PlanningBoard";
+
+const api = vi.hoisted(() => ({
+  fetchCards: vi.fn(),
+  fetchSettings: vi.fn(),
+  fetchGitConnections: vi.fn(),
+  fetchPendingIssueStates: vi.fn(),
+  fetchCardSyncState: vi.fn(),
+  fetchProjects: vi.fn(),
+}));
+vi.mock("./api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./api")>()),
+  ...api,
+}));
+
+const card = (stage: string, run: Partial<StageRun>): Card =>
+  CardSchema.parse({
+    card_key: "FCT-42",
+    tenant_id: "default",
+    title: "hangs in TFactory",
+    acceptance_criteria: [],
+    status: "in_progress",
+    priority: 1,
+    tier: "low",
+    assignee: null,
+    milestone: null,
+    correlation_key: "FCT-42",
+    repository_id: null,
+    created_at: "2026-01-01",
+    updated_at: "2026-01-01",
+    stage_runs: {
+      [stage]: { run_id: "run-1", revision: 3, repository_id: null, ...run },
+    },
+  });
+
+let dom: JSDOM;
+let root: Root;
+let sent: { url: string; body: unknown }[];
+let answer: object;
+let httpStatus: number;
+
+beforeEach(() => {
+  dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "https://cockpit.test/" });
+  vi.stubGlobal("window", dom.window);
+  vi.stubGlobal("document", dom.window.document);
+  vi.stubGlobal("navigator", dom.window.navigator);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  sent = [];
+  httpStatus = 200;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+    if (init?.method === "POST") sent.push({ url, body: JSON.parse(init.body as string) });
+    return Promise.resolve(new Response(JSON.stringify(answer), { status: httpStatus }));
+  });
+  api.fetchSettings.mockResolvedValue({ tenant: "default" });
+  api.fetchGitConnections.mockResolvedValue(GitConnectionsSchema.parse({ connections: [] }));
+  api.fetchPendingIssueStates.mockResolvedValue([]);
+  api.fetchCardSyncState.mockResolvedValue(null);
+  api.fetchProjects.mockResolvedValue([]);
+  root = createRoot(dom.window.document.getElementById("root") as HTMLElement);
+});
+
+afterEach(() => {
+  act(() => {
+    root.unmount();
+  });
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+const text = () => dom.window.document.body.textContent;
+const button = (label: string) =>
+  [...dom.window.document.querySelectorAll("button")].find((b) => b.textContent === label);
+const click = async (label: string) => {
+  await act(async () => {
+    const found = button(label);
+    expect(found, label).toBeDefined();
+    found?.click();
+    await Promise.resolve();
+  });
+};
+const show = async (shown: Card, View: typeof PlanningBoard = PlanningBoard) => {
+  api.fetchCards.mockResolvedValue([shown]);
+  await act(async () => {
+    root.render(<View reloadSignal={0} />);
+    await Promise.resolve();
+  });
+};
+
+describe("stopping a running stage from the card", () => {
+  it("asks first, then stops exactly that attempt", async () => {
+    answer = { outcome: "stopped", reason: null };
+    await show(card("test", { status: "dispatched" }));
+
+    await click("Stop test");
+    await click("Keep running");
+    expect(sent).toEqual([]);
+
+    await click("Stop test");
+    await click("Confirm stop");
+    expect(sent).toEqual([
+      {
+        url: "/api/cards/FCT-42/actions/stop",
+        body: { stage: "test", run_id: "run-1", expected_revision: 3, repository_id: null },
+      },
+    ]);
+    await vi.waitFor(() => {
+      expect(text()).toContain("FCT-42: test stopped");
+    });
+    expect(api.fetchCards).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [
+      { outcome: "refused", reason: "upstream_refused", detail: "The verify Job has not ended" },
+      "FCT-42: test was not stopped: The verify Job has not ended",
+    ],
+    [
+      { outcome: "stop_accepted", reason: "upstream_not_running" },
+      "FCT-42: stop of test is not confirmed: the factory says it has no running task",
+    ],
+  ])("shows an answer that is not a stop: %o", async (reply, line) => {
+    answer = reply;
+    await show(card("test", { status: "dispatched" }));
+    await click("Stop test");
+    await click("Confirm stop");
+    await vi.waitFor(() => {
+      expect(text()).toContain(line);
+    });
+    expect(text()).not.toContain("test stopped");
+  });
+
+  it.each([
+    ["plan", "dispatched"],
+    ["test", "done"],
+    ["test", "queued"],
+  ] as const)("offers no stop for %s %s", async (stage, status) => {
+    await show(card(stage, { status }));
+    expect(text()).toContain("FCT-42");
+    expect(button(`Stop ${stage}`)).toBeUndefined();
+  });
+
+  it.each([
+    ["code", "dispatched"],
+    ["test", "stopping"],
+  ] as const)("offers a stop for %s %s", async (stage, status) => {
+    await show(card(stage, { status }));
+    expect(button(`Stop ${stage}`)).toBeDefined();
+  });
+
+  it("offers the same stop in the Backlog view", async () => {
+    await show(card("test", { status: "dispatched" }), BacklogView);
+    await click("Stop test");
+    await click("Confirm stop");
+    expect(sent.map((s) => s.url)).toEqual(["/api/cards/FCT-42/actions/stop"]);
+  });
+
+  it("shows why a stop request failed", async () => {
+    answer = { detail: "not allowed to stop" };
+    httpStatus = 403;
+    await show(card("test", { status: "dispatched" }));
+    await click("Stop test");
+    await click("Confirm stop");
+    await vi.waitFor(() => {
+      expect(text()).toContain("not allowed to stop");
+    });
+  });
+
+  it("warns before the confirm that the stage may need to be run again", async () => {
+    await show(card("test", { status: "dispatched" }));
+    expect(text()).not.toContain("may need to be run again");
+    await click("Stop test");
+    const hint = button("Confirm stop")?.getAttribute("aria-describedby") ?? "";
+    expect(dom.window.document.getElementById(hint)?.textContent).toContain(
+      "may need to be run again",
+    );
+  });
+
+  it("says so when the factory refuses without a reason", async () => {
+    answer = { outcome: "refused", reason: "upstream_refused" };
+    await show(card("test", { status: "dispatched" }));
+    await click("Stop test");
+    await click("Confirm stop");
+    await vi.waitFor(() => {
+      expect(text()).toContain("test was not stopped: the factory refused and gave no reason");
+    });
+  });
+
+  it("sends a null repository when the run names none", async () => {
+    answer = { outcome: "stopped", reason: null };
+    await show(card("test", { status: "dispatched", repository_id: undefined }));
+    await click("Stop test");
+    await click("Confirm stop");
+    expect(sent[0]?.body).toHaveProperty("repository_id", null);
+  });
+
+  it("sends nothing for a run without a revision", async () => {
+    await show(card("test", { status: "dispatched", revision: undefined }));
+    await click("Stop test");
+    await click("Confirm stop");
+    expect(sent).toEqual([]);
+  });
+
+  it("offers no stop for a run without a run_id", async () => {
+    await show(card("test", { status: "dispatched", run_id: undefined }));
+    expect(text()).toContain("FCT-42");
+    expect(button("Stop test")).toBeUndefined();
+  });
+
+  it("drops the old notice when the next stop request fails", async () => {
+    answer = { outcome: "stop_accepted", reason: "upstream_unconfirmed" };
+    await show(card("test", { status: "dispatched" }));
+    await click("Stop test");
+    await click("Confirm stop");
+    await vi.waitFor(() => {
+      expect(text()).toContain("is not confirmed");
+    });
+    answer = { detail: "not allowed to stop" };
+    httpStatus = 403;
+    await click("Stop test");
+    await click("Confirm stop");
+    await vi.waitFor(() => {
+      expect(text()).toContain("not allowed to stop");
+    });
+    expect(text()).not.toContain("is not confirmed");
+  });
+
+  it("drops the old error when the next stop is answered", async () => {
+    answer = { detail: "not allowed to stop" };
+    httpStatus = 403;
+    await show(card("test", { status: "dispatched" }));
+    await click("Stop test");
+    await click("Confirm stop");
+    await vi.waitFor(() => {
+      expect(text()).toContain("not allowed to stop");
+    });
+    // The re-read after the stop never ends, so only the stop itself can clear it.
+    api.fetchCards.mockReturnValue(new Promise(() => undefined));
+    answer = { outcome: "stopped", reason: null };
+    httpStatus = 200;
+    await click("Stop test");
+    await click("Confirm stop");
+    await vi.waitFor(() => {
+      expect(text()).toContain("test stopped");
+    });
+    expect(text()).not.toContain("not allowed to stop");
+  });
+
+  const actions = (run_id: string, busy: boolean) => {
+    act(() => {
+      root.render(
+        <CardStageActions
+          card={card("test", { status: "dispatched", run_id })}
+          busy={busy}
+          onStage={() => undefined}
+          onStop={() => Promise.resolve()}
+        />,
+      );
+    });
+  };
+
+  it("cannot be pressed or confirmed while the card is busy", async () => {
+    actions("run-1", true);
+    expect((button("Stop test") as HTMLButtonElement).disabled).toBe(true);
+    actions("run-1", false);
+    await click("Stop test");
+    actions("run-1", true);
+    expect((button("Confirm stop") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("asks again when another attempt replaces the run", async () => {
+    actions("run-1", false);
+    await click("Stop test");
+    actions("run-2", false);
+    expect(button("Confirm stop")).toBeUndefined();
+  });
+
+  it("cannot be pressed again while the stop is being sent", async () => {
+    vi.stubGlobal("fetch", () => new Promise<Response>(() => undefined));
+    await show(card("test", { status: "dispatched" }));
+    await click("Stop test");
+    await click("Confirm stop");
+    expect((button("Stop test") as HTMLButtonElement).disabled).toBe(true);
+  });
+});

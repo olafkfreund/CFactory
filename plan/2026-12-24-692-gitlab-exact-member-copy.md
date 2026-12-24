@@ -89,3 +89,5 @@ None yet.
 - agy-plan r1 F1 medium plan/2026-12-24-692-gitlab-exact-member-copy.md:48-49,53-56,66: Verification steps are underspecified and O2 does not fail without the change. `## Done when` and ` => fixed (89edc38f4a)
 - agy-plan r1 F2 low plan/2026-12-24-692-gitlab-exact-member-copy.md:9-12: `files:` lists only `apps/backend/runners/github/providers/gitlab_provider.py` under the vendored tree, whereas  => fixed (89edc38f4a)
 - agy-plan r1 F3 low plan/2026-12-24-692-gitlab-exact-member-copy.md:4-5: Tier `standard` is borderline against the rubric's "security ... regardless of size" rule for `heavy`, because `c => fixed (89edc38f4a)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 low tests/test_git_providers.py, tests/test_git_base_url_ssrf.py, tests/test_git_config.py, tests/test_issue_import.py, tests/test_capabilities.py, tests/test_status_writ => rejected: O2 is a regression check by design; the behaviour is tested in the hub

@@ -79,3 +79,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 medium plan/2026-12-24-692-gitlab-exact-member-copy.md:48-49,53-56,66: Verification steps are underspecified and O2 does not fail without the change. `## Done when` and ` => fixed (89edc38f4a)
+- agy-plan r1 F2 low plan/2026-12-24-692-gitlab-exact-member-copy.md:9-12: `files:` lists only `apps/backend/runners/github/providers/gitlab_provider.py` under the vendored tree, whereas  => fixed (89edc38f4a)
+- agy-plan r1 F3 low plan/2026-12-24-692-gitlab-exact-member-copy.md:4-5: Tier `standard` is borderline against the rubric's "security ... regardless of size" rule for `heavy`, because `c => fixed (89edc38f4a)

@@ -215,18 +215,22 @@ goes on in TFactory.
 
 ## Evidence
 
-Trial copy of this branch with the fix applied, not committed.
-
-- Old code with the new tests: 38 fail (36 of the 45 new cases, 2 updated
-  ones); 7 cases of `cardStop.test.tsx` fail.
-- Fixed code: rerun + actions 156 passed; intake, poll, stage and ref files 179;
-  MCP, receipt, order, fleet, guard, scope and ratchet-bar files 179. Lifecycle
-  model file 39 passed, 4 fail as step 5 says.
-- Web: 373 passed, `tsc` clean, lint 0 errors, `format:check` clean.
-- Each backend guard and the chip line were removed one at a time and a test
-  failed. Two have no failing test: `reran` in `api.ts` is typing only, and
-  the `Stage.TEST` check on the 409 branch is doubled by `upstream_project`,
-  which only test attempts have.
+- 1 red: `pytest tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` with the code of dev → 40 failed, 118 passed
+- 1: 43e17b0
+- 1: `pytest` over the whole of tests/ in four parts, before step 5 → 2554 passed, 1 skipped, 4 failed (three stale gates that step 5 clears; test_run_refuses_cfactory_from_outside_the_snapshot, which fails on dev on this machine too)
+- 2 red: `pytest tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` with the code of dev → 40 failed, 118 passed
+- 2: 43e17b0
+- 3 red: `npx vitest run src/cardStop.test.tsx` with the code of dev → 7 failed, 33 passed
+- 3: `npm test` → 373 passed
+- 3: `npm run typecheck`, `npm run lint`, `npm run format:check` and `npm run build` → no errors
+- 4: docs/guides/planning-board.md
+- 5: 711aff6
+- 5: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` → 158 passed
+- O2: `pytest tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` → 158 passed
+- O3: `pytest tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` → 158 passed
+- O4: `pytest tests/test_card_stage_rerun.py tests/test_card_stage_actions.py` → 158 passed
+- O5: `npx vitest run src/cardStop.test.tsx` → 40 passed
 
 ## Review triage
 

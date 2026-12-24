@@ -79,8 +79,8 @@ None yet.
 ## Evidence
 
 - 1: 0f3a9e21a5
-- 1: `python3 check_factory_github_drift.py --canonical <hub tree> --service apps/backend/runners/github` → OK: apps/backend/runners/github matches the canonical factor
-- O1: `python3 check_factory_github_drift.py --canonical <hub tree> --service apps/backend/runners/github` → OK: apps/backend/runners/github matches the canonical factor
+- 1: `python3 check_factory_github_drift.py --canonical <hub tree> --service apps/backend/runners/github` → OK: apps/backend/runners/github matches the canonical layer at hub commit 2b8c9b8446f5bedc74081f08b4c3bd145d8891ac
+- O1: `python3 check_factory_github_drift.py --canonical <hub tree> --service apps/backend/runners/github` → OK: apps/backend/runners/github matches the canonical layer at hub commit 2b8c9b8446f5bedc74081f08b4c3bd145d8891ac
 - O2: `pytest tests/test_git_providers.py tests/test_git_base_url_ssrf.py tests/test_git_config.py tests/test_issue_import.py tests/test_capabilities.py tests/test_status_writeback.py` → 196 passed
 
 ## Review triage

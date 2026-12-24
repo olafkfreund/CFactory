@@ -95,7 +95,7 @@ def test_alembic_upgrade_adds_one_head_and_matches_create_all(db_url, tmp_path):
     created_url = f"sqlite:///{tmp_path / 'created.db'}"
     CardStore(created_url)
     config = alembic_config(db_url)
-    assert ScriptDirectory.from_config(config).get_heads() == ["e1a6c3f0b636"]
+    assert ScriptDirectory.from_config(config).get_heads() == ["b4f7a1c92d35"]
     command.upgrade(config, "9c2f6a41d8e5")
     migrated = create_engine(db_url)
     created = create_engine(created_url)

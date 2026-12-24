@@ -2801,7 +2801,7 @@ class CardStore:
         self, audit: AuditStore | None, actor: str, *, kind: str, ok: bool
     ) -> None:
         """Append a credential access to the shared tamper-evident chain."""
-        (audit or self.audit_store()).record(
+        (audit or self.audit_store()).scoped(self.tenant).record(
             actor=actor,
             kind=kind,
             correlation_key=f"tenant:{self.tenant}",

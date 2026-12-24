@@ -211,10 +211,13 @@ def record_dispatch(ctx: AuditContext, card_key: str, result: dict[str, Any]) ->
     two things :func:`_record` fixes, so it is a separate writer. One
     implementation for all three sources: an auto-advanced stage leaves exactly
     the entry a human's button press would.
+    A nobody-typed dispatch names the card's tenant (#679): the unbound upstream
+    socket and the progress poll have none of their own.
     """
+    audit = ctx.audit.scoped(result["tenant_id"]) if "tenant_id" in result else ctx.audit
     # A send no card record points at is keyed by the upstream's own id (#669).
     orphan = str(result.get("orphaned_upstream_id") or "")
-    ctx.audit.record(
+    audit.record(
         actor=ctx.actor,
         kind="orphaned_dispatch" if orphan else "dispatch_card",
         correlation_key=orphan[:128] or str(result.get("correlation_key") or card_key),

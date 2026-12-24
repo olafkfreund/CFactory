@@ -2144,9 +2144,12 @@ def _tool_context(
         x_forwarded_id_token=request.headers.get("x-forwarded-id-token"),
         keystore=get_keystore(),
     )
+    store = cards if cards is not None else cards_store_dep(request.headers.get("X-Tenant-Id"))
     return ToolContext(
-        cards=cards if cards is not None else cards_store_dep(request.headers.get("X-Tenant-Id")),
-        audit=card_ops.AuditContext(get_audit_store(), actor, endpoint=_MCP_ENDPOINT),
+        cards=store,
+        audit=card_ops.AuditContext(
+            get_audit_store().scoped(store.tenant), actor, endpoint=_MCP_ENDPOINT
+        ),
         transport=action_transport_dep(),
         dev_open=dev_open,
         access=access,

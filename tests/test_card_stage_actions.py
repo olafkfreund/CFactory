@@ -21,17 +21,19 @@ Contract points covered:
 from __future__ import annotations
 
 import json
+from functools import partial
 
 import pytest
-from cfactory import card_intake, config, mcp
+from cards_harness import Upstream, build_client
+from cfactory import card_intake, config, mcp, upstream_ws
 from cfactory.audit import AuditStore
 from cfactory.auth import reset_keystore
-from cfactory.cards import CardStore
+from cfactory.cards import CardCreate, CardStore
 from cfactory.config import Settings
+from cfactory.models import Service
 from cfactory.store import WorkItemStore
+from cfactory.ws import ConnectionManager
 from fastapi.testclient import TestClient
-
-from cards_harness import Upstream, build_client
 
 # Not a credential: the HMAC anchor for the temp audit chain in these tests.
 _TEST_HMAC = "stage-actions-test-hmac"
@@ -476,6 +478,38 @@ def test_a_sequence_advance_is_audited_too(client, audit):
     dispatches = [e for e in reversed(audit.list()) if e.kind == "dispatch_card"]
     assert [e.target_service for e in dispatches] == ["pfactory", "aifactory"]
     assert dispatches[1].actor == "cfactory-sequence"
+
+
+@pytest.mark.parametrize("bound", [None, "acme"], ids=["unbound", "bound"])
+@pytest.mark.asyncio
+async def test_an_upstream_advance_is_audited_for_the_cards_tenant(  # noqa: PLR0913 - fixtures
+    cards, items, audit, upstream, monkeypatch, bound
+):
+    """#679: the socket may have no tenant; the card it advances always has one."""
+    monkeypatch.setenv("CFACTORY_MULTI_TENANT", "true")
+    config.reset_settings()
+    settings = Settings(intake_project_id="proj-1", multi_tenant=True)
+    monkeypatch.setattr(card_intake, "get_settings", lambda: settings)
+    monkeypatch.setattr(upstream_ws, "get_cards_store", lambda: cards)
+    monkeypatch.setattr(upstream_ws, "get_audit_store", lambda: audit)
+    monkeypatch.setattr(
+        upstream_ws,
+        "apply_status",
+        partial(card_intake.apply_status, transport=upstream.transport()),
+    )
+    acme = cards.scoped("acme")
+    card = acme.create(CardCreate(title="t", acceptance_criteria=["AC#1: x"], tier="hard"))
+    card_intake.start_sequence(acme, card, settings=settings, transport=upstream.transport())
+    raw = json.dumps(
+        {"id": "ev-plan", "correlation_key": "task-7", "task_id": "task-7", "status": "completed"}
+    )
+
+    await upstream_ws.handle_message(Service.PFACTORY, raw, items, ConnectionManager(), bound)
+
+    assert [e.kind for e in audit.scoped("acme").list()] == ["dispatch_card"]
+    assert audit.scoped("globex").list() == []
+    monkeypatch.delenv("CFACTORY_MULTI_TENANT")
+    config.reset_settings()
 
 
 # ── REST and MCP agree ────────────────────────────────────────────────────────

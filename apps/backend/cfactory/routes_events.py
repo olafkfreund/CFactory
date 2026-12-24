@@ -17,7 +17,14 @@ from starlette.concurrency import run_in_threadpool
 from . import card_ops
 from .access import CardAccess, grants_on
 from .adapters import AdapterError, BaseHTTPAdapter, hydrate, live_ids_all_orgs
-from .api_deps import action_transport_dep, adapters_dep, audit_dep, cards_store_dep, store_dep
+from .api_deps import (
+    action_transport_dep,
+    adapters_dep,
+    audit_dep,
+    cards_store_dep,
+    deployment_admin_dep,
+    store_dep,
+)
 from .audit import AuditStore
 from .auth import COCKPIT, KeyStore, extract_key, keystore_dep
 from .card_intake import apply_status
@@ -109,6 +116,7 @@ async def refresh(
     store: Annotated[WorkItemStore, Depends(store_dep)],
     access: Annotated[CardAccess, Depends(visible_access_dep)],
     adapters: Annotated[list[BaseHTTPAdapter], Depends(adapters_dep)],
+    deployment_admin: Annotated[bool, Depends(deployment_admin_dep)],
 ) -> dict[str, object]:
     """Poll every upstream service and hydrate the store. Best-effort:
     an unreachable service is reported, not fatal."""
@@ -147,5 +155,6 @@ async def refresh(
         finally:
             adapter.close()
     await get_manager().broadcast_snapshot(store, get_settings().multi_tenant)
-    # The per-service counts describe items a restricted caller may not see (#636).
-    return {"refreshed": {} if access.restricted else result}
+    # The per-service counts describe items a restricted caller may not see (#636),
+    # and they cover every tenant (#679).
+    return {"refreshed": {} if access.restricted or not deployment_admin else result}

@@ -197,3 +197,26 @@ def test_a_long_upstream_message_is_cut(client, upstream):
     detail = body["card"]["stage_runs"]["code"]["detail"]
     assert "x" * 100 in detail
     assert len(detail) < 600
+
+
+@pytest.mark.parametrize("detail", [{}, {"message": ""}, {"error": None}])
+def test_a_refusal_without_a_text_adds_nothing(client, upstream, detail):
+    upstream.overrides[CODE_DOOR] = (422, {"detail": detail})
+
+    stage = code(client, _card(client)["card_key"], agent="codex").json()["stage"]
+
+    assert stage["reason"] == "dispatch failed: HTTP 422"
+
+
+@pytest.mark.parametrize(
+    ("answer", "stored"), [("x" * 5000, "x" * 64), ({"a": 1}, None), (7, None)]
+)
+def test_an_odd_agent_in_the_answer_is_not_stored_as_it_is(client, upstream, answer, stored):
+    answers(upstream, agent=answer)
+
+    body = code(client, _card(client)["card_key"], agent="codex").json()
+
+    entry = body["card"]["stage_runs"]["code"]
+    assert entry["agent_used"] == body["stage"]["agent_used"] == stored
+    assert "not honoured" in entry["detail"]
+    assert len(entry["detail"]) < 200

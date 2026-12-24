@@ -765,9 +765,10 @@ def _agent_refusal(result: dict[str, Any]) -> str:
     """AIFactory's own sentence for a 422, to follow the reason; or nothing."""
     body = result.get("body")
     said = body.get("detail") if isinstance(body, dict) else None
-    if result.get("status_code") != HTTPStatus.UNPROCESSABLE_ENTITY or not isinstance(said, dict):
+    text = (said.get("message") or said.get("error")) if isinstance(said, dict) else None
+    if result.get("status_code") != HTTPStatus.UNPROCESSABLE_ENTITY or not text:
         return ""
-    return f": {str(said.get('message') or said.get('error'))[:500]}"
+    return f": {str(text)[:500]}"
 
 
 def _agent_used(agent: str, result: dict[str, Any]) -> str | None:
@@ -777,7 +778,8 @@ def _agent_used(agent: str, result: dict[str, Any]) -> str | None:
     keeps that task's agent: say so, and never send a second time.
     """
     body = result.get("body")
-    used = body.get("agent") if isinstance(body, dict) else None
+    named = body.get("agent") if isinstance(body, dict) else None
+    used = named[:64] if isinstance(named, str) else None
     result["agent_used"] = used
     if used == agent:
         return None
@@ -931,6 +933,7 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             "target_service": action.target_service,
             "status_code": result.get("status_code", 0),
             "reason": "superseded: the stage changed while it was being dispatched",
+            **({"agent": agent} if agent else {}),
         }
         # The upstream took the work: name it, so a person can stop it (#669).
         orphan = _listed_id(body) or ref

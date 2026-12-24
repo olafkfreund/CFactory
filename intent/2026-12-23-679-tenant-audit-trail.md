@@ -34,6 +34,8 @@ Tenant admins of a multi-tenant CFactory, its operator, and the Audit view.
 - Reuse the tenant resolution of #172, #661 and #665. No new setting.
 - Existing rows are never rewritten.
 - Keep the overlap with #673 small.
+- Not part of this issue: writes that hit another tenant's card with the same
+  `card_key`. That is CFactory #684.
 
 ## Open questions
 

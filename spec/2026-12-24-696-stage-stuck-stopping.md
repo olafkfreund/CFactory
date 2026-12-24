@@ -1,0 +1,106 @@
+---
+status: draft
+issue: 696
+intent: intent/2026-12-24-696-stage-stuck-stopping.md
+---
+
+# Spec: mark a run ended on the existing stop route
+
+## Design
+
+Decided by the manager on the owner's pre-approval of 2026-12-23.
+
+`POST /api/cards/{card_key}/actions/stop` and `cfactory_stop_card_stage` take one
+new optional boolean, `mark_ended` (default false, strict). It says
+"I checked, this run is over", and any caller with write scope can send it. Without it nothing changes. Scope, access check and
+the full run identity are those of the stop.
+
+`card_intake._reserve_stop` and `stop_stage`, with `mark_ended`:
+
+| Stored stage | Behaviour |
+|---|---|
+| `stopped` with `ended` (the factory reported the end) | after the 15 s relay grace: stage takes `done` or `failed` from `ended`, nothing is sent, outcome `ended` |
+| `stopping` | the stop is sent again first, as a normal stop |
+| then confirmed (2xx) | `stopped` as today, no mark |
+| then 409 | refused `upstream_refused`, stays `stopping`, never marked |
+| then 404, service `tfactory` | `stopped`, marked |
+| then no answer (no connection, 502, 503, 504) or no task id, `tfactory`, 15 min after the first stop request | `stopped`, marked |
+| then anything else, also 401 or 500 | `stop_accepted`, `detail` says why no mark |
+| `dispatched` or `queued` | refused `not_stopping` |
+
+Every other state and every identity mismatch answers as today.
+
+- The first stop request is stored as `stop_requested_at` in the entry (JSON). An
+  entry written before this change falls back to its `stop_relay_at`.
+- A marked entry carries `marked_ended: true` and a `detail` naming the reason.
+- A terminal report that arrives after a mark is stored as `ended` (`_settle`);
+  the status stays `stopped`. Without this the mark would lose the result. The
+  poll does not read stopped stages, so only the completion event does this.
+- Card status: a mark leaves `blocked`. Taking a result uses the same rule as a
+  refused stop's release (`_release_stop`), now one shared function. A queued next
+  stage does not start by itself; the person presses its button. Until then the
+  card shows `in_progress`.
+- Audit: the mark adds `mark_card_stage_ended` (ok) in the same transaction as the
+  write. The relayed stop keeps its `stop_card_stage` entry, with `ok` false.
+- Lifecycle: two new transitions, both only on an explicit `mark_ended` request by
+  a write-scope caller (REST or MCP, so an agent too): `stopping` to `stopped`
+  without a factory answer that confirms it, and `stopped` to `done`/`failed` from
+  the factory's own report. A report may also add `ended` to a marked entry, with
+  no change of status. The model `model-cfactory-card-lifecycle` covers no
+  stops, so it is rerun for the changed source but not extended.
+- Board: a `test` stage that is `stopping`, and a `code` or `test` stage that is
+  `stopped` with `ended`, show **Mark <stage> ended** with a second confirm. For
+  the second the confirm text names the reported result, as a stage stopped on
+  purpose can have `ended` `cancelled` and would then become `failed`. The server
+  decides; the banner shows its reason.
+
+### If the run is alive after a mark
+
+TFactory answers 409 to a second ingest while the first workspace exists, unless
+it is a stopped planner. So the new attempt is recorded `failed` and no second run
+starts (read from TFactory `dev`, `create_spec_ingest_workspace`; one replica, as
+TFactory assumes). The old run's later report is stored as `ended` and a person
+can take it. It cannot be taken once a new attempt has replaced the marked one. No
+new relay is sent for a marked run.
+
+### Sending the test again after a mark
+
+It usually fails with 409, also when the old run has finished or died. The mark
+ends the stuck state; it does not give a new run. The way out is TFactory's
+Recover on the task (`POST /api/tasks/{id}/recover`, which re-runs an ingested
+task), then taking its report. This was read from TFactory `dev`, not run.
+Follow-up to file: let CFactory start that re-run, or let TFactory accept a second
+ingest of an ended workspace.
+
+## Alternatives rejected
+
+- Treat a TFactory 404 as stopped: it answers 404 for a running verify stage.
+- Let a late `done` write `done` by itself: breaks #584's rule that a report does
+  not move a stopped run to done.
+- Mark `code` or `plan` runs without a report: AIFactory makes a new task for a
+  card without an issue number, so two builds could run. PFactory has not been
+  checked for a second-session guard.
+- A new route or MCP tool: the stop already has the identity, scope and audit.
+- A timer that marks by itself: hides a run with nobody looking.
+
+## Risks
+
+- A person marks a live test run: it keeps running. Its report is kept, but is lost
+  to the stage if the person sends the test again first.
+- A `code` stage can still stay `stopping` while AIFactory is silent; a repeat stop
+  or a report ends it. A `plan` stage (`upstream_stop_unsupported`) and a run with
+  no task id (`no_upstream_id`, `code`) are not helped by a repeat stop: only a
+  report ends them. Follow-up.
+- `fix/tf1718-completion-order` (TFactory#1718) edits `store.py`, `models.py`,
+  `routes_events.py` and `upstream_ws.py`. No source file overlaps. Both branches
+  change `verify/ledger.tsv` and `verify/history.tsv`.
+
+## Verification
+
+- O1: tests for 404, silence before and after 15 min, 401, 500, 409, confirmed
+  retry.
+- O2: tests for a late `completed` and `failed` then the mark, for a report after
+  a mark, for the 15 s grace, and for a queued next stage.
+- O3: tests for a `code` run not marked, a stale `run_id`, a second test answered
+  409.
+- O4: MCP test, audit assertions, board click-through test.

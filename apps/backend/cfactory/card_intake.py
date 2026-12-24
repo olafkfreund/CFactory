@@ -658,8 +658,11 @@ def _write_runs(
                 applied_names.clear()
             return None
         fields = dict(card_fields)
-        if fields.get("status") != "blocked" and any(
-            isinstance(run, dict) and run.get("status") in _STOP_STATES for run in runs.values()
+        if fields.get("status") != "blocked" and (
+            any(
+                isinstance(run, dict) and run.get("status") in _STOP_STATES for run in runs.values()
+            )
+            or _holds_refused(runs)
         ):
             fields.pop("status", None)
         return runs, fields
@@ -1438,6 +1441,8 @@ def _release_stop(
             # With another stage stopping or stopped the card stays ``blocked``.
             owed = any(_entry(runs, s.value).get("status") in _PENDING for s in SEQUENCE)
             fields = {"status": "in_progress" if owed else "done"}
+            if _holds_refused(runs):
+                fields = {"status": "blocked"}
         return runs, fields
 
     store.update_stage_runs(card.card_key, release)
@@ -1466,7 +1471,9 @@ def _polled_status(runs: dict[str, Any]) -> dict[str, Any]:
     if states & set(_STOP_STATES):
         return {}  # a stop owns the card status
     item = WorkItem(correlation_key="records").model_copy(update=slices)
-    status = card_status_for(item, remaining=bool(states & set(_PENDING)))
+    status = card_status_for(
+        item, remaining=bool(states & set(_PENDING)), refused=_holds_refused(runs)
+    )
     return {"status": status} if status else {}
 
 
@@ -1633,7 +1640,41 @@ def _sequence_blocks(runs: dict[str, Any], stage: Stage) -> bool:
     return any(state in (DISPATCHED, FAILED, *_STOP_STATES) for state in states)
 
 
-def card_status_for(item: WorkItem, *, remaining: bool = False) -> str | None:
+def _holds_refused(runs: dict[str, Any], item: WorkItem | None = None) -> bool:
+    """Whether a stage's dispatch was refused and the card still waits on it (#689).
+
+    A refused attempt is ``failed`` with no ``dispatched_at``. A later stage sent
+    anyway means a person went past it, unless a queued stage is left with nothing
+    running: that one never starts behind a failed stage.
+
+    A send whose answer was lost looks the same. It is told apart in one case only:
+    ``item`` has a status for the stage's service and no attempt of the stage was
+    ever dispatched, so the report can be of no earlier attempt.
+    """
+    entries = [_entry(runs, s.value) for s in SEQUENCE]
+    states = [e.get("status") for e in entries]
+    stalled = QUEUED in states and DISPATCHED not in states
+    return any(
+        e.get("status") == FAILED
+        and not e.get("dispatched_at")
+        and (stalled or not any(x.get("dispatched_at") for x in entries[i + 1 :]))
+        and not (item and _reported_unsent(item, stage, e))
+        for i, (stage, e) in enumerate(zip(SEQUENCE, entries, strict=True))
+    )
+
+
+def _reported_unsent(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
+    """Whether ``stage``'s service reports on a stage that no attempt ever dispatched."""
+    if not getattr(item, STAGE_SERVICE[stage].value).status:
+        return False
+    # shortcut: history keeps five attempts; keep a flag if a stage is retried more.
+    history = entry.get("history") or []
+    return not any(isinstance(a, dict) and a.get("dispatched_at") for a in history)
+
+
+def card_status_for(
+    item: WorkItem, *, remaining: bool = False, refused: bool = False
+) -> str | None:
     """Map a work item's live PARR state onto the card status enum.
 
     The card contract has five columns and gains none here, so PARR's richer
@@ -1647,7 +1688,12 @@ def card_status_for(item: WorkItem, *, remaining: bool = False) -> str | None:
     card that flashed ``done`` the moment planning finished and then walked itself
     back when coding started would simply be lying to the board. A finished PLAN
     is never a verdict either, sequence or no sequence: the build comes next.
+
+    ``refused`` says a stage could not be sent (:func:`_holds_refused`). The card
+    is ``blocked`` then, whatever the slices say.
     """
+    if refused:
+        return "blocked"
     for attr in _STAGE_ORDER:
         status = getattr(item, attr).status
         if not status:
@@ -1724,7 +1770,12 @@ def apply_status(  # noqa: PLR0913
     advanced = _advance(
         cards, settled, settings=settings, transport=transport, on_dispatch=on_dispatch
     )
-    status = card_status_for(item, remaining=bool(pending_stages(advanced)))
+
+    def status_for(runs: dict[str, Any]) -> str | None:
+        owed = any(_entry(runs, s.value).get("status") in _PENDING for s in SEQUENCE)
+        return card_status_for(item, remaining=owed, refused=_holds_refused(runs, item))
+
+    status = status_for(_runs(advanced))
     if status is None or status == advanced.status:
         return advanced if advanced != card else None
     wrote = False
@@ -1738,8 +1789,11 @@ def apply_status(  # noqa: PLR0913
             for s in SEQUENCE
         ):
             return None
+        fresh = status_for(runs)  # the records may have changed since the read above
+        if fresh is None:
+            return None
         wrote = True
-        return runs, {"status": status}
+        return runs, {"status": fresh}
 
     updated = cards.update_stage_runs(card.card_key, mutate, correlation_key=key)
     if not wrote:

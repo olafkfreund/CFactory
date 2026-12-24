@@ -314,6 +314,18 @@ A refusal includes `dispatch_receipt` only when the call queued stages and those
 attempts can still be shown to the caller. A failed or superseded dispatch may
 still have reached the upstream.
 
+When the upstream accepted a send but no stage record keeps it (another send won,
+a stop landed, or the card was deleted while the request was on its way), the
+stage result carries `orphaned_upstream_id` and the audit entry has the kind
+`orphaned_dispatch`, with that id as its correlation key and the card key at the
+end of its endpoint. Nothing stops that task automatically. An org admin finds
+the entry in the audit trail; stop the task in the upstream factory, after
+checking that no other card or later attempt uses it. TFactory gives every attempt
+of a card the same id, so its id has the TFactory project in front
+(`<project>:<task>`) when the answer named one. No id is recorded when there was no answer
+(a timeout), or when the record write itself never finished (a restart, a
+database error, or the caller losing access to the card during the send).
+
 To stop an attempt from `dispatch_receipt`, pass its `stage`, `run_id` and
 `repository_id` to `cfactory_stop_card_stage`, map `revision` to
 `expected_revision`, and supply the card's `card_key`. For example, this
@@ -1042,6 +1054,25 @@ never fights a human: it writes the mapped status, so if you manually move a
 live card the next event puts it back where the pipeline says it is. Move a card
 you want to hold by hand *out of* the factory (or accept that the pipeline owns
 it now).
+
+The card must still hold the event's `correlation_key` when it is written. If
+you re-key a card while an event for its old key is being handled, that event
+leaves it alone. A stage that is already being sent is still recorded, and the
+card keeps the new key.
+
+### When the completion event is lost
+
+The progress poll (only with `CFACTORY_LIVE_PROGRESS` on) also finishes a stage
+that is in flight, from the upstream's task list, and may dispatch the next stage
+of a run. `POST /api/refresh` does not: a read key may call it. Only a finished or
+failed result counts, and only after it has been listed for 10 minutes, so the
+event comes first; a stuck one is left to its event. The result must be from this
+attempt, and for a test stage from the TFactory project it was sent to. A card
+dispatched before this existed is finished but nothing is
+dispatched after it: press `run` again.
+
+While a stage is being sent, and for at most 15 s if the sender died, `stop` and
+`run` for it are refused. Read the card again and try again.
 
 ---
 

@@ -354,6 +354,32 @@ If you only want a build, `POST /api/cards/{key}/actions/code` skips planning
 and its criteria parser entirely — step 1 above stops mattering. Read the
 warning before assuming `Run all` is the neutral choice.
 
+#### Choosing the coding agent
+
+`actions/code` and `actions/run` (MCP: `cfactory_code_card`, `cfactory_run_card`)
+accept an optional agent for the code stage:
+
+```
+POST /api/cards/{key}/actions/code
+{"agent": "codex"}        # claude | codex | antigravity
+```
+
+Without it nothing changes: the tier picks the model. Any other value is a 422
+`invalid_agent` and nothing is sent. With `run`, the choice is stored on the
+queued code stage and used when the sequence reaches it. A later `run` without
+`agent` keeps it while the stage is still queued; a failed or stopped code stage
+drops it. If the code stage already completed, `warnings` says the agent was
+ignored. It shows in `stage_runs`, `dispatch_receipt` and the audit entry's
+endpoint (`?agent=`).
+
+AIFactory needs [AIFactory#2401](https://github.com/olafkfreund/AIFactory/issues/2401).
+If AIFactory has no login or runtime for the agent it answers 422
+`agent_unavailable`: the stage is `failed`, the card is blocked and the reason
+carries AIFactory's message. An older AIFactory ignores the field, and an issue
+that already has a task keeps that task's agent. In both cases the build stands,
+no second task is started, and the reply's `warnings` and the stage's `detail`
+say the agent was not honoured (`agent_used` is what AIFactory answered).
+
 #### Scoping what imports at all
 
 `CFACTORY_IMPORT_LABELS` narrows the backfill to a comma-separated label list.

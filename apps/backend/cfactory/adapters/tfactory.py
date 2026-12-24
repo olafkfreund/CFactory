@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from cfactory.models import Service
+from cfactory.status_taxonomy import is_terminal
 
 from .base import AdapterError, AdapterItem, BaseHTTPAdapter, created_at_of, first
 
@@ -130,12 +131,15 @@ class TFactoryAdapter(BaseHTTPAdapter):
         if task_id is None:
             return None
         project_id = first(row, "project_id", "projectId")
+        status = first(row, "status")
         return AdapterItem(
+            result=status if status and is_terminal(status) else None,
+            result_at=first(row, "updated_at"),
             project_id=project_id if isinstance(project_id, str) and project_id else None,
             correlation_key=str(first(row, "correlation_key", "correlationKey") or task_id),
             service=self.service,
             task_id=str(task_id),
-            status=first(row, "status"),
+            status=status,
             phase=first(row, "phase"),
             title=first(row, "title", "name"),
             repo=first(row, "repo"),  # W5 (#218): target repo owner/name

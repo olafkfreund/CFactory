@@ -37,9 +37,12 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from . import card_intake
 from .access import TENANT_ACCESS, CardAccess
+from .adapters.base import AdapterItem
 from .audit import AuditStore
 from .card_intake import (
+    AGENTS,
     STOPPED,
     InvestigationCardError,
     dispatch_stage,
@@ -124,6 +127,19 @@ class StageRefusedError(Exception):
         self.dispatch_receipt = dispatch_receipt
 
 
+INVALID_AGENT_MESSAGE = f"agent must be one of {', '.join(AGENTS)}"
+
+
+class InvalidAgentError(Exception):
+    """``agent`` is not one of the coding agents a caller may name (#676)."""
+
+
+def _checked_agent(agent: object) -> str | None:
+    if agent is None or (isinstance(agent, str) and agent in AGENTS):
+        return agent
+    raise InvalidAgentError(INVALID_AGENT_MESSAGE)
+
+
 class UnknownStageError(Exception):
     """The caller named something that is not a plan/code/test stage."""
 
@@ -196,12 +212,16 @@ def record_dispatch(ctx: AuditContext, card_key: str, result: dict[str, Any]) ->
     implementation for all three sources: an auto-advanced stage leaves exactly
     the entry a human's button press would.
     """
+    # A send no card record points at is keyed by the upstream's own id (#669).
+    orphan = str(result.get("orphaned_upstream_id") or "")
     ctx.audit.record(
         actor=ctx.actor,
-        kind="dispatch_card",
-        correlation_key=str(result.get("correlation_key") or card_key),
+        kind="orphaned_dispatch" if orphan else "dispatch_card",
+        correlation_key=orphan[:128] or str(result.get("correlation_key") or card_key),
         target_service=str(result.get("target_service", _SELF)),
-        endpoint=f"{ctx.endpoint}/{card_key}",
+        # The audit row has no column of its own for the agent asked for (#676).
+        endpoint=f"{ctx.endpoint}/{card_key}"
+        + (f"?agent={result['agent']}" if result.get("agent") else ""),
         status_code=int(result.get("status_code", 0)),
         ok=bool(result.get("ok", False)),
     )
@@ -215,6 +235,24 @@ def dispatch_recorder(ctx: AuditContext) -> Callable[[str, dict[str, Any]], None
         record_dispatch(ctx, card_key, result)
 
     return sink
+
+
+def settle_polled(
+    cards: CardStore,
+    audit: AuditStore,
+    items: list[AdapterItem],
+    *,
+    endpoint: str,
+    transport: httpx.BaseTransport | None = None,
+) -> None:
+    """Finish card stages from an upstream listing, audit-chained like an event (#673)."""
+    ctx = AuditContext(audit, SEQUENCE_ACTOR, endpoint=endpoint)
+    try:
+        card_intake.apply_polled(
+            cards, items, transport=transport, on_dispatch=dispatch_recorder(ctx)
+        )
+    except Exception:  # noqa: BLE001 — settling must not stop the poll
+        logger.warning("polled settle failed", exc_info=True)
 
 
 def _github(
@@ -924,6 +962,7 @@ def run_card_stage(  # noqa: PLR0913 — independent authorization and operation
     *,
     transport: httpx.BaseTransport | None = None,
     access: CardAccess = TENANT_ACCESS,
+    agent: object = None,
 ) -> dict[str, object]:
     """Push one card into ONE named stage — ``plan``, ``code`` or ``test``.
 
@@ -936,18 +975,22 @@ def run_card_stage(  # noqa: PLR0913 — independent authorization and operation
     parsed = parse_stage(stage)
     if parsed is None:
         raise UnknownStageError(stage)
+    agent = _checked_agent(agent)
     card = visible_card(store, card_key, access, "member")
-    result = dispatch_stage(_checked_git(store, access), card, parsed, transport=transport)
+    result = dispatch_stage(
+        _checked_git(store, access), card, parsed, transport=transport, agent=agent
+    )
     return _finish_stage_action(store, ctx, card_key, result, access)
 
 
-def run_card_sequence(
+def run_card_sequence(  # noqa: PLR0913 — independent authorization and operation inputs
     store: CardStore,
     ctx: AuditContext,
     card_key: str,
     *,
     transport: httpx.BaseTransport | None = None,
     access: CardAccess = TENANT_ACCESS,
+    agent: object = None,
 ) -> dict[str, object]:
     """Push one card through plan -> code -> test.
 
@@ -957,12 +1000,14 @@ def run_card_sequence(
     step. Stages already complete are skipped, so this resumes a part-finished or
     failed card instead of restarting it.
     """
+    agent = _checked_agent(agent)
     card = visible_card(store, card_key, access, "member")
     result = start_sequence(
         _checked_git(store, access),
         card,
         transport=transport,
         enforce_project=access.mode == "grants",
+        agent=agent,
     )
     return _finish_stage_action(store, ctx, card_key, result, access)
 

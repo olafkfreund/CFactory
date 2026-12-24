@@ -480,14 +480,27 @@ def test_a_sequence_advance_is_audited_too(client, audit):
     assert dispatches[1].actor == "cfactory-sequence"
 
 
+@pytest.fixture
+def tenants_on(monkeypatch):
+    monkeypatch.setenv("CFACTORY_MULTI_TENANT", "true")
+    config.reset_settings()
+    yield
+    monkeypatch.delenv("CFACTORY_MULTI_TENANT")
+    config.reset_settings()
+
+
 @pytest.mark.parametrize("bound", [None, "acme"], ids=["unbound", "bound"])
 @pytest.mark.asyncio
 async def test_an_upstream_advance_is_audited_for_the_cards_tenant(  # noqa: PLR0913 - fixtures
-    cards, items, audit, upstream, monkeypatch, bound
+    cards,
+    items,
+    audit,
+    upstream,
+    monkeypatch,
+    bound,
+    tenants_on,  # noqa: ARG001
 ):
     """#679: the socket may have no tenant; the card it advances always has one."""
-    monkeypatch.setenv("CFACTORY_MULTI_TENANT", "true")
-    config.reset_settings()
     settings = Settings(intake_project_id="proj-1", multi_tenant=True)
     monkeypatch.setattr(card_intake, "get_settings", lambda: settings)
     monkeypatch.setattr(upstream_ws, "get_cards_store", lambda: cards)
@@ -508,8 +521,6 @@ async def test_an_upstream_advance_is_audited_for_the_cards_tenant(  # noqa: PLR
 
     assert [e.kind for e in audit.scoped("acme").list()] == ["dispatch_card"]
     assert audit.scoped("globex").list() == []
-    monkeypatch.delenv("CFACTORY_MULTI_TENANT")
-    config.reset_settings()
 
 
 # ── REST and MCP agree ────────────────────────────────────────────────────────

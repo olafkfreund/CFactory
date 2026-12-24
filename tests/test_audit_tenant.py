@@ -125,12 +125,20 @@ def test_refresh_counts_are_for_the_deployment(api, multi):
     assert "aifactory" in api.post("/api/refresh").json()["refreshed"]
 
 
-def test_the_tenant_is_signed(tmp_path, monkeypatch):
+@pytest.fixture
+def tenants_on(monkeypatch):
     monkeypatch.setenv("CFACTORY_MULTI_TENANT", "true")
     config.reset_settings()
+    yield
+    monkeypatch.delenv("CFACTORY_MULTI_TENANT")
+    config.reset_settings()
+
+
+@pytest.mark.parametrize(("owner", "forged"), [("acme", "globex"), ("acme", None), (None, "acme")])
+def test_the_tenant_is_signed(tmp_path, tenants_on, owner, forged):  # noqa: ARG001 - fixture
     url = f"sqlite:///{tmp_path / 'signed.db'}"
     store = AuditStore(url, hmac_secret="test-chain-secret")  # noqa: S106 - a test key
-    entry = store.scoped("acme").record(
+    entry = (store.scoped(owner) if owner else store).record(
         actor="local",
         kind="recover",
         correlation_key="1",
@@ -142,11 +150,9 @@ def test_the_tenant_is_signed(tmp_path, monkeypatch):
     assert store.verify() == []
     engine = create_engine(url)
     with engine.begin() as conn:
-        conn.execute(text("UPDATE audit_entries SET tenant_id = 'globex'"))
+        conn.execute(text("UPDATE audit_entries SET tenant_id = :t"), {"t": forged})
     engine.dispose()
     assert store.verify() == [entry.id]
-    monkeypatch.delenv("CFACTORY_MULTI_TENANT")
-    config.reset_settings()
 
 
 def test_a_credential_read_belongs_to_the_card_stores_tenant(tmp_path, audit, multi):
@@ -181,11 +187,16 @@ def test_an_existing_database_gains_the_column_and_keeps_its_chain(tmp_path):
     engine.dispose()
 
 
-def test_an_mcp_write_belongs_to_the_callers_tenant(tmp_path, audit, multi, monkeypatch):
+@pytest.mark.parametrize("given", [True, False])
+def test_an_mcp_write_belongs_to_the_callers_tenant(  # noqa: PLR0913 - fixtures
+    tmp_path, audit, multi, monkeypatch, given
+):
     monkeypatch.setattr(mcp, "get_audit_store", lambda: audit)
     cards = CardStore(f"sqlite:///{tmp_path / 'cards.db'}")
     request = Request({"type": "http", "headers": [(b"x-tenant-id", b"acme")]})
-    ctx = mcp._tool_context(request, dev_open=True, cards=cards.scoped("acme") if multi else cards)
+    monkeypatch.setattr(api_deps, "get_cards_store", lambda: cards)
+    passed = cards.scoped("acme") if multi else cards
+    ctx = mcp._tool_context(request, dev_open=True, cards=passed if given else None)
     ctx.audit.audit.record(
         actor="local",
         kind="k",

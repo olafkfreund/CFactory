@@ -84,8 +84,7 @@ that is not queued is also not part of this change.
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 a lost send is named | `test_the_losing_send_leaves_its_upstream_id`, `test_a_card_deleted_during_the_send_leaves_the_upstream_id` | pre-merge |
-| O1 an id only history holds is named | `test_an_id_only_an_earlier_attempt_holds_is_an_orphan` | pre-merge |
+| O1 a lost send is named | `test_the_losing_send_leaves_its_upstream_id`, `test_a_card_deleted_during_the_send_leaves_the_upstream_id`, `test_an_id_only_an_earlier_attempt_holds_is_an_orphan` | pre-merge |
 | O2 a live recorded task is not reported | `test_an_id_the_record_already_holds_is_not_an_orphan` | pre-merge |
 
 ## Steps
@@ -99,12 +98,12 @@ that is not queued is also not part of this change.
    - `tests/test_orphaned_dispatch.py`: two senders (not queued; queued with a
      lapsed claim), a delete during the send (task id answer, and a long
      `correlation_key` only answer), a deleted TEST retry whose id is in history,
-     one task id for both sends.
+     one task id for both sends with the record dispatched, done and stopping.
    - verify by `pytest -q -o "pythonpath=apps/backend tests" tests/test_orphaned_dispatch.py tests/test_dispatch_receipt.py tests/test_card_stage_actions.py tests/test_card_poll_settle.py tests/test_card_intake.py`
    - Deps: none
 2. `docs/guides/planning-board.md`, "Dispatch receipt": a paragraph on
-   `orphaned_upstream_id` and `orphaned_dispatch`, what to do with it, and which
-   sends leave no id. The repository keeps no changelog, and `openapi.yaml` does
+   `orphaned_upstream_id` and `orphaned_dispatch`, what to do with it (a
+   TFactory id also needs its project to be stopped), and which sends leave no id. The repository keeps no changelog, and `openapi.yaml` does
    not list audit kinds or stage result keys.
    - verify by reading the diff
    - Deps: 1

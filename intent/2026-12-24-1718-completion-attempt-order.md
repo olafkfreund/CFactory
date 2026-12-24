@@ -24,6 +24,8 @@ are TFactory's.
 - **O1.** A late event from an older attempt does not replace a newer attempt's
   result in CFactory and does not move the card.
 - **O2.** Events that carry no order are accepted as today.
+- **O3.** The card ends with the status of the item CFactory stores last, also
+  when two deliveries are handled at once.
 
 ## Affected users and systems
 
@@ -44,5 +46,10 @@ None open. Decided by the manager on the owner's pre-approval of 2026-12-23:
    `dispatch_id` is random and only feeds the event id. `time` is the moment the
    run reached its end, and reruns do not overlap (TFactory#1853). A new field
    in both repositories is not worth it.
-2. The rule covers TFactory only. The `time` meaning of the other services was
+2. An event sent without a time takes no part in the ordering, in both
+   directions: it is applied, and once stored it blocks no later event.
+3. Two deliveries at once can already leave the older status on the card on
+   `dev`, without any late event. A forced interleaving shows it. This task
+   closes it, because O1 does not hold without it.
+4. The rule covers TFactory only. The `time` meaning of the other services was
    not checked, and the issue is about TFactory reruns.

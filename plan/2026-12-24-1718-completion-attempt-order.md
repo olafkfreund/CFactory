@@ -4,7 +4,9 @@ issue: 1718
 spec: spec/2026-12-24-1718-completion-attempt-order.md
 tiers:
   1: "heavy - concurrency: decides which of two deliveries becomes the verdict"
-  2: "light - two short paragraphs in the API description and one guide"
+  2: "heavy - concurrency: orders two card writes"
+  3: "light - two short paragraphs in the API description and one guide"
+  4: "light - run the existing model check and commit its ledger lines"
 reviewers:
   - agy (plan) # default plan review
   - agy (diff) # a provider other than the implementer
@@ -12,12 +14,17 @@ files:
   - intent/2026-12-24-1718-completion-attempt-order.md
   - spec/2026-12-24-1718-completion-attempt-order.md
   - plan/2026-12-24-1718-completion-attempt-order.md
+  - apps/backend/cfactory/models.py
   - apps/backend/cfactory/store.py
   - apps/backend/cfactory/routes_events.py
+  - apps/backend/cfactory/upstream_ws.py
   - tests/test_event_attempt_order.py
   - tests/test_card_intake.py
+  - tests/test_upstream_ws.py
   - openapi.yaml
   - docs/architecture.md
+  - verify/ledger.tsv
+  - verify/history.tsv
 dependencies: []
 ---
 
@@ -27,66 +34,127 @@ A rerun reports under the same task id, and `upsert_from_event` applies events i
 arrival order. A late older result replaces the newer one and moves the card.
 This is outcome O5 of the TFactory#1718 epic.
 
+A second fault is on `dev` today. The card is written after the row lock is
+released. An older delivery that is stored first can write the card last.
+
 Decided by the manager on the owner's pre-approval of 2026-12-23:
 
 - Order by event time (`updated_at`, filled from `time`). The envelope has no
   attempt number. Reruns do not overlap (TFactory#1853). No TFactory change.
-- A TFactory event is late when it has an `id`, is not a worker event or a
-  `worker_progress` heartbeat, and the
-  timeline holds a TFactory event with an `id` (not a worker event), the same
-  `task_id` and `project_id`, and a later time that is at most 5 minutes ahead
-  of now.
-- A late event is added to the timeline only, before the first later entry.
-  `applied` is False: no card write, no sequence step, no push. The API answers
-  `duplicate`. A warning is logged.
+- A TFactory event is late when all of this holds. It has an `id` and a time of
+  its own. It is not a worker event or a `worker_progress` heartbeat. The
+  timeline holds a TFactory event with an `id` and a time of its own, not a
+  worker event, with the same `task_id` and `project_id`. That time is strictly
+  later (the same instant is not late) and at most 5 minutes ahead of now.
+- A late event is added to the timeline only. It goes before the first entry,
+  of any service, with a later time. `applied` is False: no card write, no
+  sequence step, no push. `updated_at` stays. The API answers `duplicate`. A
+  warning is logged.
+- An event sent with no `time` and no `updated_at` takes no part, both ways. Its
+  timeline entry carries `"untimed": true`. No migration. Older entries have no
+  mark and keep their meaning.
+- After each card write the item is read again. If a slice status changed, the
+  card is written again, at most 3 writes. No lock is added.
 - Known limit: a result judged late is not resent, so it never reaches the
   slice. See the spec risks.
-- Everything else, including events without a time or an id, applies as today.
-- No database change and no migration.
+- Everything else applies as today.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 A late older event does not replace the newer result or move the card | `tests/test_event_attempt_order.py`, the two `late_older_attempt` tests; `tests/test_card_intake.py::test_a_late_older_tfactory_result_does_not_move_the_card` | pre-merge |
-| O2 Events without an order are accepted as today | `tests/test_event_attempt_order.py`, `test_events_outside_the_rule_apply_as_before` and `test_worker_idless_and_other_service_events_are_not_ordered` | pre-merge |
+| O2 Events without an order are accepted as today | `tests/test_event_attempt_order.py`: `test_events_outside_the_rule_apply_as_before`, `test_worker_idless_and_other_service_events_are_not_ordered`, `test_an_incoming_event_without_a_time_is_applied`, `test_a_stored_event_without_a_time_blocks_nothing` | pre-merge |
+| O3 The card ends with the status of the stored item | `tests/test_card_intake.py::test_an_older_card_write_that_lands_last_is_redone`; `tests/test_upstream_ws.py::test_an_overtaken_relay_message_writes_the_card_again` | pre-merge |
 
 ## Steps
 
-1. `apps/backend/cfactory/store.py`: import `timedelta`. Above
-   `_apply_worker_progress` add `_CLOCK_SKEW = timedelta(minutes=5)` and
-   `_is_older_attempt(timeline, event)` with the rule above. In
-   `upsert_from_event`, after the writer is recorded and before
-   `prev = getattr(...)`, insert a late event before the first later timeline
-   entry, log a warning, set
-   `updated_at`, flush and return `(row.to_model(), False)`. Say so in the
-   docstring. Add `tests/test_event_attempt_order.py` and the card test in
-   `tests/test_card_intake.py`.
-   → verify by `python -m pytest -q -o "pythonpath=apps/backend tests" tests/test_event_attempt_order.py tests/test_card_intake.py tests/test_event_ingest_idempotency.py tests/test_store.py tests/test_store_concurrency.py`
+Write the tests of a step first and see them fail. Run tests with
+`python -m pytest -q -o "pythonpath=apps/backend tests" <files>`.
+
+1. The ordering rule.
+   - `apps/backend/cfactory/models.py`, `CompletionEvent`: add a private
+     `_untimed: bool = PrivateAttr(default=False)` with a read-only property
+     `untimed`. In `_reconcile_timestamps`, before the backfill, set it to
+     `self.time is None and self.updated_at is None`.
+   - `apps/backend/cfactory/store.py`: import `timedelta`. Above
+     `_apply_worker_progress` add `_CLOCK_SKEW = timedelta(minutes=5)`,
+     `_UNTIMED = "untimed"`, `_entry(event)` (the JSON dump, plus
+     `"untimed": True` when untimed) and `_is_older_attempt(timeline, event)`
+     with the rule above. The normal timeline append uses `_entry`.
+   - In `upsert_from_event`, after the writer is recorded and before
+     `prev = getattr(...)`: insert a late event before the first later entry,
+     log a warning, `flag_modified(row, "updated_at")`, flush, return
+     `(row.to_model(), False)`. Say so in the docstring.
+   - Tests: `tests/test_event_attempt_order.py` and
+     `test_a_late_older_tfactory_result_does_not_move_the_card`.
+
+   → verify by running `tests/test_event_attempt_order.py tests/test_card_intake.py tests/test_event_ingest_idempotency.py tests/test_store.py tests/test_store_concurrency.py`
+   red: `python -m pytest -q -o "pythonpath=apps/backend tests" tests/test_event_attempt_order.py -k late_older` fails on the old code (`accepted`, and the slice is `triage_failed`).
    Deps: none
-   Traps: the check must stay inside the locked `_writing()` block. A stored
-   timeline entry is a JSON dict; read it through `CompletionEvent`.
+   Traps: the check stays inside the locked `_writing()` block. A stored entry
+   is a JSON dict: read the mark from the dict, not from the model. Do not use
+   `model_fields_set`: the backfill adds to it.
    Skills: none
-2. `apps/backend/cfactory/routes_events.py` (`ingest_event` docstring),
-   `openapi.yaml` (`/api/events` description, which still names the old dedup
-   key) and `docs/architecture.md` (WorkItem section): say that a late TFactory
-   result is kept in the timeline only and answers `duplicate`.
-   → verify by `PYTHONPATH=apps/backend python scripts/dump_api_contract.py --check`
+2. The card follows the stored item.
+   - `store.py`: add `_APPLY_ROUNDS = 3`, `_statuses(item)` (the three slice
+     statuses) and `WorkItemStore.apply_latest(item, apply)`. It calls
+     `apply(item)`, reads the item again, and stops when the item is gone or the
+     statuses are equal. It returns the newest item read.
+   - `routes_events.ingest_event` and `upstream_ws.handle_message`: build
+     `partial(apply_status, cards, ...)` without the item, run
+     `store.apply_latest` with it in the thread pool, and push the returned item.
+   - Tests: the two O3 tests, the bound test and the vanished-item test.
+
+   → verify by running `tests/test_event_attempt_order.py tests/test_card_intake.py tests/test_upstream_ws.py tests/test_card_stage_actions.py tests/test_card_tenant_writes.py tests/test_tenant_live.py`
+   red: `python -m pytest -q -o "pythonpath=apps/backend tests" tests/test_card_intake.py -k lands_last` fails on the old code (`blocked` instead of `in_progress`).
    Deps: 1
-   Traps: none. The repo keeps no changelog. `store.py` is not in the card
-   lifecycle ledger, so the model is not rerun.
+   Traps: do not call the work-item store inside `update_stage_runs`.
+   `apply_status` itself does not change.
+   Skills: none
+3. `routes_events.py` (`ingest_event` docstring), `openapi.yaml` (`/api/events`
+   description, which still names the old dedup key) and `docs/architecture.md`
+   (WorkItem section): say that a late TFactory result is kept in the timeline
+   only and answers `duplicate`, and that an event without a time is not
+   ordered. The guide also says the card is read again after each write.
+   → verify: read by eye. No check compares these texts with the code.
+   `PYTHONPATH=apps/backend python scripts/dump_api_contract.py --check` only
+   shows that no route or response shape changed.
+   Deps: 2
+   Traps: CI validates `openapi.yaml`. The repo keeps no changelog.
+   Skills: none
+4. `models.py` changed, so the card lifecycle evidence is stale. After the code
+   commit run `factory verify run model-cfactory-card-lifecycle --note '<what was checked>'`
+   and commit `verify/ledger.tsv` and `verify/history.tsv`
+   (`docs/guides/planning-board.md`, "Updating the evidence").
+   → verify by running `tests/test_card_lifecycle_model.py`
+   Deps: 1, 2, 3
+   Traps: history is append-only. The model does not run `_settle` or the card
+   store, so it does not prove step 2.
    Skills: none
 
 ## Tests
 
 `python -m pytest -q -o "pythonpath=apps/backend tests"` passes. In a sandbox
-without the `factory-cli` package metadata,
+without a git checkout,
 `tests/test_card_lifecycle_model.py::test_run_refuses_cfactory_from_outside_the_snapshot`
 fails the same way on the base commit.
 
+Trial run on a copy of the branch, 2026-12-24:
+
+- 15 files around the change: 366 passed.
+- 25 new tests: 22 in `tests/test_event_attempt_order.py`, 2 in
+  `tests/test_card_intake.py`, 1 in `tests/test_upstream_ws.py`.
+- The same 3 files on the old code: 9 failed, 58 passed. The rest pin what
+  must not change.
+- Removing any one of 23 guards makes a test fail.
+- `tests/test_card_lifecycle_model.py`: 39 passed, 4 failed. One fails on the
+  base too. Three say the evidence is stale, which step 4 clears.
+
 ## Rollback
 
-Revert the commit. No data to undo: late events are ordinary timeline entries.
+Revert the commits. No data to undo: late events are ordinary timeline entries,
+and the `untimed` key is ignored by the old code.
 
 ## Deviations
 

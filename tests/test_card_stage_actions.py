@@ -1556,8 +1556,8 @@ def test_a_reachable_live_run_is_stopped_not_marked(client, cards, upstream):
     assert "marked_ended" not in _entry(cards, key, "test")
 
 
-def test_a_run_with_no_task_id_is_never_marked(client, cards):
-    """No stop can be sent, so there is no unanswered one to count (#696)."""
+def test_a_run_with_no_task_id_is_marked_after_the_wait(client, cards):
+    """No stop can ever be sent, so only the wait and the warning apply (#702)."""
     key, entry = _test_dispatched(client, cards)
     bare = {k: v for k, v in entry.items() if k != "upstream_id"}
     cards.update(key, {"stage_runs": {**cards.get(key).stage_runs, "test": bare}})
@@ -1567,9 +1567,8 @@ def test_a_run_with_no_task_id_is_never_marked(client, cards):
 
     answer = mark(client, cards, key)
 
-    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "no_upstream_id")
-    assert "no stop was sent" in answer["detail"]
-    assert _entry(cards, key, "test")["status"] == "stopping"
+    assert (answer["outcome"], answer["reason"]) == ("stopped", "no_upstream_id")
+    assert _entry(cards, key, "test")["marked_ended"] is True
 
 
 def test_a_stop_that_was_not_sent_is_never_marked(client, cards, upstream, monkeypatch):

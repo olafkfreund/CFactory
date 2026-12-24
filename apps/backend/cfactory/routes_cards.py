@@ -575,7 +575,8 @@ def stop_card_stage(
 
     `mark_ended: true` (#696) is a person saying the run is over. The stop is sent
     first; a test run is then marked `stopped` after a 404, or when it got no answer
-    15 minutes after the first stop. A stopped run whose end the factory reported
+    15 minutes after the first stop (also when there is no task id to send one for,
+    #702). A stopped run whose end the factory reported
     takes that result (`outcome: "ended"`).
     """
     return _run_identity_call(

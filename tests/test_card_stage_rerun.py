@@ -232,6 +232,7 @@ def test_a_test_is_not_re_run_on_the_source_from_before_a_rebuild(client, cards,
     assert act(client, key, "test").json()["stage"]["dispatched"] is False
     assert RECOVER_PATH not in upstream.paths
     assert "start this test in TFactory" in _entry(cards, key, "test")["detail"]
+    assert "delete it and press Test again" in _entry(cards, key, "test")["detail"]
 
 
 @pytest.mark.parametrize(
@@ -307,23 +308,20 @@ def test_a_plan_keeps_the_session_id_pfactory_answers(client, cards, upstream):
     assert _entry(cards, key, "plan")["upstream_id"] == "task-7"
 
 
-@pytest.mark.parametrize("listed", ["task-7", None], ids=["listed", "never named"])
+@pytest.mark.parametrize("listed", ["task-7", None], ids=["listed", "only ref"])
 def test_a_plan_sent_before_the_fix(client, cards, upstream, listed):
-    """It has no ``upstream_id``; ``listed_id`` holds the session, where stored."""
+    """It has no ``upstream_id``; ``listed_id`` or, before #673, ``ref`` holds the session."""
     key = _planned(client, cards)
     old = {**_entry(cards, key, "plan"), "upstream_id": None, "listed_id": listed}
     cards.update(key, {"stage_runs": {"plan": old}})
 
-    answer = stop(client, key, _entry(cards, key, "plan"), "plan")
-
-    assert answer["outcome"] == ("stopped" if listed else "stop_accepted")
-    assert (DISCARD in upstream.paths) == bool(listed)
-    if listed:
-        _relay_done(cards, key, "plan")
-        upstream.overrides[PLAN_DOOR] = (200, {"session_id": "task-8", "status": "ingested"})
-        act(client, key, "plan")
-        complete(client, "pfactory", "ev-old", status="failed")
-        assert _entry(cards, key, "plan")["status"] == "dispatched"
+    assert stop(client, key, _entry(cards, key, "plan"), "plan")["outcome"] == "stopped"
+    assert DISCARD in upstream.paths
+    _relay_done(cards, key, "plan")
+    upstream.overrides[PLAN_DOOR] = (200, {"session_id": "task-8", "status": "ingested"})
+    act(client, key, "plan")
+    complete(client, "pfactory", "ev-old", status="failed")
+    assert _entry(cards, key, "plan")["status"] == "dispatched"
 
 
 @pytest.mark.parametrize(

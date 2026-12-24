@@ -220,3 +220,15 @@ Trial on a copy of the branch, 2026-12-24. Step 5 was not run there.
   `card_intake.py` or the new file.
 
 ## Review triage
+
+- agy-plan r1: 6 findings
+- agy-plan r1 F1 [blocker] the advice to delete a task can point at a live or unrelated one => fixed (2900711)
+- agy-plan r1 F2 a step names a variable that does not exist => fixed (2900711)
+- agy-plan r1 F3 no plan case for the rule that only a test is marked => fixed (2900711)
+- agy-plan r1 F4 the design and the step differ on status codes => fixed (2900711)
+- agy-plan r1 F5 a refused test with a changed card text has no next step => fixed (2900711)
+- agy-plan r1 F6 the tier of step 3 is too low => fixed (2900711)
+- agy-plan r2: 2 findings
+- agy-plan r2 F1 the reason of TFactory is missing after a rebuild => rejected: that branch keeps its own, more exact reason, and two reasons would read as two problems
+- agy-plan r2 F2 a blank reason would print an empty bracket => fixed (apps/backend/cfactory/card_intake.py)
+

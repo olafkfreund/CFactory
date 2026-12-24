@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1718
 intent: intent/2026-12-24-1718-completion-attempt-order.md
 ---

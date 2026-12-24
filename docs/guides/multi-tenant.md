@@ -15,6 +15,17 @@ it does not have.
 | Reads (`/api/workitems`, cockpit APIs) | Unscoped — exactly the pre-#172 behaviour | Filtered to the resolved tenant |
 | Writes | Stamped `default` | Stamped with the resolved tenant |
 
+## Live updates and live reads
+
+With the flag on, these are limited to the caller's tenant too: the `/api/ws`
+pushes (snapshot, work item and progress), `GET /api/progress`,
+`GET /api/live-agents` and its console WebSocket, the copilot's board, and the
+MCP work item, timeline, rollup and anomaly reads.
+
+An event creates a new work item only with a factory key: a browser key, or an
+unsigned event under `CFACTORY_EVENTS_AUTH_MODE=warn`, gets 403 for a key the
+caller's tenant does not have yet. Sign every producer before turning the flag on.
+
 ## `X-Tenant-Id` resolution
 
 CFactory never trusts the browser for tenancy. The header is injected by the
@@ -59,8 +70,14 @@ returns to single-tenant. The column stays (harmlessly) in place.
 
 Documented, deliberate, and tracked for when a second tenant onboards:
 
-- **WebSocket fan-out is fleet-wide.** Live events reach every connected
-  cockpit regardless of tenant; the partition holds for the REST surface only.
+- **Live state needs a work item row.** Progress and live agents are shown to
+  the tenant that owns the row for their correlation key. A key with no row has
+  no owner, so no tenant sees it until an event or a poll creates the row. Progress
+  recorded on a row that was since deleted and recreated is not shown either.
+- **The audit trail is not limited.** `GET /api/audit` and `/api/audit/chain`
+  have no tenant column, and `/api/refresh` replies with fleet-wide counts.
+- **No API keys, no ownership.** With no keys configured (dev-open) any caller
+  can create a work item for any tenant.
 - **Correlation keys are globally unique across tenants.** A cross-tenant key
   collision on write is rejected (IntegrityError), not namespaced; the upgrade
   path is a composite `(tenant_id, correlation_key)` unique constraint.

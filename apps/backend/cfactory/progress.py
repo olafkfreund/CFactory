@@ -56,6 +56,15 @@ class LiveProgress(BaseModel):
     writer: str | None = Field(default=None, exclude=True)
     row: datetime | None = Field(default=None, exclude=True)
 
+    def visible_in(self, store: WorkItemStore) -> bool:
+        """Whether a limited ``store`` may show this record: its row is visible, is
+        still the one the record was taken from, and names the record's writer."""
+        seen = store.version(self.correlation_key)
+        if seen is None:
+            return False
+        created, _, reports = seen
+        return self.writer in reports and self.row == created
+
 
 def progress_from_item(item: AdapterItem) -> LiveProgress:
     """Coarse progress from a service list item (stage/phase, no %)."""
@@ -226,8 +235,12 @@ async def _poll_loop(
                 poll_progress_once, hub, build_adapters(settings), store
             )
             for lp in changed:
-                await manager.broadcast(
-                    {"type": "progress", "item": lp.model_dump(mode="json")}, progress=lp
+                await manager.broadcast_item(
+                    store,
+                    lp.correlation_key,
+                    {"type": "progress", "item": lp.model_dump(mode="json")},
+                    settings.multi_tenant,
+                    progress=lp,
                 )
             # Push the reconciled board so cleared/updated stages reach the cockpit
             # live (stale "running" ghosts disappear without a manual refresh).

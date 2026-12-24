@@ -129,16 +129,6 @@ def restrict(  # noqa: PLR0913 — the caller's access and the stores it is judg
     )
 
 
-def progress_visible(store: WorkItemStore, record: LiveProgress) -> bool:
-    """Whether a restricted ``store`` may show ``record``: its row is visible, is
-    still the one the record was taken from, and names the record's writer."""
-    seen = store.version(record.correlation_key)
-    if seen is None:
-        return False
-    created, _, reports = seen
-    return record.writer in reports and record.row == created
-
-
 def visible_access_dep(  # noqa: PLR0913 — FastAPI dependency and header declarations
     keystore: Annotated[KeyStore, Depends(keystore_dep)],
     transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
@@ -292,7 +282,7 @@ def _render(
         wi = store.get(message["item"]["correlation_key"])
         return None if wi is None else {"type": "workitem", "item": wi.model_dump(mode="json")}
     if kind == "progress" and (
-        not access.restricted or (progress is not None and progress_visible(store, progress))
+        not access.restricted or (progress is not None and progress.visible_in(store))
     ):
         return message
     return None

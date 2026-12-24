@@ -21,7 +21,7 @@ from .api_deps import (
 from .auth import KeyStore, keystore_dep
 from .cards import CardStore
 from .config import get_settings
-from .live_agent_proxy import ConnectFn, proxy_agent_console
+from .live_agent_proxy import WS_NO_AGENT, ConnectFn, proxy_agent_console
 from .live_agents import (
     LiveAgent,
     LiveAgentsResult,
@@ -79,9 +79,15 @@ async def get_live_agents(
         for adapter in adapters:
             adapter.close()
     agents = result.agents
-    if access.restricted:
+    multi_tenant = get_settings().multi_tenant
+    if multi_tenant or access.restricted:
         rows = await run_in_threadpool(store.reports, [a.correlation_key for a in agents])
-        agents = [a for a in agents if _agent_visible(store, rows.get(a.correlation_key, {}), a)]
+        if multi_tenant:  # #661: ``store`` sees the caller's rows only
+            agents = [a for a in agents if a.correlation_key in rows]
+        if access.restricted:
+            agents = [
+                a for a in agents if _agent_visible(store, rows.get(a.correlation_key, {}), a)
+            ]
     return {
         "rmux_enabled": result.rmux_enabled,
         "count": len(agents),
@@ -119,6 +125,11 @@ async def live_agent_ws(  # noqa: PLR0913 — FastAPI dependency declarations
             await websocket.close(code=4404, reason="aifactory adapter unavailable")
             return
         settings = get_settings()
+        if settings.multi_tenant and not await run_in_threadpool(store.get, correlation_key):
+            # #661: not the caller's work item; looks like no agent at all.
+            await websocket.accept()
+            await websocket.close(code=WS_NO_AGENT, reason="no live agent for key")
+            return
         gate = None if viewer is None else ConsoleGate(viewer, correlation_key)
         await proxy_agent_console(
             websocket,

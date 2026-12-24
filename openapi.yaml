@@ -81,8 +81,11 @@ paths:
       tags: [Events]
       summary: Ingest an RFC-0001 completion event
       description: >-
-        Idempotent by (service, correlation_key, status). A duplicate is
-        accepted but is a no-op (no timeline append, no re-broadcast). The
+        Idempotent by the event `id`. A re-delivery is accepted but is a no-op
+        (no timeline append, no re-broadcast). A TFactory result whose `time`
+        is older than one already recorded for the same task and project is
+        added to the timeline only, in time order, and also answers `duplicate`. An
+        event sent without a time takes no part in that ordering. The
         RFC-documented alias `/api/events/completion` resolves to the same
         handler.
       requestBody:

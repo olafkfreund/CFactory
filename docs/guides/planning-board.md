@@ -1043,6 +1043,22 @@ columns:
 completed work — the most expensive kind of wrong a planning tool can be. Only a
 verdict from further down the pipeline closes a card.
 
+**A refused stage keeps the card `blocked`.** When a stage's send fails, the
+card stays `blocked` until that stage is sent again, or a later stage is sent by
+hand and nothing is left queued behind it. Moving the card by hand lasts only
+until its next event. The reason is in the stage record's `detail`.
+
+A lost answer looks like a refusal. The card follows the factory's report again
+only when no attempt of that stage was ever dispatched and the report reaches
+the card. It does not reach it when the lost send was the card's first one, or
+when cards in different or unverifiable repositories share the key. A poll alone
+does not lift the block.
+
+Sending again is not always safe when the factory did take the first send:
+TFactory refuses a second send of the same card (HTTP 409) unless that run was
+stopped, and AIFactory returns the existing task for a card with an issue number
+but starts a second build for a card without one.
+
 Stages are checked furthest-along first (TFactory, then AIFactory, then
 PFactory), which is the same ordering the review-target logic uses to find the
 stage actually in flight.

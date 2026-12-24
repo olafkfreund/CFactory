@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 700
 intent: intent/2026-12-24-700-plan-stop-test-rerun.md
 ---
@@ -22,7 +22,7 @@ no `upstream_id`; for `pfactory`, `listed_id` holds the session id and is used
 
 `_relay_stop` for `pfactory` with a session id:
 
-1. `GET /api/plan/sessions/{sid}`. Not 2xx, or a body without a text `status`:
+1. `GET /api/plan/sessions/{sid}`. Not 2xx, or a body without a non-empty text `status`:
    `upstream_unconfirmed`, nothing is sent, the stage stays `stopping`.
 2. Status `approved` or `emitted`: handled as a 409 (`upstream_refused`).
 3. `POST .../discard` with `{"actor": "cfactory", "reason": "Stopped from
@@ -52,8 +52,9 @@ in TFactory.
 Accepted only when the answer has `data.recovered` and `data.autoRestarted`.
 The new attempt keeps the old TFactory ids, gets a new `run_id`, stores
 `reran: true` and says in `detail` that the spec and source are those of the
-earlier run. The note stays through a result, a stop, a refused stop and a mark:
-`_merge_run` and `_release_stop` add it back to any `detail` they write. The
+earlier run. The note stays through a result, a stop, a refused stop, a mark and
+a late result that a person takes: `_merge_run`, `_release_stop` and `stop_stage`
+are the only writers of `detail`, and each adds it back. The
 stage chip on the board reads `re-ran the earlier snapshot` (`reran` is in
 `StageRunSchema`). Without a recorded `spec_sha` the detail adds that a change of
 the card's text was not recorded. Refused: the attempt
@@ -100,7 +101,7 @@ No new status.
   needs an expected status on PFactory's discard.
 - A re-run verifies the earlier snapshot. Commits pushed outside CFactory, or
   by a code run sent before that snapshot that finished after it, are not seen,
-  and the stage can turn `done`. Only the stage detail says so. **The owner is
+  and the stage can turn `done`. The stage chip and its detail say so. **The owner is
   asked to accept this**; the alternative is to drop the Recover part.
 - An attempt from before this change is re-run even if the card's criteria were
   edited since.

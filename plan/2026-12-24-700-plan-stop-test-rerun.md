@@ -245,3 +245,6 @@ goes on in TFactory.
 - agy-plan r2 F1 a third writer drops the note when a person takes a late result => fixed (apps/backend/cfactory/card_intake.py)
 - agy-plan r2 F2 an empty status text would pass the check => fixed (apps/backend/cfactory/card_intake.py)
 - agy-plan r2 F3 the spec's risk line contradicts the chip => fixed (spec/2026-12-24-700-plan-stop-test-rerun.md)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 the status read sends a JSON body with a GET => fixed (apps/backend/cfactory/actions.py)
+- agy-diff r1 F2 the plan says 45 test cases, the file has 47 => rejected: two cases came with the second plan review; the count is only text and the approved part stays as it is

@@ -435,7 +435,7 @@ def _refusal_in_body(body: Any) -> str | None:
 def _do(
     client: httpx.Client, method: str, endpoint: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
-    resp = client.request(method, endpoint, json=payload)
+    resp = client.request(method, endpoint, json=None if method == "GET" else payload)
     try:
         body: Any = resp.json()
     except ValueError:

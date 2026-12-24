@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 695
 tiers:
   1: "standard - new board control and client call, with a new click-through test"

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 662
 intent: intent/2026-12-23-662-scoped-read-followups.md
 ---

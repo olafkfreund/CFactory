@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 696
 intent: intent/2026-12-24-696-stage-stuck-stopping.md
 ---

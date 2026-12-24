@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 694
 spec: spec/2026-12-24-694-shared-tfactory-id.md
 tiers:

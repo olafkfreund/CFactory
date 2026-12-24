@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 689
 tiers:
   1: "standard - new local rule for the card status, written inside the existing locked update, with a regression check"

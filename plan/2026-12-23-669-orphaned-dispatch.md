@@ -138,6 +138,15 @@ Revert the PR. Audit entries already written stay; the old code reads any kind.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_orphaned_dispatch.py` on the old code → 5 failed, 3 passed
+- 1: `pytest tests/test_orphaned_dispatch.py` → 8 passed
+- 1: `pytest tests` → 2339 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails on plain dev on this machine too)
+- 1: `scripts/ratchet_lint.py` with ruff and with mypy → PASSED
+- 2: docs/guides/planning-board.md
+- 3: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest tests/test_orphaned_dispatch.py` → passed, red on the old code
+- O2: `pytest tests/test_orphaned_dispatch.py -k already_holds` → passed
+
 ## Review triage
 
 - agy-plan r1: 2 findings

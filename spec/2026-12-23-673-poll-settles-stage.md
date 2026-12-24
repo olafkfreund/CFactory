@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 673
 intent: intent/2026-12-23-673-poll-settles-stage.md
 ---

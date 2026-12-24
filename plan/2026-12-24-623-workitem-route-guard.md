@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 623
 tiers:
   1: "light - one new test file, no code change"

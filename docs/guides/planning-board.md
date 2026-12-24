@@ -1110,7 +1110,10 @@ that is in flight, from the upstream's task list, and may dispatch the next stag
 of a run. `POST /api/refresh` does not: a read key may call it. Only a finished or
 failed result counts, and only after it has been listed for 10 minutes, so the
 event comes first; a stuck one is left to its event. The result must be from this
-attempt, and for a test stage from the TFactory project it was sent to. A card
+attempt, and for a test stage from the TFactory project it was sent to. Two
+projects may use one task id: each card takes the result of its own project.
+If two cards could own one result, or the card has no recorded project, the
+poll leaves the stage to its event. A card
 dispatched before this existed is finished but nothing is
 dispatched after it: press `run` again.
 

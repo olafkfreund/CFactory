@@ -886,7 +886,7 @@ def test_a_polled_status_is_the_one_an_event_leaves(  # noqa: PLR0913 — the ma
                     correlation_key="x",
                     service=card_intake.STAGE_SERVICE[settled],
                     task_id=task,
-                    project_id=TF_PROJECT,
+                    listed_project=TF_PROJECT,
                     result=outcome,
                     result_at=_later(),
                 )

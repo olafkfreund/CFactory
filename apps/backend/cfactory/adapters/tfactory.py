@@ -131,11 +131,13 @@ class TFactoryAdapter(BaseHTTPAdapter):
         if task_id is None:
             return None
         project_id = first(row, "project_id", "projectId")
+        project_id = project_id if isinstance(project_id, str) and project_id else None
         status = first(row, "status")
         return AdapterItem(
             result=status if status and is_terminal(status) else None,
             result_at=first(row, "updated_at"),
-            project_id=project_id if isinstance(project_id, str) and project_id else None,
+            project_id=project_id,
+            listed_project=project_id,
             correlation_key=str(first(row, "correlation_key", "correlationKey") or task_id),
             service=self.service,
             task_id=str(task_id),

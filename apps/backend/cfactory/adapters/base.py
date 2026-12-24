@@ -45,6 +45,8 @@ class AdapterItem(BaseModel):
     question: dict[str, Any] | None = None
     project_slug: str | None = None
     project_id: str | None = None  # TFactory's own project of the task (#672)
+    # The row's own project, kept when ``project_id`` is blanked as ambiguous (#694).
+    listed_project: str | None = None
 
     def to_state(self) -> ServiceState:
         return ServiceState(

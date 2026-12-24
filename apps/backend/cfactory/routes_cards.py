@@ -114,10 +114,10 @@ def _stage_action(  # noqa: PLR0913 — independent authorization and operation 
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT, detail={"reason": "investigation_card"}
         ) from None
-    except card_ops.InvalidAgentError as exc:
+    except card_ops.InvalidAgentError:
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
-            detail={"reason": "invalid_agent", "message": str(exc)},
+            detail={"reason": "invalid_agent", "message": card_ops.INVALID_AGENT_MESSAGE},
         ) from None
     except StageRefusedError as exc:
         raise HTTPException(

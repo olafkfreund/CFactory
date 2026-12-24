@@ -127,6 +127,9 @@ class StageRefusedError(Exception):
         self.dispatch_receipt = dispatch_receipt
 
 
+INVALID_AGENT_MESSAGE = f"agent must be one of {', '.join(AGENTS)}"
+
+
 class InvalidAgentError(Exception):
     """``agent`` is not one of the coding agents a caller may name (#676)."""
 
@@ -134,7 +137,7 @@ class InvalidAgentError(Exception):
 def _checked_agent(agent: object) -> str | None:
     if agent is None or (isinstance(agent, str) and agent in AGENTS):
         return agent
-    raise InvalidAgentError(f"agent must be one of {', '.join(AGENTS)}")
+    raise InvalidAgentError(INVALID_AGENT_MESSAGE)
 
 
 class UnknownStageError(Exception):

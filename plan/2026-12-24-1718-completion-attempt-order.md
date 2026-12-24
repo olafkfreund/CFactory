@@ -163,3 +163,10 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 5 findings
+- agy-plan r1 F1 [blocker] High apps/backend/cfactory/models.py:335-341 (vs plan/2026-12-24-1718-completion-attempt-order.md:37,44): Events without a `time` or `updated_at` cannot be exempted in `s => fixed (467748a007)
+- agy-plan r1 F2 Medium apps/backend/cfactory/routes_events.py:86-105 and apps/backend/cfactory/card_intake.py:1759-1799 (vs spec/2026-12-24-1718-completion-attempt-order.md:20): Ordering => fixed (467748a007)
+- agy-plan r1 F3 Medium apps/backend/cfactory/store.py:98-115,335,362,553 (vs plan/2026-12-24-1718-completion-attempt-order.md:52-53): Step 1 sets `row.updated_at = _now()` on a late even => fixed (467748a007)
+- agy-plan r1 F4 Low plan/2026-12-24-1718-completion-attempt-order.md:25-33 (vs spec/2026-12-24-1718-completion-attempt-order.md:39-48): Real newer results can still be judged late and lo => fixed (467748a007)
+- agy-plan r1 F5 Low scripts/dump_api_contract.py:302-305 (vs plan/2026-12-24-1718-completion-attempt-order.md:59-62): Step 2's verification command (`dump_api_contract.py --check`) only  => fixed (467748a007)

@@ -274,6 +274,15 @@ rewritten on its own.
 
 ## Evidence
 
+- 1 red: `python -m pytest -o "pythonpath=apps/backend tests" -q tests/test_card_refused_stage.py` on dev → 10 failed, 8 passed
+- 1: `python -m pytest -o "pythonpath=apps/backend tests" -q tests/` in four parts → 2433 passed, 1 skipped, 4 failed in test_card_lifecycle_model.py before the evidence of step 3
+- 2: docs/guides/planning-board.md
+- 3: `python -m pytest -o "pythonpath=apps/backend tests" -q tests/test_card_lifecycle_model.py tests/test_card_refused_stage.py` → 60 passed, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which also fails on dev on this machine)
+- O1: tests/test_card_refused_stage.py
+- O2: tests/test_card_refused_stage.py
+- O3: tests/test_card_refused_stage.py
+- O4: tests/test_card_refused_stage.py
+
 ## Review triage
 
 - agy-plan r1: 8 findings

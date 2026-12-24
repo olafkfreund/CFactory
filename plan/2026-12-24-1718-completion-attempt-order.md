@@ -53,8 +53,10 @@ Decided by the manager on the owner's pre-approval of 2026-12-23:
 - An event sent with no `time` and no `updated_at` takes no part, both ways. Its
   timeline entry carries `"untimed": true`. No migration. Older entries have no
   mark and keep their meaning.
-- After each card write the item is read again. If a slice status changed, the
-  card is written again, at most 3 writes. No lock is added.
+- After each card write the item is read again. If a slice status or
+  the timeline changed, the card is written again, at most 3 writes. No lock is
+  added. Known limit: with three more events during one request the card can keep
+  an older status until the next event; a warning is logged.
 - Known limit: a result judged late is not resent, so it never reaches the
   slice. See the spec risks.
 - Everything else applies as today.
@@ -97,14 +99,15 @@ Write the tests of a step first and see them fail. Run tests with
    `model_fields_set`: the backfill adds to it.
    Skills: none
 2. The card follows the stored item.
-   - `store.py`: add `_APPLY_ROUNDS = 3`, `_statuses(item)` (the three slice
-     statuses) and `WorkItemStore.apply_latest(item, apply)`. It calls
-     `apply(item)`, reads the item again, and stops when the item is gone or the
-     statuses are equal. It returns the newest item read.
+   - `store.py`: add `_APPLY_ROUNDS = 3`, `_card_input(item)` (the three slice
+     statuses and the timeline) and `WorkItemStore.apply_latest(item, apply)`. It calls
+     `apply(item)`, reads the item again, and stops when the item is gone or that
+     input is equal. After the last round it logs a warning. It returns the newest item read.
    - `routes_events.ingest_event` and `upstream_ws.handle_message`: build
      `partial(apply_status, cards, ...)` without the item, run
      `store.apply_latest` with it in the thread pool, and push the returned item.
-   - Tests: the two O3 tests, the bound test and the vanished-item test.
+   - Tests: the two O3 tests, the bound test, the vanished-item test and
+     a test where only the timeline changed.
 
    → verify by running `tests/test_event_attempt_order.py tests/test_card_intake.py tests/test_upstream_ws.py tests/test_card_stage_actions.py tests/test_card_tenant_writes.py tests/test_tenant_live.py`
    red: `python -m pytest -q -o "pythonpath=apps/backend tests" tests/test_card_intake.py -k lands_last` fails on the old code (`blocked` instead of `in_progress`).
@@ -170,3 +173,6 @@ None yet.
 - agy-plan r1 F3 Medium apps/backend/cfactory/store.py:98-115,335,362,553 (vs plan/2026-12-24-1718-completion-attempt-order.md:52-53): Step 1 sets `row.updated_at = _now()` on a late even => fixed (467748a007)
 - agy-plan r1 F4 Low plan/2026-12-24-1718-completion-attempt-order.md:25-33 (vs spec/2026-12-24-1718-completion-attempt-order.md:39-48): Real newer results can still be judged late and lo => fixed (467748a007)
 - agy-plan r1 F5 Low scripts/dump_api_contract.py:302-305 (vs plan/2026-12-24-1718-completion-attempt-order.md:59-62): Step 2's verification command (`dump_api_contract.py --check`) only  => fixed (467748a007)
+- agy-plan r2: 2 findings
+- agy-plan r2 F1 Medium the bound of 3 writes can leave an older status => fixed (spec/2026-12-24-1718-completion-attempt-order.md)
+- agy-plan r2 F2 Low two cards on one item need the timeline compared too => fixed (plan/2026-12-24-1718-completion-attempt-order.md)

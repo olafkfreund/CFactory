@@ -34,8 +34,10 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
    meaning: their stored time counts.
 6. The card write runs outside the row lock. An older delivery stored first
    can write the card last. This happens on `dev` today. So after each card
-   write the store is read again, and the write is repeated if a slice status
-   changed, at most 3 writes (`WorkItemStore.apply_latest`). Whoever writes
+   write the store is read again, and the write is repeated if a slice status or
+   the timeline changed, at most 3 writes. The timeline counts because two cards
+   can share one item, and each card reads its own events from it
+   (`WorkItemStore.apply_latest`). Whoever writes
    the card last reads after that write, so it sees every stored status. Both
    the API and the live-feed bridge use it. The push sends the item last read.
 
@@ -67,8 +69,9 @@ timeline.
 - Events from the live-feed bridge have no `id` and keep arrival order.
 - The card status follows the newest item. A stage record settled by the older
   result first keeps that result, as with two deliveries one after the other.
-- If the item changes during all 3 writes, the card is left to the delivery
-  that changed it, which does the same check.
+- If the item changes during all 3 writes of one delivery, the card can keep an
+  older status until the next event. That needs at least three more events for
+  one work item within one request. A warning is logged.
 - Two pushes to the browser can still cross. A refresh corrects it.
 - The poll path (`apply_listed_results`) is not changed and not checked for
   the same race.

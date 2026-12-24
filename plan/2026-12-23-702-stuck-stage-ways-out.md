@@ -1,0 +1,192 @@
+---
+status: draft
+issue: 702
+spec: spec/2026-12-23-702-stuck-stage-ways-out.md
+tiers:
+  1: "heavy - concurrency: a new path that discards an upstream session"
+  2: "heavy - concurrency: a stop state ends without any factory answer"
+  3: "standard - new text on a refused stop and a refused re-run"
+  4: "light - docstring, tool description and one guide section"
+  5: "light - reruns the recorded model, no code"
+reviewers:
+  - agy (plan)   # second provider checks the no-second-run and no-hidden-run claims
+  - agy (diff)   # independent check of the mark and discard paths
+files:
+  - apps/backend/cfactory/card_intake.py
+  - apps/backend/cfactory/mcp.py
+  - apps/backend/cfactory/routes_cards.py
+  - tests/test_card_stage_no_id.py
+  - tests/test_card_stage_actions.py
+  - tests/test_card_stage_rerun.py
+  - docs/guides/planning-board.md
+  - verify/ledger.tsv
+  - verify/history.tsv
+  - intent/2026-12-23-702-stuck-stage-ways-out.md
+  - spec/2026-12-23-702-stuck-stage-ways-out.md
+  - plan/2026-12-23-702-stuck-stage-ways-out.md
+dependencies: []
+---
+
+# Plan: ways out for card stages that are still stuck after #700
+
+Self-contained. Line numbers are `dev` at 7e606c1. CFactory only: no new
+setting, dependency, table, route or status. The repo has no changelog; the
+guide and the two API descriptions are the documentation.
+
+Rules to keep (from #696 and #700): a mark never hides a live run; no stage runs
+twice in parallel; no green card from a result that is not its own; a re-run
+says it tested the earlier snapshot; a `plan` or `code` run is never marked.
+
+## Design
+
+All decisions: Decided by the manager on the owner's pre-approval of 2026-12-23.
+
+In `apps/backend/cfactory/card_intake.py`:
+
+1. **Plan session id.** `_session_id` returns `upstream_id`, else `listed_id`,
+   else `ref`. Before #673 `ref` was the only copy, taken from that attempt's
+   own ingest answer (`session_id`). `_discard_plan` still reads the session
+   first: a value that is not a session gets no 2xx and nothing is discarded;
+   an `approved` or `emitted` one is kept.
+2. **Mark without a task id.** `_mark_blocker` skips the "was a stop sent and
+   not answered" checks when the reason is `no_upstream_id`. The service check
+   (TFactory only), the 15 minutes from `stop_requested_at`, the `stopping`
+   state, the audit row and the `marked, not confirmed` text stay. A send that
+   was skipped because its window was over is still never marked.
+3. **What to do, no id.** A stop answered `no_upstream_id` carries a `detail`
+   per service (`_NO_ID_HELP`). The board already shows `detail`.
+4. **What to do, Recover refused.** When Recover answers 409, or 2xx without a
+   restart, the failed stage's detail adds: open task `<project>:<id>` in
+   TFactory; if it is not running, read its report, delete the task and press
+   Test again. Deleting frees the id, so the next ingest is a new run (read in
+   TFactory `dev`, `delete_task`, not run). Any other failure adds nothing: a
+   run may exist.
+5. **What to do, 409 and nothing to recover.** A stopped or marked test with no
+   task id, or no TFactory project, cannot be recovered. When TFactory answers
+   409 and there is such an attempt, the detail adds: if TFactory still has task
+   `<card key>`, open it; if it is not running, read its report, delete it and
+   press Test again. Other 409s add nothing. `_stopped_test` also stops at a
+   marked attempt with no id, so an older run is never re-run past a newer one.
+
+### Why a mark without a task id is safe enough
+
+A second test of the same card goes to the same TFactory `spec_id` (the card
+key). TFactory answers 409 while the first workspace exists, except for a
+stopped planner, which is not running. CFactory cannot Recover without the id.
+So no second run starts beside a live one. This is the same ground as #696.
+A late report is stored as `ended` and a person takes it, as today.
+
+### Lifecycle transitions
+
+- `test`: `stopping` to `stopped` (marked) is now also reachable when no stop
+  could be sent, after 15 minutes.
+- `plan`: `stopping` or `dispatched` to `stopped` (confirmed discard) is now
+  also reachable for attempts from before #673.
+- No new status. The model `model-cfactory-card-lifecycle` covers no stops; it
+  is rerun for the changed source, not extended.
+
+## Not changed
+
+- A `code` run with no task id stays `stopping` until AIFactory reports it: a
+  mark could let a second build run beside it.
+- A plan with no id at all (no `session_id` in PFactory's answer): the card
+  stays `stopping`; the person makes a new card.
+- **Discard race.** PFactory's `POST /{session_id}/discard` would need an
+  `expected_status` in `DiscardBody` and answer 409 when the session has
+  another one. File on PFactory.
+- **Plan events.** Making them arrive needs either a card lookup by the plan
+  attempt's session id, or a different card key, which code and test share.
+  Neither is small. The poll settles the stage about 10 minutes after PFactory's
+  list first shows the result.
+- **Points 3 and 4 of #702 stay open.** CFactory shows no message for the discard
+  race (it cannot see that it happened); the guide says what to check. The PR
+  says `Part of #702`, not `Closes`, until two follow-ups exist: PFactory
+  `expected_status` on discard, and a plan event key that reaches the card.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 a plan from before #673 is stopped | `test_a_plan_sent_before_673_is_discarded_by_its_ref`, `test_a_plan_sent_before_the_fix` | pre-merge |
+| O2 a test run with no id can be marked after the wait | `test_a_test_run_with_no_id_is_marked_only_after_the_wait`, `test_a_run_with_no_task_id_is_marked_after_the_wait` | pre-merge |
+| O3 the answer says what to do | `test_a_run_with_no_id_says_what_to_do`, `test_a_refused_recover_says_what_to_do`, `test_a_409_after_an_unnamed_run_says_what_to_do` | pre-merge |
+| O4 no new mark for code or plan, no delete advice after a lost answer | `test_a_code_run_with_no_id_is_never_marked`, `test_a_recover_without_an_answer_does_not_advise_deleting`, `test_an_older_test_is_not_recovered_past_an_unnamed_marked_one` | pre-merge |
+
+## Steps
+
+Test command, from the repo root:
+`pytest <files> -o "pythonpath=apps/backend tests"`, with a temporary `HOME`
+and no xdist.
+
+1. `card_intake.py:717` `_session_id`: add `or attempt.get("ref")` and say in
+   the docstring that before #673 only `ref` held it. In
+   `tests/test_card_stage_rerun.py`, `test_a_plan_sent_before_the_fix`: the
+   "never named" case becomes "only ref" and both cases now stop (it asserted
+   the old behaviour). Add the `ref` test to the new
+   `tests/test_card_stage_no_id.py`.
+   Verify: both files pass.
+   Deps: none
+   Traps: `_discard_plan` must keep its GET before the discard.
+   Skills: none
+2. `card_intake.py:1475` `_mark_blocker`: put the `relay is None`, 404 and
+   status checks under `if reason != "no_upstream_id":`; the wait below stays
+   for every case. In `tests/test_card_stage_actions.py`,
+   `test_a_run_with_no_task_id_is_never_marked` becomes
+   `..._is_marked_after_the_wait` (it asserted the #696 rule this replaces).
+   Add the early and late mark test and the `code` test to the new file. The
+   `code` test ages the first stop, so only the service check can refuse it.
+   The new file starts with `# ruff: noqa: F811`, as `test_card_stage_agent.py`.
+   Verify: the three test files pass;
+   `test_a_stop_that_was_not_sent_is_never_marked` is unchanged and passes.
+   Deps: none
+   Traps: the service check stays first.
+   Skills: none
+3. `card_intake.py`: add `_NO_ID_HELP` (one sentence per service) above
+   `_relay_stop` (:1496). In `stop_stage`, after the relay branches (:1658):
+   `if reason == "no_upstream_id": detail = detail or _NO_ID_HELP.get(service)`.
+   Add `_by_hand(result, earlier)` after `_rerun_refusal` (:810): empty unless
+   `status_code` is 200 or 409; `_send_again` appends it to `_rerun_refusal`.
+   Add `_unnamed_by_hand(card, entry)` before `_send_again`; `_send_again`
+   returns it when `_stopped_test` finds nothing. `_stopped_test` returns None
+   at a marked attempt with no `upstream_id`. Add the message tests to the new
+   file.
+   Verify: `tests/test_card_stage_no_id.py` passes (12 cases).
+   Deps: 1, 2
+   Traps: a status 0 or 5xx Recover must add no advice.
+   Skills: none
+4. `mcp.py:526` (`cfactory_stop_card_stage` description) and
+   `routes_cards.py:578` (stop docstring): a mark also applies when there is no
+   task id. `docs/guides/planning-board.md`, "Stopping a plan" (:376), "Marking
+   a run ended" (:392), "Sending a stopped or marked test again" (:421): the new
+   answers, the no-id mark, what to check after a plan approved during a stop, and that PFactory's events do not reach a `plan`
+   stage.
+   Verify: read the diff; `pytest tests/test_card_stage_actions.py`.
+   Deps: 2, 3
+   Traps: none
+   Skills: none
+5. Rerun `model-cfactory-card-lifecycle` (`factory verify`, never by hand) so
+   the ledger matches the new `card_intake.py`.
+   Verify: `pytest tests/test_card_lifecycle_model.py`.
+   Deps: 3
+   Traps: the three `test_gate_*` tests fail as "stale" until this step;
+   `test_run_refuses_cfactory_from_outside_the_snapshot` fails in a copy without
+   the real history, also on `dev`.
+   Skills: none
+
+## Tests
+
+The whole backend suite in 4 parts, no xdist. Expected: all pass after step 5.
+No frontend change.
+
+## Rollback
+
+Revert the commit. No stored data changes shape. A stage already marked stays
+`stopped` with `marked_ended`, which the old code reads.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage

@@ -286,7 +286,7 @@ function StopControl({
           setConfirming(false);
         }}
       >
-        Keep running
+        {markEnded ? "Cancel" : "Keep running"}
       </button>
     </>
   );

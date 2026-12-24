@@ -70,3 +70,9 @@ None yet.
 - O1: tests/test_workitem_route_table.py
 
 ## Review triage
+
+- agy-diff r1: 4 findings
+- agy-diff r1 F1 [blocker] high `tests/test_workitem_route_table.py:72`: `create_app()` is called with default settings, where `Settings.investigations` is `"off"` (`apps/backend/cfactory/config.py => fixed (7a007ffa5f)
+- agy-diff r1 F2 medium `tests/test_workitem_route_table.py:59-68`: `_builds_store()` only checks AST `id`/`attr` names for `"get_store"` and `ast.Call.func` for `"WorkItemStore"`. A new  => fixed (7a007ffa5f)
+- agy-diff r1 F3 low `tests/test_workitem_route_table.py:59-68,90`: `_builds_store()` misses import aliases (`from cfactory.store import get_store as gs` or `WorkItemStore as Store`, sinc => fixed (7a007ffa5f)
+- agy-diff r1 F4 low `tests/test_workitem_route_table.py:51-56`: `_routes()` checks `getattr(route, "original_router", None)`, whereas a Starlette `Mount` (from `app.mount(...)`) exposes  => fixed (7a007ffa5f)

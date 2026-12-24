@@ -96,7 +96,8 @@ def test_an_id_only_an_earlier_attempt_holds_is_an_orphan(cards, audit):
     # TFactory answers every TEST send of a card with the card key as the task id.
     key = cards.create(CardCreate(title="Retried", tier="low")).card_key
     cards.update(key, {"correlation_key": "proj-1:001"})
-    failed = {"run_id": "t1", "status": "failed", "upstream_id": key, "listed_id": key}
+    earlier = {"run_id": "t0", "status": "failed", "upstream_id": key, "listed_id": key}
+    failed = {**earlier, "run_id": "t1", "history": [earlier]}
     card_intake._write_runs(
         cards,
         cards.get(key),
@@ -108,6 +109,28 @@ def test_an_id_only_an_earlier_attempt_holds_is_an_orphan(cards, audit):
 
     assert result["stage"]["orphaned_upstream_id"] == key
     assert _orphans(audit) == [key]
+
+
+@pytest.mark.parametrize(("winner", "orphans"), [("tf-b", ["tf-a:{key}"]), ("tf-a", [])])
+def test_the_same_id_in_another_project_is_an_orphan(cards, audit, winner, orphans):
+    # The card's project changed between two TEST sends: one id, two tasks.
+    key = cards.create(CardCreate(title="Moved", tier="low")).card_key
+    cards.update(key, {"correlation_key": "proj-1:001"})
+    card_intake._write_runs(cards, cards.get(key), {"code": {"run_id": "c1", "status": "done"}})
+    body = {"task_id": key, "workspace_project_id": "tf-a"}
+
+    def other_send_wins():
+        body["workspace_project_id"] = winner
+        call()
+        body["workspace_project_id"] = "tf-a"
+
+    call = _run(cards, audit, key, other_send_wins, body=body, stage="test")
+    lost = call()["stage"]
+
+    assert lost["dispatched"] is False
+    assert cards.get(key).stage_runs["test"]["upstream_project"] == winner
+    assert _orphans(audit) == [o.format(key=key) for o in orphans]
+    assert lost.get("orphaned_upstream_id") == (orphans[0].format(key=key) if orphans else None)
 
 
 @pytest.mark.parametrize("status", ["dispatched", "done", "stopping"])

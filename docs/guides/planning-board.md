@@ -320,8 +320,9 @@ stage result carries `orphaned_upstream_id` and the audit entry has the kind
 `orphaned_dispatch`, with that id as its correlation key and the card key at the
 end of its endpoint. Nothing stops that task automatically. An org admin finds
 the entry in the audit trail; stop the task in the upstream factory, after
-checking that no other card or later attempt uses it (TFactory gives every attempt
-of a card the same id, and stopping its task also needs the TFactory project). No id is recorded when there was no answer
+checking that no other card or later attempt uses it. TFactory gives every attempt
+of a card the same id, so its id has the TFactory project in front
+(`<project>:<task>`) when the answer named one. No id is recorded when there was no answer
 (a timeout), or when the record write itself never finished (a restart, a
 database error, or the caller losing access to the card during the send).
 

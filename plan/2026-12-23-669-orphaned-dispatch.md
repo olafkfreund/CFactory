@@ -136,6 +136,14 @@ Revert the PR. Audit entries already written stay; the old code reads any kind.
 
 ## Deviations
 
+- Step 1: the check also compares the TFactory project. The plan compared ids
+  only, so a test task with the same id in another project was not named. The
+  id is given as `<project>:<task>` when the answer named the project. Found by
+  the code review; two test cases added.
+- Step 1: the retry test now holds the id in the history as well.
+- Counts in the plan text are from the trial; the final numbers are under
+  Evidence.
+
 ## Evidence
 
 - 1 red: `pytest tests/test_orphaned_dispatch.py` on the old code → 5 failed, 3 passed

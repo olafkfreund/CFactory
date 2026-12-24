@@ -878,8 +878,11 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
         # Only a live record counts: TFactory reuses one id for every attempt of a card.
         live = _entry(_runs(written), stage.value)
         ids = (live.get("upstream_id"), live.get("listed_id"), live.get("ref"))
-        if orphan and not (live.get("status") in (DISPATCHED, DONE, STOPPING) and orphan in ids):
-            lost["orphaned_upstream_id"] = orphan
+        held = live.get("status") in (DISPATCHED, DONE, STOPPING) and orphan in ids
+        # The same id in another TFactory project is another task (#672).
+        elsewhere = project and live.get("upstream_project") not in (None, project)
+        if orphan and (not held or elsewhere):
+            lost["orphaned_upstream_id"] = task_ref(orphan, project)
         return lost
     if receipt := _dispatch_receipt(written, applied_names):
         result["receipt"] = receipt

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 665
 spec: spec/2026-12-23-665-access-limit-timing.md
 tiers:
@@ -199,3 +199,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 the connect check accepts an answer that has run out => fixed (ad7758c18e)
+- agy-plan r1 F2 the expired test answer must be a truthy time => fixed (tests/test_live_agent_proxy.py)
+- agy-plan r1 F3 the return type is not complete for strict mypy => fixed (ad7758c18e)
+- agy-plan r1 F4 the merge order is already satisfied => rejected: only a remark, nothing to change

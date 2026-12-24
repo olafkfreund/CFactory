@@ -42,6 +42,7 @@ from .access import TENANT_ACCESS, CardAccess
 from .adapters.base import AdapterItem
 from .audit import AuditStore
 from .card_intake import (
+    AGENTS,
     STOPPED,
     InvestigationCardError,
     dispatch_stage,
@@ -126,6 +127,16 @@ class StageRefusedError(Exception):
         self.dispatch_receipt = dispatch_receipt
 
 
+class InvalidAgentError(Exception):
+    """``agent`` is not one of the coding agents a caller may name (#676)."""
+
+
+def _checked_agent(agent: object) -> str | None:
+    if agent is None or (isinstance(agent, str) and agent in AGENTS):
+        return agent
+    raise InvalidAgentError(f"agent must be one of {', '.join(AGENTS)}")
+
+
 class UnknownStageError(Exception):
     """The caller named something that is not a plan/code/test stage."""
 
@@ -205,7 +216,9 @@ def record_dispatch(ctx: AuditContext, card_key: str, result: dict[str, Any]) ->
         kind="orphaned_dispatch" if orphan else "dispatch_card",
         correlation_key=orphan[:128] or str(result.get("correlation_key") or card_key),
         target_service=str(result.get("target_service", _SELF)),
-        endpoint=f"{ctx.endpoint}/{card_key}",
+        # The audit row has no column of its own for the agent asked for (#676).
+        endpoint=f"{ctx.endpoint}/{card_key}"
+        + (f"?agent={result['agent']}" if result.get("agent") else ""),
         status_code=int(result.get("status_code", 0)),
         ok=bool(result.get("ok", False)),
     )
@@ -946,6 +959,7 @@ def run_card_stage(  # noqa: PLR0913 — independent authorization and operation
     *,
     transport: httpx.BaseTransport | None = None,
     access: CardAccess = TENANT_ACCESS,
+    agent: object = None,
 ) -> dict[str, object]:
     """Push one card into ONE named stage — ``plan``, ``code`` or ``test``.
 
@@ -958,18 +972,22 @@ def run_card_stage(  # noqa: PLR0913 — independent authorization and operation
     parsed = parse_stage(stage)
     if parsed is None:
         raise UnknownStageError(stage)
+    agent = _checked_agent(agent)
     card = visible_card(store, card_key, access, "member")
-    result = dispatch_stage(_checked_git(store, access), card, parsed, transport=transport)
+    result = dispatch_stage(
+        _checked_git(store, access), card, parsed, transport=transport, agent=agent
+    )
     return _finish_stage_action(store, ctx, card_key, result, access)
 
 
-def run_card_sequence(
+def run_card_sequence(  # noqa: PLR0913 — independent authorization and operation inputs
     store: CardStore,
     ctx: AuditContext,
     card_key: str,
     *,
     transport: httpx.BaseTransport | None = None,
     access: CardAccess = TENANT_ACCESS,
+    agent: object = None,
 ) -> dict[str, object]:
     """Push one card through plan -> code -> test.
 
@@ -979,12 +997,14 @@ def run_card_sequence(
     step. Stages already complete are skipped, so this resumes a part-finished or
     failed card instead of restarting it.
     """
+    agent = _checked_agent(agent)
     card = visible_card(store, card_key, access, "member")
     result = start_sequence(
         _checked_git(store, access),
         card,
         transport=transport,
         enforce_project=access.mode == "grants",
+        agent=agent,
     )
     return _finish_stage_action(store, ctx, card_key, result, access)
 

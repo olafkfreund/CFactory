@@ -91,6 +91,7 @@ def _stage_action(  # noqa: PLR0913 — independent authorization and operation 
     transport: httpx.BaseTransport | None,
     stage: str | None,
     access: CardAccess,
+    agent: object = None,
 ) -> dict[str, object]:
     """Run one stage action (or the whole sequence when ``stage`` is None).
 
@@ -102,16 +103,21 @@ def _stage_action(  # noqa: PLR0913 — independent authorization and operation 
     try:
         if stage is None:
             return card_ops.run_card_sequence(
-                store, ctx, card_key, transport=transport, access=access
+                store, ctx, card_key, transport=transport, access=access, agent=agent
             )
         return card_ops.run_card_stage(
-            store, ctx, card_key, stage, transport=transport, access=access
+            store, ctx, card_key, stage, transport=transport, access=access, agent=agent
         )
     except CardNotFoundError:
         raise _not_found(card_key) from None
     except InvestigationCardError:
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT, detail={"reason": "investigation_card"}
+        ) from None
+    except card_ops.InvalidAgentError as exc:
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+            detail={"reason": "invalid_agent", "message": str(exc)},
         ) from None
     except StageRefusedError as exc:
         raise HTTPException(
@@ -467,7 +473,7 @@ class StageActionDeps:
     actor: Annotated[str, Depends(identity_dep)]
     access: Annotated[CardAccess, Depends(card_access_dep)]
 
-    def run(self, card_key: str, stage: str | None) -> dict[str, object]:
+    def run(self, card_key: str, stage: str | None, agent: object = None) -> dict[str, object]:
         return _stage_action(
             self.store,
             AuditContext(self.audit, self.actor),
@@ -475,7 +481,15 @@ class StageActionDeps:
             self.transport,
             stage,
             self.access,
+            agent,
         )
+
+
+class StageAgentBody(BaseModel):
+    """Which coding agent builds the code stage (#676). ``agent`` is checked in
+    ``card_ops``, so REST and MCP refuse the same values the same way."""
+
+    agent: object = None  # claude | codex | antigravity; omit for the tier's model
 
 
 class StopStageBody(BaseModel):
@@ -501,7 +515,11 @@ def plan_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dic
 
 
 @router.post("/api/cards/{card_key}/actions/code")
-def code_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dict[str, object]:
+def code_card(
+    card_key: str,
+    deps: Annotated[StageActionDeps, Depends()],
+    body: StageAgentBody | None = None,
+) -> dict[str, object]:
     """Send this card to AIFactory to be built (RFC-0020 §3.7).
 
     Allowed on a `hard` card that was never planned — the response warns that a
@@ -509,7 +527,7 @@ def code_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dic
     lossy choice a human is entitled to make. 409 when there is no tier to build
     from or no configured intake project.
     """
-    return deps.run(card_key, "code")
+    return deps.run(card_key, "code", body.agent if body else None)
 
 
 @router.post("/api/cards/{card_key}/actions/test")
@@ -524,7 +542,11 @@ def test_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dic
 
 
 @router.post("/api/cards/{card_key}/actions/run")
-def run_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dict[str, object]:
+def run_card(
+    card_key: str,
+    deps: Annotated[StageActionDeps, Depends()],
+    body: StageAgentBody | None = None,
+) -> dict[str, object]:
     """Run this card through plan -> code -> test (RFC-0020 §3.7).
 
     Only the first stage still owed is dispatched now; each later one goes out when
@@ -532,7 +554,7 @@ def run_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dict
     complete are skipped, so this RESUMES a part-finished or failed card rather than
     restarting it, and a failed stage stops the sequence with the card blocked.
     """
-    return deps.run(card_key, None)
+    return deps.run(card_key, None, body.agent if body else None)
 
 
 @router.post("/api/cards/{card_key}/actions/stop")

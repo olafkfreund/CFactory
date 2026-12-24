@@ -122,3 +122,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 low plan/2026-12-24-694-shared-tfactory-id.md:67-68: "skip when the project's claimants plus the no-project claimants are more than one" is ambiguous between set union (` => fixed (f03bfc330c)
+- agy-plan r1 F2 low spec/2026-12-24-694-shared-tfactory-id.md:45-50: Risks bullet 4 documents that a `failed` send (no `dispatched_at`, no `upstream_project`) claims nothing once it move => fixed (f03bfc330c)
+- agy-plan r1 F3 low plan/2026-12-24-694-shared-tfactory-id.md:50: Row 4 of `## Done when` ("A card that sent nothing blocks nobody") has no `O<n>` id and no matching bullet in `intent/20 => fixed (f03bfc330c)
+- agy-plan r1 F4 low intent/2026-12-24-694-shared-tfactory-id.md:35: Constraint 2 ("Work items must still name no project when the listing is ambiguous (#672)") and Spec Design #1 ("`list => fixed (f03bfc330c)

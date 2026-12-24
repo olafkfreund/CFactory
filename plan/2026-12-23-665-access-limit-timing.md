@@ -198,6 +198,16 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_access_limit.py tests/test_live_agent_proxy.py tests/test_visibility_sockets.py` on the old code → 7 failed, 49 passed
+- 1: `pytest tests` in four parts → 2252 passed, 1 skipped, 1 failed; that test (`test_run_refuses_cfactory_from_outside_the_snapshot`) also fails here on plain dev
+- 1: `scripts/ratchet_lint.py`, ruff and mypy → PASSED
+- 2 red: `pytest tests/test_live_agent_proxy.py tests/test_access_limit.py` on the old code → console cases failed
+- 2: `pytest tests/test_live_agent_proxy.py tests/test_access_limit.py` → passed
+- 3: docs/guides/token-gated-api.md
+- O1: `pytest -k test_a_push_is_not_sent_on_grants_past_their_limit` → passed
+- O2: `pytest -k test_a_console_frame_is_not_authorised_past_the_grants_limit` → passed
+- O3: `pytest -k test_the_limit_counts_from_when_the_grants_read_began` → passed
+
 ## Review triage
 
 - agy-plan r1: 4 findings

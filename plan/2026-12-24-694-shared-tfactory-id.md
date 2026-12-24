@@ -123,7 +123,7 @@ None yet.
 
 - 1 red: `pytest tests/test_card_poll_shared_id.py` with the code of dev → 9 failed, 6 passed
 - 1: d512bea0bb
-- 1: `pytest` on the card, adapter, TFactory, progress, visibility and receipt tests → 578 passed, 4 failed before step 3, 1 after it; that one also fails on dev on this machine
+- 1: `pytest` on the card, adapter, TFactory, progress, visibility and receipt tests → 582 passed, 4 failed before step 3, 1 after it; that one also fails on dev on this machine
 - 2: docs/guides/planning-board.md
 - 3: f58eccf4a4
 - 3: `factory verify run model-cfactory-card-lifecycle` → holds
@@ -139,3 +139,5 @@ None yet.
 - agy-plan r1 F2 low spec/2026-12-24-694-shared-tfactory-id.md:45-50: Risks bullet 4 documents that a `failed` send (no `dispatched_at`, no `upstream_project`) claims nothing once it move => fixed (f03bfc330c)
 - agy-plan r1 F3 low plan/2026-12-24-694-shared-tfactory-id.md:50: Row 4 of `## Done when` ("A card that sent nothing blocks nobody") has no `O<n>` id and no matching bullet in `intent/20 => fixed (f03bfc330c)
 - agy-plan r1 F4 low intent/2026-12-24-694-shared-tfactory-id.md:35: Constraint 2 ("Work items must still name no project when the listing is ambiguous (#672)") and Spec Design #1 ("`list => fixed (f03bfc330c)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 low: step 1 still says 8 failed, 6 passed; the file now has 15 cases and 9 fail on dev => rejected: the approved plan stays as it was, the Evidence has the right numbers

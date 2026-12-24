@@ -749,6 +749,7 @@ async def poll_once(
     Returns one result per target actually polled — skipped ones are absent — so a
     caller (and the test suite) can see what a cycle did.
     """
+    store = store.scoped(store.tenant)  # #684: the poll loop hands in an unscoped store
     lease = _lease_seconds(settings) if lease_seconds is None else lease_seconds
     repositories = await run_in_threadpool(store.repositories)
     # (repository_id, project) per target, and [(None, env project)] when the tenant

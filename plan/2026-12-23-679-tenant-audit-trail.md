@@ -211,3 +211,6 @@ Tried on top of 54ae840 (#669).
 - agy-plan r1 F2 _canonical must read the tenant with values.get => fixed (51d6683216)
 - agy-plan r1 F3 The Done when table leaves out tests the spec names => fixed (51d6683216)
 - agy-plan r1 F4 The rollback section leaves out the downgrade target in test_visibility.py => fixed (51d6683216)
+- agy-plan r2: 2 findings
+- agy-plan r2 F1 The downgrade is not specified and no test sees a downgrade that does nothing => fixed (51d6683216)
+- agy-plan r2 F2 dependencies is empty although the work builds on #669 => rejected: the field lists files that change a package dependency, not issues

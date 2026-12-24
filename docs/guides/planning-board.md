@@ -384,10 +384,15 @@ session.
 - A session PFactory shows as `approved` or `emitted` is not discarded: the stop
   is refused. When the status cannot be read, nothing is discarded and the stage
   stays `stopping`. A session approved in the instant between that check and the
-  discard is discarded.
+  discard is discarded. If you approved the plan as you stopped it, check it in
+  PFactory; if it shows as discarded, press **Plan** again.
 - When PFactory gives no answer, the stage stays `stopping`; stop again. This
-  also works for a `plan` stage left `stopping` by an earlier version, unless
-  that version stored no session id at all.
+  also works for a `plan` stage left `stopping` by an earlier version. When no
+  session id is stored at all, the answer says to discard the plan in PFactory
+  and make a new card.
+- PFactory's completion events do not reach a card's `plan` stage. CFactory takes
+  the result from PFactory's session list instead, about 10 minutes after the
+  list first shows it.
 
 #### Marking a run ended
 
@@ -403,10 +408,10 @@ on. The answer's `detail`, the board notice and the card's stage chip say
 - On a `stopping` stage the stop is sent again first. If it is confirmed, the
   stage is `stopped` as usual. If TFactory answers 404, the stage is marked
   `stopped`. If it gives no answer (no connection, or a gateway error 502, 503 or
-  504), it is marked only 15 minutes after the first stop request. A 409 (TFactory
+  504), or CFactory has no task id to send the stop for, it is marked only 15 minutes after the first stop request. A 409 (TFactory
   refuses, so the run is alive) starts those 15 minutes again. An error
   answer such as 401 or 500 is never marked: fix the cause, then stop again. A
-  mark always needs a stop that was really sent. The audit trail records
+  mark needs a stop that was really sent, except where there is no task id. The audit trail records
   `mark_card_stage_ended`, also when a reported result is taken, and the `detail`
   of a new mark says the factory did not confirm it.
 - On a `stopped` stage whose end the factory reported (the late `done` or
@@ -414,9 +419,9 @@ on. The answer's `detail`, the board notice and the card's stage chip say
   not be run again. The confirm text names the result. A queued next stage does
   not start by itself: press its button.
 - A `stopping` `code` run cannot be marked, because a second build could run
-  beside it. A `plan` run is not marked: stop it again instead. A run with no
-  task id cannot be marked: the factory accepted it and no stop can be sent for
-  it. Only a report ends such a run, so it can stay `stopping` for good.
+  beside it. A `plan` run is not marked: stop it again instead. For a `code` run
+  with no task id, stop the task in AIFactory: only its report ends the stage.
+  Without one the stage stays `stopping`, so make a new card for the work.
 
 **Sending a stopped or marked test again.** Take a reported result first, if the
 stage offers one. Then press **Test**. TFactory refuses a second test of a card
@@ -440,8 +445,13 @@ same task again:
   starts beside a live one. The attempt is `failed` with TFactory's reason;
   press **Test** again later.
 - TFactory also refuses a task that finished with results (`triaged`,
-  `triaged_empty`), and one that a dead process left in a running state. Those
-  need TFactory's portal.
+  `triaged_empty`), one that a dead process left in a running state, and one a
+  Recover reset without starting.
+- After TFactory refuses a test and nothing was re-run, the stage detail keeps
+  TFactory's reason and adds: if TFactory already has a task for this card, open
+  it there; only if it is not running and its report is no longer needed, delete
+  it and press **Test** again. It does not add this when an answer was lost.
+- CFactory never re-runs an older run past a newer one it has no task id for.
 
 If the marked run was still alive, its later report is kept on the `stopped`
 stage, and you can take it the same way. Once a new attempt has replaced the

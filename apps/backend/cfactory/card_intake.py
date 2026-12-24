@@ -715,8 +715,9 @@ _RERUN_NOTE = "TFactory re-ran the earlier task: its spec and source are those o
 
 
 def _session_id(attempt: dict[str, Any]) -> object:
-    """A plan attempt's PFactory session. Before #700 only ``listed_id`` held it."""
-    return attempt.get("upstream_id") or attempt.get("listed_id")
+    """A plan attempt's PFactory session. Before #700 only ``listed_id`` held it,
+    and before #673 only ``ref``; a stop reads the session before it discards."""
+    return attempt.get("upstream_id") or attempt.get("listed_id") or attempt.get("ref")
 
 
 def _noted(attempt: dict[str, Any], detail: object) -> object:
@@ -744,6 +745,8 @@ def _stopped_test(
     history = entry.get("history")
     for attempt in [entry, *(history if isinstance(history, list) else [])]:
         if not isinstance(attempt, dict) or not attempt.get("upstream_id"):
+            if isinstance(attempt, dict) and attempt.get("dispatched_at"):
+                return None  # a newer run than any below it: never re-run an older one
             continue
         usable = (
             (
@@ -818,6 +821,22 @@ def _rerun_refusal(result: dict[str, Any]) -> str:
     return f" (TFactory did not re-run the earlier task{said})"
 
 
+# #702: after TFactory's 409 and no re-run. It claims no task exists: the 409 may be
+# for a run of another repository or card text, or one CFactory never heard of.
+_TEST_BY_HAND = (
+    ". If TFactory already has a task for this card, open it there; only if it is not"
+    " running and its report is no longer needed, delete it and press Test again"
+)
+
+
+def _tfactory_said(refused: dict[str, Any]) -> str:
+    """TFactory's own sentence for a refused test ingest; or nothing."""
+    body = refused.get("body")
+    said = body.get("detail") if isinstance(body, dict) else None
+    said = said.strip() if isinstance(said, str) else ""
+    return f" (TFactory: {said[:500]})" if said else ""
+
+
 def _send_again(  # noqa: PLR0913 — the attempt, its refusal and the transport settings
     card: Card,
     entry: dict[str, Any],
@@ -832,16 +851,20 @@ def _send_again(  # noqa: PLR0913 — the attempt, its refusal and the transport
     takes over what the earlier attempt recorded about itself in ``identity``."""
     earlier = _stopped_test(entry, identity.get("repository_id"), identity.get("spec_sha"))
     if earlier is None:
-        return refused, None, ""
+        return refused, None, _tfactory_said(refused) + _TEST_BY_HAND
     if _built_since(_entry(_runs(card), Stage.CODE.value), earlier):
         why = (
             " (code ran again after the earlier test, and TFactory's re-run would test"
             " the old source: start this test in TFactory)"
         )
-        return refused, None, why
+        return refused, None, why + _TEST_BY_HAND
     result = _rerun_test(card, earlier, settings=settings, transport=transport)
     if not result.get("ok"):
-        return result, None, _rerun_refusal(result)
+        why = _rerun_refusal(result)
+        # Refused, or reset with nothing started; after other failures a run may exist.
+        if result.get("status_code") in (200, 409):
+            why += _TEST_BY_HAND
+        return result, None, why
     identity["spec_sha"] = earlier.get("spec_sha")
     identity["snapshot_at"] = earlier.get("snapshot_at") or earlier.get("dispatched_at")
     identity["reran"] = True
@@ -1478,19 +1501,41 @@ def _mark_blocker(
     """Why a person may not mark this unconfirmed run ended, or None (#696)."""
     if entry.get("service") != Service.TFACTORY.value:
         return "only a test run can be marked ended without the factory's report"
-    if relay is None:  # no task id, or the send window was over
-        return "no stop was sent to the factory, so the run cannot be marked ended"
-    if reason == "upstream_not_running":
-        return None
-    # No answer is a gateway error, or status 0 of a request that was attempted
-    # (``steps``); 401 or 500 is an answer, and no end.
-    if relay.get("status_code") not in (0, 502, 503, 504) or "steps" not in relay:
-        return "the factory's answer does not allow a mark"
+    # With no task id nothing can ever be sent (#702): only the wait applies.
+    if reason != "no_upstream_id":
+        if relay is None:  # not reached: with a task id the relay always answers
+            return "no stop was sent to the factory, so the run cannot be marked ended"
+        if reason == "upstream_not_running":
+            return None
+        # No answer is a gateway error, or status 0 of a request that was attempted
+        # (``steps``); 401 or 500 is an answer, and no end.
+        if relay.get("status_code") not in (0, 502, 503, 504) or "steps" not in relay:
+            return "the factory's answer does not allow a mark"
     first = datetime.fromisoformat(entry["stop_requested_at"])  # the reservation set it
     if (datetime.now(UTC) - first).total_seconds() >= _MARK_ENDED_AFTER_S:
         return None
     minutes = _MARK_ENDED_AFTER_S // 60
     return f"the run can be marked ended {minutes} minutes after the first stop request"
+
+
+# #702: what a person does with a run CFactory has no id for.
+_NO_ID_HELP = {
+    Service.AIFACTORY.value: (
+        "CFactory has no AIFactory task id for this run, so it cannot stop it. Stop the"
+        " task in AIFactory; the stage settles when AIFactory reports it. If it never"
+        " does, make a new card for the work"
+    ),
+    Service.PFACTORY.value: (
+        "CFactory has no PFactory session id for this plan, so it cannot discard it."
+        " Discard it in PFactory and make a new card for the work"
+    ),
+    Service.TFACTORY.value: (
+        "CFactory has no TFactory task id for this run, so it cannot stop it. Stop it in"
+        " TFactory. Once you have checked it is over, mark the test ended, 15 minutes"
+        " after the first stop request. To test again, read its report in TFactory and"
+        " delete the task there first"
+    ),
+}
 
 
 def _relay_stop(
@@ -1656,6 +1701,8 @@ def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport 
             said = body.get("detail") if isinstance(body, dict) else None
             detail = said[:500] if isinstance(said, str) else None
             _release_stop(store, card, stage, entry, before)
+        if reason == "no_upstream_id":
+            detail = detail or _NO_ID_HELP.get(str(entry.get("service")))
     # A completion event may have settled this attempt while the relay was out,
     # and a subsequent dispatch may have moved it into history.
     after = store.get(card.card_key)

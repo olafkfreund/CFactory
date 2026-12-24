@@ -523,8 +523,9 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "'stop_accepted' when the upstream has not confirmed the stop (see reason). "
             "mark_ended=true says a person checked that the run is over: the stop is sent "
             "again first; a test run is then marked stopped after a 404, or when it got no "
-            "answer 15 minutes after the first stop, and a stopped run whose end "
-            "the factory reported takes that result (outcome 'ended')."
+            "answer 15 minutes after the first stop (also when CFactory has no task id for "
+            "it), and a stopped run whose end the factory reported takes that result "
+            "(outcome 'ended')."
         ),
         "inputSchema": {
             "type": "object",

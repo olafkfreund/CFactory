@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -54,10 +55,11 @@ from sqlalchemy.orm import Session
 
 from . import card_scope
 from .actions import STOP_TASK_ENDPOINT, PreparedAction, execute_action, task_ref
+from .adapters.base import AdapterItem
 from .cards import Card, CardStore
 from .config import Settings, get_settings
 from .git_config import clone_url, qualify_repo
-from .models import CompletionEvent, Service, Stage, WorkItem
+from .models import CompletionEvent, Service, ServiceState, Stage, WorkItem
 from .status_taxonomy import is_done, is_failure_or_stuck, is_terminal
 
 logger = logging.getLogger(__name__)
@@ -534,6 +536,28 @@ def _relay_due(entry: dict[str, Any], now: datetime) -> bool:
     return (now - last).total_seconds() >= _STOP_RELAY_GRACE_S
 
 
+def _send_window_over(stamp: object) -> bool:
+    """Whether a send reserved at ``stamp`` is too old to start now (#584, #673)."""
+    spare = _STOP_RELAY_GRACE_S - _STOP_RELAY_SEND_WINDOW_S
+    return _relay_due({"stop_relay_at": stamp}, datetime.now(UTC) + timedelta(seconds=spare))
+
+
+def _sending(entry: dict[str, Any]) -> bool:
+    """Whether a claimed send of this queued entry may still be on its way (#673)."""
+    if entry.get("status") != QUEUED:
+        return False
+    return not _relay_due({"stop_relay_at": entry.get("claimed_at")}, datetime.now(UTC))
+
+
+def _being_sent(card: Card, stage: Stage) -> StageRefusal:
+    """Another caller holds the claim on this stage's send (#673)."""
+    return StageRefusal(
+        "stage_already_running",
+        f"the {stage.value} stage of {card.card_key} is being sent or has just changed; "
+        f"wait {_STOP_RELAY_GRACE_S} s, read the card again and try again.",
+    )
+
+
 def _stop_in_flight(entry: dict[str, Any]) -> bool:
     """Whether a stop relay for this entry may still be on its way upstream.
 
@@ -556,7 +580,7 @@ def _merge_run(stored: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]
     in flight (:func:`_stop_in_flight`).
     """
     new_attempt = "run_id" in fields and fields["run_id"] != stored.get("run_id")
-    if new_attempt and _stop_in_flight(stored):
+    if new_attempt and (_stop_in_flight(stored) or _sending(stored)):
         return None
     if (
         stored.get("status") in _STOP_STATES
@@ -673,6 +697,14 @@ def _refused(refusal: StageRefusal, stage: Stage) -> dict[str, Any]:
     }
 
 
+def _listed_id(body: Any) -> str | None:
+    """The new task's id as the upstream's list reports it (#673)."""
+    if not isinstance(body, dict):
+        return None
+    value = body.get("task_id") or body.get("session_id") or body.get("spec_id")
+    return str(value) if value else None
+
+
 def _upstream_key(body: Any, service: str | None = None) -> str | None:
     """The correlation key to join the card on, out of an intake response.
 
@@ -716,6 +748,7 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
     repository_id: int | None,
     settings: Settings,
     transport: httpx.BaseTransport | None,
+    advancing: bool = False,
 ) -> dict[str, Any]:
     """Execute one prepared stage write and record what happened. Never raises.
 
@@ -744,6 +777,23 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             "target_service": action.target_service,
             "status_code": 0,
             "reason": "superseded: the stage is being stopped",
+        }
+    claimed = _claim(store, card, stage, advancing=advancing)
+    if isinstance(claimed, dict):
+        refused = {**claimed, "target_service": action.target_service}
+        return {**refused, "unclaimed": True} if advancing else refused  # read by _advance
+    card = claimed
+    claimed_at = _entry(_runs(card), stage.value).get("claimed_at")
+    if queued and _send_window_over(claimed_at):
+        # The claim may lapse while this request runs, and another caller would
+        # send the stage a second time (#673). A later event claims it again.
+        return {
+            "dispatched": False,
+            "ok": False,
+            "stage": stage.value,
+            "target_service": action.target_service,
+            "status_code": 0,
+            "reason": "the stage was claimed too long ago to send safely",
         }
     result = execute_action(action, settings=settings, transport=transport)
     if not result.get("ok"):
@@ -796,6 +846,9 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
                 "dispatched_at": datetime.now(UTC).isoformat(),
                 "ref": ref,
                 "upstream_id": str(task_id) if task_id else None,
+                # The id the upstream's task list shows (#673). The key being there
+                # also says polling may dispatch what follows this attempt.
+                "listed_id": _listed_id(body),
                 "upstream_project": project if isinstance(project, str) and project else None,
                 "detail": None,
                 **identity,
@@ -905,13 +958,14 @@ def maybe_dispatch(
     return dispatch_card(store, card, settings=settings, transport=transport)
 
 
-def dispatch_stage(
+def dispatch_stage(  # noqa: PLR0913 — independent dispatch inputs
     store: CardStore,
     card: Card,
     stage: Stage,
     *,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
+    advancing: bool = False,
 ) -> dict[str, Any]:
     """Send a card into ONE named stage, overriding tier routing.
 
@@ -972,6 +1026,7 @@ def dispatch_stage(
             repository_id=target.repository_id,
             settings=settings,
             transport=transport,
+            advancing=advancing,
         ),
         "warnings": warnings,
     }
@@ -1008,9 +1063,11 @@ def start_sequence(
             live,
         )
     runs = _runs(card)
-    stopping = next((s for s in SEQUENCE if _stop_in_flight(runs.get(s.value, {}))), None)
-    if stopping is not None:
-        return _refused(_stopping(card, stopping), stopping)
+    for held in SEQUENCE:
+        entry = _entry(runs, held.value)
+        if _stop_in_flight(entry) or _sending(entry):
+            refusal = _stopping if _stop_in_flight(entry) else _being_sent
+            return _refused(refusal(card, held), held)
     todo = [s for s in SEQUENCE if stage_status(card, s) != DONE]
     if not todo:
         return {
@@ -1114,6 +1171,8 @@ def _reserve_stop(  # noqa: PLR0911 — one return per row of the reserve table
     if status in (DONE, FAILED, STOPPED):
         return "already_terminal", None
     now = datetime.now(UTC)
+    if _sending(entry):
+        return "stop_in_progress", None  # its send may be in flight (#673)
     if status == QUEUED:
         return "stopped", {"status": STOPPED, "detail": "stopped before dispatch"}
     if status == STOPPING and not _relay_due(entry, now):
@@ -1202,10 +1261,7 @@ def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport 
     reason: str | None = None
     detail: str | None = None
     relay: dict[str, Any] | None = None
-    if verdict[0] == "relay" and _relay_due(
-        {"stop_relay_at": entry.get("stop_relay_at")},
-        datetime.now(UTC) + timedelta(seconds=_STOP_RELAY_GRACE_S - _STOP_RELAY_SEND_WINDOW_S),
-    ):
+    if verdict[0] == "relay" and _send_window_over(entry.get("stop_relay_at")):
         reason = "upstream_unconfirmed"  # reserved too long ago to send safely
     elif verdict[0] == "relay":
         stopped, reason, relay = _relay_stop(
@@ -1299,11 +1355,57 @@ def _release_stop(
     store.update_stage_runs(card.card_key, release)
 
 
-def _settle(store: CardStore, card: Card, item: WorkItem) -> Card:
+# What an event's work-item slice says for a stage in each recorded state.
+_RECORD_SLICE = {DISPATCHED: "running", DONE: "completed", FAILED: "failed"}
+
+
+def _polled_status(runs: dict[str, Any]) -> dict[str, Any]:
+    """The card status an event would leave, from every stage record (#673).
+
+    The poll lists one stage, so the slices :func:`card_status_for` reads are made
+    from the records. A dispatch the upstream refused has no task, so no slice.
+    """
+    slices: dict[str, ServiceState] = {}
+    states: set[Any] = set()
+    for stage in SEQUENCE:
+        entry = _entry(runs, stage.value)
+        state = entry.get("status")
+        states.add(state)
+        if state in _RECORD_SLICE and (state != FAILED or entry.get("dispatched_at")):
+            slices[STAGE_SERVICE[stage].value] = ServiceState(
+                task_id=stage.value, status=_RECORD_SLICE[state]
+            )
+    if states & set(_STOP_STATES):
+        return {}  # a stop owns the card status
+    item = WorkItem(correlation_key="records").model_copy(update=slices)
+    status = card_status_for(item, remaining=bool(states & set(_PENDING)))
+    return {"status": status} if status else {}
+
+
+def _write_polled_status(store: CardStore, card: Card) -> None:
+    """Set :func:`_polled_status` again, after an advance wrote its own (#673)."""
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        fields = _polled_status(runs)
+        return (runs, fields) if fields else None
+
+    store.update_stage_runs(card.card_key, mutate)
+
+
+def _settle(
+    store: CardStore,
+    card: Card,
+    item: WorkItem,
+    applied: list[str] | None = None,
+    *,
+    polled: bool = False,
+) -> Card:
     """Move every in-flight stage record to its terminal state from the timeline.
 
     The work-item slice IS the truth about whether a stage finished; this only
     projects it onto the card's dispatch record so the sequence knows what is left.
+    If supplied, ``applied`` is filled with the stages this write settled.
+    ``polled`` sets the card status in the same write (:func:`_polled_status`).
     """
     seen = _runs(card)
 
@@ -1314,6 +1416,8 @@ def _settle(store: CardStore, card: Card, item: WorkItem) -> Card:
         # Only the attempt this event's handler saw: a replacement that appeared
         # since is not what the event is about (the revision may differ).
         changed, card_fields = False, {}
+        if applied is not None:
+            applied.clear()
         for stage in SEQUENCE:
             entry = runs.get(stage.value)
             status = getattr(item, STAGE_SERVICE[stage].value).status
@@ -1338,6 +1442,10 @@ def _settle(store: CardStore, card: Card, item: WorkItem) -> Card:
             if update:
                 runs[stage.value] = _merge_run(entry, update)
                 changed = True
+                if applied is not None:
+                    applied.append(stage.value)
+        if polled:
+            card_fields.update(_polled_status(runs))
         return (runs, card_fields) if changed else None
 
     return store.update_stage_runs(card.card_key, mutate) or card
@@ -1368,10 +1476,64 @@ def _advance(
     nxt = next((s for s in SEQUENCE if stage_status(card, s) == QUEUED), None)
     if nxt is None:
         return card
-    result = dispatch_stage(store, card, nxt, settings=settings, transport=transport)
+    result = dispatch_stage(
+        store, card, nxt, settings=settings, transport=transport, advancing=True
+    )
+    if result.pop("unclaimed", False):
+        return store.get(card.card_key) or card  # another caller has it
     if on_dispatch is not None:
         on_dispatch(card.card_key, result)
     return store.get(card.card_key) or card
+
+
+def _claim(store: CardStore, card: Card, stage: Stage, *, advancing: bool) -> Card | dict[str, Any]:
+    """Reserve the send of ``stage``, or the result saying why not to send (#673).
+
+    One locked write, taken by every send. A queued attempt must be as ``card`` saw
+    it, and is marked ``claimed_at``; the claim lapses like a stop relay's. The
+    revision stays. An ``advancing`` send also checks the rest of the sequence.
+    Returns the card to send from.
+    """
+    seen = _entry(_runs(card), stage.value)
+    queued = seen.get("status") == QUEUED and bool(seen.get("run_id"))
+    refusal: dict[str, Any] | None = {
+        "dispatched": False,
+        "ok": False,
+        "stage": stage.value,
+        "status_code": 0,
+        "reason": "superseded: the stage changed while it was being dispatched",
+    }
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        nonlocal refusal
+        entry = _entry(runs, stage.value)
+        if _sending(entry):
+            refusal = _refused(_being_sent(card, stage), stage)
+            return None
+        if not queued:
+            refusal = None
+            return None
+        if any(entry.get(k) != seen.get(k) for k in ("status", "run_id", "revision")):
+            return None
+        if advancing and _sequence_blocks(runs, stage):
+            return None
+        refusal = None
+        runs[stage.value] = {**entry, "claimed_at": datetime.now(UTC).isoformat()}
+        return runs, {}
+
+    written = store.update_stage_runs(card.card_key, mutate)
+    if refusal is not None or written is None:
+        return refusal or card
+    return written if queued else card
+
+
+def _sequence_blocks(runs: dict[str, Any], stage: Stage) -> bool:
+    """Whether the rest of the sequence forbids advancing into queued ``stage``:
+    a stage in flight, failed or stopped, or an earlier one still queued."""
+    states = [_entry(runs, s.value).get("status") for s in SEQUENCE]
+    if QUEUED in states[: SEQUENCE.index(stage)]:
+        return True
+    return any(state in (DISPATCHED, FAILED, *_STOP_STATES) for state in states)
 
 
 def card_status_for(item: WorkItem, *, remaining: bool = False) -> str | None:
@@ -1479,3 +1641,145 @@ def apply_status(  # noqa: PLR0913
     if not wrote:
         return advanced if advanced != card else None
     return updated
+
+
+# ── Settle from a poll (#673) ─────────────────────────────────────────────────
+
+# How long a listed result must stand before polling acts on it. The event gets
+# there first, and AIFactory lists a build as finished before its completion gate
+# has decided.
+# shortcut: a fixed wait; settle at once if the list ever says completion is decided.
+_POLL_GRACE = timedelta(minutes=10)
+
+
+def _listed_ids(card: Card, stage: Stage, entry: dict[str, Any]) -> set[str]:
+    """Every id the upstream list may show this attempt under."""
+    ids = {entry.get(k) for k in ("listed_id", "upstream_id", "ref")}
+    # Attempts older than ``listed_id``: their key is ``af-``/``pf-`` plus the id.
+    ref = str(entry.get("ref") or "")
+    ids |= {ref.removeprefix("af-"), ref.removeprefix("pf-")}
+    if STAGE_SERVICE[stage] is Service.TFACTORY:
+        ids.add(card.card_key)  # sent as the ``spec_id``
+    return {str(i) for i in ids if i}
+
+
+def _fresh(entry: dict[str, Any], item: AdapterItem) -> bool:
+    """Whether the listed result is from this attempt, not an earlier run of the id."""
+    if item.service is Service.PFACTORY:
+        return True  # every ingest is a new session id
+    try:
+        at = datetime.fromisoformat(item.result_at or "")
+        sent = datetime.fromisoformat(str(entry.get("dispatched_at")))
+    except ValueError:
+        return False
+    return (at if at.tzinfo else at.replace(tzinfo=UTC)) > sent
+
+
+def _in_flight(cards: list[Card]) -> list[tuple[Card, Stage, dict[str, Any], set[str]]]:
+    """``(card, stage, entry, listed ids)`` for every attempt in flight."""
+    return [
+        (card, stage, entry, _listed_ids(card, stage, entry))
+        for card in cards
+        for stage in SEQUENCE
+        if (entry := _entry(_runs(card), stage.value)).get("status") in (DISPATCHED, STOPPING)
+    ]
+
+
+def _held(
+    store: CardStore, card: Card, stage: Stage, entry: dict[str, Any], result: str | None
+) -> bool:
+    """Whether this attempt has listed ``result`` for all of ``_POLL_GRACE``.
+
+    The first sighting is kept on the entry (``polled``); another result, or none,
+    starts the wait again. The revision stays, so a person's stop is not refused.
+    """
+    if not result and not entry.get("polled"):
+        return False
+    now = datetime.now(UTC)
+    since = now
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        nonlocal since
+        current = _entry(runs, stage.value)
+        if current.get("status") not in (DISPATCHED, STOPPING):
+            return None
+        if current.get("run_id") != entry.get("run_id"):
+            return None
+        seen = current.get("polled") or {}
+        if result and (seen.get("run_id"), seen.get("result")) == (entry.get("run_id"), result):
+            since = datetime.fromisoformat(seen["since"])
+            return None
+        if not result and not seen:
+            return None
+        polled = {"run_id": entry.get("run_id"), "result": result, "since": now.isoformat()}
+        runs[stage.value] = {**current, "polled": polled if result else None}
+        return runs, {}
+
+    store.update_stage_runs(card.card_key, mutate)
+    return bool(result) and now - since >= _POLL_GRACE
+
+
+def apply_polled(
+    cards: CardStore,
+    items: list[AdapterItem],
+    *,
+    settings: Settings | None = None,
+    transport: httpx.BaseTransport | None = None,
+    on_dispatch: Callable[[str, dict[str, Any]], None] | None = None,
+) -> None:
+    """:func:`apply_status` for results seen only in an upstream's task list.
+
+    For when the completion event was lost. Only a card with a stage in flight is
+    touched, and only by one unambiguous, final, fresh result for that stage that
+    has stood for ``_POLL_GRACE``. An attempt dispatched before ``listed_id`` existed
+    is settled, but nothing is dispatched after it.
+    """
+    settings = settings or get_settings()
+    listed: dict[tuple[Service, str], list[AdapterItem]] = {}
+    for item in items:
+        listed.setdefault((item.service, item.task_id), []).append(item)
+    if not listed:
+        return
+    rows = cards.stage_run_cards()  # soft-deleted too: their attempts still claim ids
+    # Over every attempt on record, in flight or not: an old one can claim the id.
+    claims = Counter(
+        (STAGE_SERVICE[stage], i)
+        for card, _ in rows
+        for stage in SEQUENCE
+        if (entry := _entry(_runs(card), stage.value))
+        for i in _listed_ids(card, stage, entry)
+    )
+    for card, stage, entry, ids in _in_flight([c for c, deleted in rows if not deleted]):
+        service = STAGE_SERVICE[stage]
+        found = [item for i in ids for item in listed.get((service, i), [])]
+        if len(found) != 1 or claims[(service, found[0].task_id)] > 1:
+            continue
+        # A TFactory id repeats across its projects: it must be the one sent to.
+        project = entry.get("upstream_project")
+        if service is Service.TFACTORY and (not project or project != found[0].project_id):
+            continue
+        store = cards.scoped(card.tenant_id)
+        state = ServiceState(task_id=found[0].task_id, status=found[0].result)
+        key = card.correlation_key or card.card_key
+        view = WorkItem(correlation_key=key).model_copy(update={service.value: state})
+        try:
+            result = found[0].result if _fresh(entry, found[0]) else None
+            if not _held(store, card, stage, entry, result):
+                continue
+            applied: list[str] = []
+            settled = _settle(store, card, view, applied, polled=True)
+            if stage.value not in applied:
+                continue  # an event or a stop got there first; its verdict stands
+            if "listed_id" in entry:
+                _advance(
+                    store,
+                    settled,
+                    settings=settings,
+                    transport=transport,
+                    on_dispatch=on_dispatch,
+                )
+            _write_polled_status(store, settled)
+        except Exception:  # noqa: BLE001 — one card must not stop the poll
+            logger.warning(
+                "polled result not applied to %s", sanitize_log(card.card_key), exc_info=True
+            )

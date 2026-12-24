@@ -15,8 +15,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
-from functools import cache
+from functools import cache, partial
 from typing import Any
 
 from factory_common.logsafe import sanitize_log
@@ -31,6 +32,8 @@ from .adapters import (
     hydrate,
     live_ids_all_orgs,
 )
+from .audit import get_audit_store
+from .cards import get_cards_store
 from .config import Settings, get_settings
 from .models import Service
 from .status_taxonomy import is_dead_stage as _is_dead_stage
@@ -132,6 +135,7 @@ def poll_progress_once(
     hub: LiveProgressHub,
     adapters: list[BaseHTTPAdapter],
     store: WorkItemStore | None = None,
+    on_items: Callable[[list[AdapterItem]], None] | None = None,
 ) -> list[LiveProgress]:
     """Poll each adapter's list once, fold coarse progress into the hub.
 
@@ -202,6 +206,8 @@ def poll_progress_once(
                 store.prune_duplicate_stages(
                     adapter.service, {i.task_id: i.correlation_key for i in live}
                 )
+                if on_items is not None:
+                    on_items(items)
             # Published after the write above, so a record never precedes its report.
             for item in running:
                 lp = progress_from_item(item)
@@ -228,11 +234,17 @@ def poll_progress_once(
 async def _poll_loop(
     hub: LiveProgressHub, manager: ConnectionManager, settings: Settings, interval: float
 ) -> None:
+    from . import card_ops  # noqa: PLC0415 — card_ops -> access -> api_deps -> this module
+
     store = get_store()
+    # #673: a final result also finishes the card's stage, should its event be lost.
+    settle = partial(
+        card_ops.settle_polled, get_cards_store(), get_audit_store(), endpoint="progress-poll"
+    )
     while True:
         try:
             changed = await run_in_threadpool(
-                poll_progress_once, hub, build_adapters(settings), store
+                poll_progress_once, hub, build_adapters(settings), store, settle
             )
             for lp in changed:
                 await manager.broadcast_item(

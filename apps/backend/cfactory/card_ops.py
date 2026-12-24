@@ -37,7 +37,9 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from . import card_intake
 from .access import TENANT_ACCESS, CardAccess
+from .adapters.base import AdapterItem
 from .audit import AuditStore
 from .card_intake import (
     STOPPED,
@@ -215,6 +217,24 @@ def dispatch_recorder(ctx: AuditContext) -> Callable[[str, dict[str, Any]], None
         record_dispatch(ctx, card_key, result)
 
     return sink
+
+
+def settle_polled(
+    cards: CardStore,
+    audit: AuditStore,
+    items: list[AdapterItem],
+    *,
+    endpoint: str,
+    transport: httpx.BaseTransport | None = None,
+) -> None:
+    """Finish card stages from an upstream listing, audit-chained like an event (#673)."""
+    ctx = AuditContext(audit, SEQUENCE_ACTOR, endpoint=endpoint)
+    try:
+        card_intake.apply_polled(
+            cards, items, transport=transport, on_dispatch=dispatch_recorder(ctx)
+        )
+    except Exception:  # noqa: BLE001 — settling must not stop the poll
+        logger.warning("polled settle failed", exc_info=True)
 
 
 def _github(

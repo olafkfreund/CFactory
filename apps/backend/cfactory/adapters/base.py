@@ -32,6 +32,10 @@ class AdapterItem(BaseModel):
     title: str | None = None
     repo: str | None = None  # target repo owner/name (W5, Factory #218)
     created_at: str | None = None  # #484: newest task on a key owns the stage
+    # #673: the final result the completion event would report, and when it was
+    # reached. None while the task is not finished.
+    result: str | None = None
+    result_at: str | None = None
     # #245: PFactory's per-lens plan-review verdict. `gates_passed` alone says
     # THAT a plan is blocked, not WHY, so the cockpit could only render an
     # enabled Approve button and let the click 409 with a lens it never showed.

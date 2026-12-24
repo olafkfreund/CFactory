@@ -206,8 +206,8 @@ def poll_progress_once(
                 store.prune_duplicate_stages(
                     adapter.service, {i.task_id: i.correlation_key for i in live}
                 )
-            if on_items is not None:
-                on_items(items)
+                if on_items is not None:
+                    on_items(items)
             # Published after the write above, so a record never precedes its report.
             for item in running:
                 lp = progress_from_item(item)

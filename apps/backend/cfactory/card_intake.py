@@ -780,7 +780,8 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
         }
     claimed = _claim(store, card, stage, advancing=advancing)
     if isinstance(claimed, dict):
-        return {**claimed, "target_service": action.target_service, "unclaimed": True}
+        refused = {**claimed, "target_service": action.target_service}
+        return {**refused, "unclaimed": True} if advancing else refused  # read by _advance
     card = claimed
     claimed_at = _entry(_runs(card), stage.value).get("claimed_at")
     if queued and _send_window_over(claimed_at):

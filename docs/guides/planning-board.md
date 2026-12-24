@@ -1050,7 +1050,8 @@ that is in flight, from the upstream's task list, and may dispatch the next stag
 of a run. `POST /api/refresh` does not: a read key may call it. Only a finished or
 failed result counts, and only after it has been listed for 10 minutes, so the
 event comes first; a stuck one is left to its event. The result must be from this
-attempt. A card dispatched before this existed is finished but nothing is
+attempt, and for a test stage from the TFactory project it was sent to. A card
+dispatched before this existed is finished but nothing is
 dispatched after it: press `run` again.
 
 While a stage is being sent, and for at most 15 s if the sender died, `stop` and

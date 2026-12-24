@@ -924,3 +924,14 @@ def test_the_status_is_written_with_the_verdict(client, cards, poll, monkeypatch
     poll(_tf())
 
     assert _state(cards, key) == ("done", "done")
+
+
+def test_a_refused_claim_keeps_its_marker_internal(client, cards, upstream, monkeypatch):
+    key = _running(client)
+    monkeypatch.setattr(card_intake, "_claim", lambda *a, **k: {"reason": "superseded: test"})
+
+    resp = act(client, key, "code")
+
+    assert "superseded: test" in resp.text
+    assert "unclaimed" not in resp.text
+    assert len(upstream.calls) == 1

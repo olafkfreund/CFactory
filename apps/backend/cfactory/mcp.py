@@ -2192,6 +2192,14 @@ def _tool_call_error(tool_name: str, exc: Exception, rpc_id: Any) -> dict[str, A
     return _error(-32603, "Internal error", rpc_id)
 
 
+# Besides the catalog reads, tools that block for long enough to stall the event loop.
+_THREADED_NAMES = (
+    _INVESTIGATION_NAMES
+    | _NOTES_PUBLICATION_NAMES
+    | {"cfactory_get_rollups", "cfactory_get_anomalies"}
+)
+
+
 @router.post("/mcp")
 async def mcp_endpoint(request: Request) -> Response:  # noqa: PLR0911
     """JSON-RPC 2.0 MCP endpoint. Handles initialize, tools/list, tools/call."""
@@ -2269,7 +2277,7 @@ async def mcp_endpoint(request: Request) -> Response:  # noqa: PLR0911
                 _notes_publication_cards(request) if tool_name in _NOTES_PUBLICATION_NAMES else None
             )
             ctx = _tool_context(request, dev_open=dev_open, cards=cards_override, access=access)
-            if catalog_read or tool_name in _INVESTIGATION_NAMES | _NOTES_PUBLICATION_NAMES:
+            if catalog_read or tool_name in _THREADED_NAMES:
                 payload = await run_in_threadpool(_dispatch_tool, tool_name, arguments, ctx)
             else:
                 payload = _dispatch_tool(tool_name, arguments, ctx)

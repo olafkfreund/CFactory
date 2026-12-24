@@ -1055,6 +1055,11 @@ live card the next event puts it back where the pipeline says it is. Move a card
 you want to hold by hand *out of* the factory (or accept that the pipeline owns
 it now).
 
+The card must still hold the event's `correlation_key` when it is written. If
+you re-key a card while an event for its old key is being handled, that event
+leaves it alone. A stage that is already being sent is still recorded, and the
+card keeps the new key.
+
 ### When the completion event is lost
 
 The progress poll (only with `CFACTORY_LIVE_PROGRESS` on) also finishes a stage

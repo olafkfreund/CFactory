@@ -234,4 +234,7 @@ None yet.
 - agy-plan r2: 2 findings
 - agy-plan r2 F1 the reason of TFactory is missing after a rebuild => rejected: that branch keeps its own, more exact reason, and two reasons would read as two problems
 - agy-plan r2 F2 a blank reason would print an empty bracket => fixed (apps/backend/cfactory/card_intake.py)
-
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 a Recover answer of 200 that is not JSON also gets the advice => rejected: the sentence only advises deleting a task that is not running, so it stays right
+- agy-diff r1 F2 a test changes a field that cards do not have => fixed (tests/test_card_stage_no_id.py)
+- agy-diff r1 F3 six cases pass without the change => rejected: they guard behaviour that must not change; the red run counts them as passing

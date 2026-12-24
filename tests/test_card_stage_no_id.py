@@ -172,7 +172,7 @@ def test_a_409_for_a_run_never_sent_says_what_to_do(client, cards, upstream, bod
 
 def test_a_409_after_the_card_text_changed_says_what_to_do(client, cards, upstream):
     key = _stopped(client, cards, upstream)
-    cards.update(key, {"title": "Another title", "body": "Another body"})
+    cards.update(key, {"title": "Another title"})
 
     act(client, key, "test")
 

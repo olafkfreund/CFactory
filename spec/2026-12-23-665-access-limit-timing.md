@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 665
 intent: intent/2026-12-23-665-access-limit-timing.md
 ---

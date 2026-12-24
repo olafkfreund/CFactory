@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 684
 intent: intent/2026-12-23-684-card-tenant-writes.md
 ---

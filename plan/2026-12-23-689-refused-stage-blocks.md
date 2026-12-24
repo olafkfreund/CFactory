@@ -298,3 +298,6 @@ rewritten on its own.
 - agy-plan r1 F7 low plan/2026-12-23-689-refused-stage-blocks.md:152 (with apps/backend/cfactory/card_intake.py:1443-1450): => fixed (7bca7756c6)
 - agy-plan r1 F8 low plan/2026-12-23-689-refused-stage-blocks.md:45-48, 82-87, 140-150, 187-191: => fixed (7bca7756c6)
 - agy-plan r2: 0 findings
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 medium apps/backend/cfactory/card_intake.py:650-655, 774-791: A card with a refused later stage turns `in_progress` when a person runs an earlier stage by hand. `_send` c => fixed (c3e610b9df)
+- agy-diff r1 F2 low tests/test_card_refused_stage.py:75-87: `test_a_refused_earlier_stage_keeps_the_card_blocked[plan]` passes without the change and does not exercise `apply_status` on  => fixed (c3e610b9df)

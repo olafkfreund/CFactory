@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from http import HTTPStatus
+from math import inf
 from typing import Annotated, Literal, cast
 
 import httpx
@@ -25,6 +26,7 @@ class CardAccess:
     mode: Literal["tenant", "grants"] = "tenant"
     roles: Mapping[str, Role] = field(default_factory=dict)
     org_admin: bool = False
+    expires: float = inf  # ``Grants.expires``; pushes and consoles check it
 
     @property
     def restricted(self) -> bool:
@@ -113,7 +115,9 @@ def access_for(
     if identity.email is None:
         return CardAccess(mode="grants")
     grants = fetch_grants(settings, identity.tenant, identity.email, transport=transport)
-    return CardAccess(mode="grants", roles=grants.roles, org_admin=grants.org_admin)
+    return CardAccess(
+        mode="grants", roles=grants.roles, org_admin=grants.org_admin, expires=grants.expires
+    )
 
 
 def card_access_dep(  # noqa: PLR0913 — FastAPI dependency and header declarations

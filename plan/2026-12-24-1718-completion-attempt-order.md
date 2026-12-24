@@ -161,7 +161,7 @@ and the `untimed` key is ignored by the old code.
 
 ## Deviations
 
-None yet.
+- 26 new tests, not 25: one more for a change of the timeline only.
 
 ## Evidence
 
@@ -189,3 +189,5 @@ None yet.
 - agy-plan r2: 2 findings
 - agy-plan r2 F1 Medium the bound of 3 writes can leave an older status => fixed (spec/2026-12-24-1718-completion-attempt-order.md)
 - agy-plan r2 F2 Low two cards on one item need the timeline compared too => fixed (plan/2026-12-24-1718-completion-attempt-order.md)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 low the test count in the plan is one too low => fixed (plan/2026-12-24-1718-completion-attempt-order.md)

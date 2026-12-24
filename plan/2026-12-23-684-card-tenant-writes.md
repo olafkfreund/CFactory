@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 684
 spec: spec/2026-12-23-684-card-tenant-writes.md
 tiers:
@@ -186,3 +186,8 @@ Revert the commit. No data or schema changes.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 An event is dropped although the run's own id ties it to one card => fixed (c4971e19f5)
+- agy-plan r1 F2 The poll drops a result when two tenants have the same TFactory id in different projects => rejected: a missing result that was there before, not a write to the wrong card; named in the spec
+- agy-plan r1 F3 The number of tests in Tests and Done when differs => fixed (c4971e19f5)

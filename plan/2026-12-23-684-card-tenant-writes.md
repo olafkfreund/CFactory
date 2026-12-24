@@ -185,9 +185,24 @@ Revert the commit. No data or schema changes.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_card_tenant_writes.py` on origin/dev 332366e without the change → 8 failed, 1 passed (the polled guard, already scoped)
+- 1: `pytest tests/test_card_tenant_writes.py tests/test_correlation_key_scope.py tests/test_card_poll_settle.py tests/test_orphaned_dispatch.py` → 104 passed
+- 1: `ruff check apps/backend/cfactory; ruff format --check; scripts/ratchet_lint.py (ruff and mypy)` → clean, no new violations
+- 1: `pytest tests/test_*.py` in four parts → 2418 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails on this machine without the change too)
+- 2: `factory verify run model-cfactory-card-lifecycle` → holds
+- 2: ceb08eb
+- 3: docs/guides/multi-tenant.md
+- O1: `pytest tests/test_card_tenant_writes.py` → 9 passed
+- O2: `pytest tests/test_card_tenant_writes.py -k not_guessed` → 1 passed
+- O3: `pytest tests/test_card_tenant_writes.py -k issue_poll` → 1 passed
+- O4: `pytest tests/test_card_stage_actions.py tests/test_card_poll_settle.py tests/test_issue_poll.py tests/test_correlation_key_scope.py` → all passed within the full run above
+
 ## Review triage
 
 - agy-plan r1: 3 findings
 - agy-plan r1 F1 An event is dropped although the run's own id ties it to one card => fixed (c4971e19f5)
 - agy-plan r1 F2 The poll drops a result when two tenants have the same TFactory id in different projects => rejected: a missing result that was there before, not a write to the wrong card; named in the spec
 - agy-plan r1 F3 The number of tests in Tests and Done when differs => fixed (c4971e19f5)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 The Evidence section is empty => fixed (plan/2026-12-23-684-card-tenant-writes.md)
+- agy-diff r1 F2 The model evidence note says the import is scoped to the found card's tenant, it is scoped to the poll's own => rejected: the history file is append-only; the spec and the guide state it correctly

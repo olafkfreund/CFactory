@@ -336,7 +336,7 @@ None yet.
 ## Evidence
 
 - 1 red: `pytest tests/test_card_poll_settle.py tests/test_dispatch_receipt.py` on the old code → 75 failed, 45 passed
-- 1: `pytest tests/test_card_poll_settle.py` → 78 passed
+- 1: `pytest tests/test_card_poll_settle.py` → 79 passed
 - 2 red: `pytest tests/test_dispatch_receipt.py` with the new expectation on the old code → failed
 - 2: `pytest -k "claim or stop or person"` → passed
 - 3 red: `pytest tests/test_card_poll_settle.py` on the old code → 74 failed, 4 passed
@@ -366,3 +366,7 @@ None yet.
 - agy-plan r2 F4 soft-deleted cards do not count for ambiguity => fixed (b3a4712d8a)
 - agy-plan r2 F5 the write is unscoped when multi-tenant is off => fixed (b3a4712d8a)
 - agy-plan r2 F6 outcome ids are out of order => fixed (b3a4712d8a)
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 the guide leaves out the TFactory project match => fixed (42ecacd908)
+- agy-diff r1 F2 the settle hook also runs without a store => fixed (42ecacd908)
+- agy-diff r1 F3 the internal "unclaimed" key reaches the answer of a stage action => fixed (42ecacd908)

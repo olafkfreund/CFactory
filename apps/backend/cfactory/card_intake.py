@@ -834,7 +834,8 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
     # TFactory's intake names its own project; `project_id` there is AIFactory's (#672).
     project = None
     if action.target_service == Service.TFACTORY.value and isinstance(body, dict):
-        project = body.get("workspace_project_id") or body.get("workspaceProjectId")
+        named = body.get("workspace_project_id") or body.get("workspaceProjectId")
+        project = named if isinstance(named, str) and named else None
     applied_names: list[str] = []
     written = _write_runs(
         store,
@@ -849,7 +850,7 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
                 # The id the upstream's task list shows (#673). The key being there
                 # also says polling may dispatch what follows this attempt.
                 "listed_id": _listed_id(body),
-                "upstream_project": project if isinstance(project, str) and project else None,
+                "upstream_project": project,
                 "detail": None,
                 **identity,
             }

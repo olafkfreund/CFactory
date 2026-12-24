@@ -372,6 +372,46 @@ After no answer, stopping again can still succeed. After a 404 it will most
 likely get the same answer. For `code`, a 404 from AIFactory means the task has
 ended, so the stage is `stopped`.
 
+#### Marking a run ended
+
+Check in the factory that the run is over, then press **Mark test ended** (or
+call `cfactory_stop_card_stage` with `mark_ended: true`). It needs the same
+`member` role and write scope as a stop. `mark_ended` must be `true` or `false`:
+anything else is refused and nothing is sent.
+
+A mark is not a confirmed stop. The confirm text warns that the run may still go
+on. The answer's `detail`, the board notice and the card's stage chip say
+`marked ended, not confirmed`.
+
+- On a `stopping` stage the stop is sent again first. If it is confirmed, the
+  stage is `stopped` as usual. If TFactory answers 404, the stage is marked
+  `stopped`. If it gives no answer (no connection, or a gateway error 502, 503 or
+  504), it is marked only 15 minutes after the first stop request. A 409 (TFactory
+  refuses, so the run is alive) starts those 15 minutes again. An error
+  answer such as 401 or 500 is never marked: fix the cause, then stop again. A
+  mark always needs a stop that was really sent. The audit trail records
+  `mark_card_stage_ended`, also when a reported result is taken, and the `detail`
+  of a new mark says the factory did not confirm it.
+- On a `stopped` stage whose end the factory reported (the late `done` or
+  `failed`, or `cancelled`), the stage takes that result, so a finished test need
+  not be run again. The confirm text names the result. A queued next stage does
+  not start by itself: press its button.
+- A `stopping` `code` run cannot be marked, because a second build could run
+  beside it. A `plan` run cannot either: PFactory has no stop route. A run with
+  no task id cannot either: no stop can be sent for it. Only a report ends a
+  `plan` run or a run with no task id, so it can stay `stopping` for good.
+
+**Sending the test again after a mark usually fails.** TFactory refuses a second
+test of a card while it still holds the first one's workspace, also when that run
+has finished or died (HTTP 409, the new attempt is `failed`). A workspace of a
+planner that was stopped is the exception. So do not press **Test** first: re-run
+the task in TFactory (**Recover**), and when it reports, press **Mark test
+ended** to take the result. A second run never starts beside a marked one.
+
+If the marked run was still alive, its later report is kept on the `stopped`
+stage, and you can take it the same way. Once a new attempt has replaced the
+marked one, the old result can no longer be taken.
+
 There is no button for `plan`: PFactory has no stop route.
 
 ---

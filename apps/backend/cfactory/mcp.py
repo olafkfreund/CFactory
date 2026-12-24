@@ -520,7 +520,11 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "'refused' with a reason (run_not_found, revision_mismatch, already_terminal, "
             "stop_in_progress, not_stoppable, or upstream_refused when the factory "
             "answered 409, with its sentence in 'detail'). Otherwise outcome is 'stopped', or "
-            "'stop_accepted' when the upstream has not confirmed the stop (see reason)."
+            "'stop_accepted' when the upstream has not confirmed the stop (see reason). "
+            "mark_ended=true says a person checked that the run is over: the stop is sent "
+            "again first; a test run is then marked stopped after a 404, or when it got no "
+            "answer 15 minutes after the first stop, and a stopped run whose end "
+            "the factory reported takes that result (outcome 'ended')."
         ),
         "inputSchema": {
             "type": "object",
@@ -533,6 +537,10 @@ BOARD_TOOLS: list[dict[str, Any]] = [
                 "expected_revision": {
                     "type": "integer",
                     "description": "The attempt's revision as last read.",
+                },
+                "mark_ended": {
+                    "type": "boolean",
+                    "description": "Only on a person's word that the run is over.",
                 },
             },
         },
@@ -1840,6 +1848,7 @@ def _tool_stop_card_stage(args: dict[str, Any], ctx: ToolContext) -> Any:
         stage=args.get("stage"),
         run_id=args.get("run_id"),
         expected_revision=args.get("expected_revision"),
+        mark_ended=args.get("mark_ended", False),
         transport=ctx.transport,
     )
 
@@ -2047,6 +2056,11 @@ _TOOL_ERRORS: tuple[tuple[type[Exception], Callable[[Any], dict[str, Any]]], ...
     (UnknownStageError, lambda exc: {"error": f"unknown stage {exc.args[0]!r}"}),
     # 422 over REST (#676).
     (card_ops.InvalidAgentError, lambda exc: {"error": str(exc), "reason": "invalid_agent"}),
+    # 422 over REST (#696).
+    (
+        card_ops.InvalidMarkEndedError,
+        lambda exc: {"error": str(exc), "reason": "invalid_mark_ended"},
+    ),
     # A description its issue did not take (CFactory#585): 409 over REST.
     (DescriptionNotSavedError, lambda exc: {"error": exc.message, "reason": exc.code}),
     # A rejected git configuration: 400 over REST, the same sentence here.

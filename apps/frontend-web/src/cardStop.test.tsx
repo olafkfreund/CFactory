@@ -291,4 +291,73 @@ describe("stopping a running stage from the card", () => {
     await click("Confirm stop");
     expect((button("Stop test") as HTMLButtonElement).disabled).toBe(true);
   });
+
+  // #696: a person can end a stop the factory did not confirm.
+  it.each([{ status: "stopping" }, { status: "stopped", ended: "completed" }] as const)(
+    "marks a %o test ended, asked twice",
+    async (run) => {
+      await show(card("test", run));
+      await click("Mark test ended");
+      expect(sent).toEqual([]);
+      await click("Confirm ended");
+      expect(sent.map((s) => s.body)).toEqual([
+        {
+          stage: "test",
+          run_id: "run-1",
+          expected_revision: 3,
+          repository_id: null,
+          mark_ended: true,
+        },
+      ]);
+    },
+  );
+
+  it.each([
+    ["test", { status: "stopped" }],
+    ["code", { status: "stopping" }],
+    ["plan", { status: "stopped", ended: "completed" }],
+  ] as const)("offers no mark for a %s run %o", async (stage, run) => {
+    await show(card(stage, run));
+    expect(text()).not.toContain(`Mark ${stage} ended`);
+  });
+
+  it("warns that a marked run may still go on", async () => {
+    await show(card("test", { status: "stopping" }));
+    await click("Mark test ended");
+    expect(text()).toContain("The factory did not confirm the end; the run may still go on.");
+  });
+
+  it.each([
+    [{ detail: "marked ended, not confirmed" }, "FCT-42: test marked ended, not confirmed"],
+    [{}, "FCT-42: test stopped"],
+  ])("tells a mark from a confirmed stop in the notice %o", async (extra, notice) => {
+    answer = { outcome: "stopped", reason: null, ...extra };
+    await show(card("test", { status: "stopping" }));
+    await click("Mark test ended");
+    await click("Confirm ended");
+    expect(text()).toContain(notice);
+  });
+
+  it.each([
+    ["stopped", true, true],
+    ["stopped", false, false],
+    ["done", true, false],
+  ] as const)("says on a %s chip if marked %s", async (status, marked_ended, said) => {
+    await show(card("test", { status, marked_ended }));
+    expect(text()).toContain(`test · ${status}`);
+    expect(text().includes("marked ended, not confirmed")).toBe(said);
+  });
+
+  it("sends the mark from the backlog view too", async () => {
+    await show(card("test", { status: "stopping" }), BacklogView);
+    await click("Mark test ended");
+    await click("Confirm ended");
+    expect(sent.map((s) => s.body)).toMatchObject([{ mark_ended: true }]);
+  });
+
+  it("names the reported result before it is taken", async () => {
+    await show(card("test", { status: "stopped", ended: "cancelled" }));
+    await click("Mark test ended");
+    expect(text()).toContain("The factory reported this run as cancelled.");
+  });
 });

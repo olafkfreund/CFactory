@@ -1637,6 +1637,10 @@ export const StageRunSchema = z
     dispatched_at: z.string().nullable().optional(),
     ref: z.string().nullable().optional(),
     detail: z.string().nullable().optional(),
+    // How the factory said a stopped run ended (#696).
+    ended: z.string().nullable().optional(),
+    // A person ended it (#696); no factory answer confirmed the stop.
+    marked_ended: z.boolean().optional(),
     run_id: z.string().optional(),
     revision: z.number().optional(),
     repository_id: z.number().nullable().optional(),
@@ -1946,7 +1950,7 @@ export async function runCardStage(
 
 export const StageStopResultSchema = z
   .object({
-    outcome: z.enum(["stopped", "stop_accepted", "refused"]),
+    outcome: z.enum(["stopped", "stop_accepted", "refused", "ended"]),
     reason: z.string().nullable(),
     detail: z.string().optional(),
   })
@@ -1964,6 +1968,7 @@ export async function stopCardStage(
     run_id: string;
     expected_revision: number;
     repository_id: number | null;
+    mark_ended?: boolean;
   },
 ): Promise<StageStopResult> {
   return sendJson(

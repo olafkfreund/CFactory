@@ -117,12 +117,15 @@ const STOP_REASONS: Record<string, string> = {
   already_terminal: "the run has already ended",
   stop_in_progress: "a stop is already being sent; try again in a minute",
   not_stoppable: "the run is not in a state that can be stopped",
+  not_stopping: "stop the run first",
 };
 
 /** What a stop answered, in one line. Only `stopped` may say the stage stopped. */
 export function stopNotice(cardKey: string, stage: CardStage, result: StageStopResult): string {
   const { outcome, reason, detail } = result;
-  if (outcome === "stopped") return `${cardKey}: ${stage} stopped`;
+  // A detail here says the stop is only a person's mark (#696).
+  if (outcome === "stopped") return `${cardKey}: ${stage} ${detail ?? "stopped"}`;
+  if (outcome === "ended") return `${cardKey}: ${stage} took the factory's result`;
   const why = detail ?? (reason ? (STOP_REASONS[reason] ?? reason) : "no reason given");
   return outcome === "refused"
     ? `${cardKey}: ${stage} was not stopped: ${why}`
@@ -406,7 +409,7 @@ export type CardsState = {
   mutate: (cardKey: string, patch: CardPatch) => Promise<void>;
   /** Push one card into a stage, or through the whole sequence (RFC-0020 §3.7). */
   runStage: (cardKey: string, action: StageAction) => Promise<void>;
-  stopStage: (card: Card, stage: CardStage) => Promise<void>;
+  stopStage: (card: Card, stage: CardStage, markEnded?: boolean) => Promise<void>;
   /** True while an import is in flight, so the trigger can disable itself. */
   importing: boolean;
   /** How current the board is, per repository (#374). Null until the first read. */
@@ -555,7 +558,7 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
   }, [reload]);
 
   // The answer carries no card, so the list is read again for what was stored.
-  const stopStage = useCallback(async (card: Card, stage: CardStage) => {
+  const stopStage = useCallback(async (card: Card, stage: CardStage, markEnded?: boolean) => {
     const run = StageRunSchema.safeParse(card.stage_runs[stage]).data;
     if (!run?.run_id || run.revision === undefined) return;
     try {
@@ -564,6 +567,7 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
         run_id: run.run_id,
         expected_revision: run.revision,
         repository_id: run.repository_id ?? null,
+        ...(markEnded && { mark_ended: true }),
       });
       setError(null);
       setNotice(stopNotice(card.card_key, stage, result));

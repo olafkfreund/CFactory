@@ -347,6 +347,33 @@ To stop an attempt from `dispatch_receipt`, pass its `stage`, `run_id` and
 A stale revision is refused with `revision_mismatch`. Read the attempt again
 with `cfactory_get_card_stage_run` before retrying with its current revision.
 
+### Stopping a running stage from the board
+
+A card whose `code` or `test` stage is `dispatched` or `stopping` shows
+**Stop code** or **Stop test**. The button asks for **Confirm stop** first and
+warns that the stage may need to be run again. Then it shows what the stop
+answered:
+
+- `stage stopped`: the stage is `stopped`, the card is `blocked`, and the stage
+  can be sent again after the short wait the board names.
+- `was not stopped`: the stop changed nothing. When the factory refused, its own
+  sentence is shown. TFactory refuses while a verify Job is running.
+- `stop of ... is not confirmed`: see below.
+
+When TFactory answers 404 (it has no running task) or cannot be reached:
+
+- the stage stays `stopping`;
+- it cannot be sent again;
+- a `stuck` report is ignored;
+- a late `done` (or `failed`) report counts as `stopped`, and the card is
+  `blocked`.
+
+After no answer, stopping again can still succeed. After a 404 it will most
+likely get the same answer. For `code`, a 404 from AIFactory means the task has
+ended, so the stage is `stopped`.
+
+There is no button for `plan`: PFactory has no stop route.
+
 ---
 
 ## Intake: how a card becomes a build

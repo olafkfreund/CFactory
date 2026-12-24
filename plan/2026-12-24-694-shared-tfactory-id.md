@@ -121,6 +121,17 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_card_poll_shared_id.py` with the code of dev → 9 failed, 6 passed
+- 1: d512bea0bb
+- 1: `pytest` on the card, adapter, TFactory, progress, visibility and receipt tests → 578 passed, 4 failed before step 3, 1 after it; that one also fails on dev on this machine
+- 2: docs/guides/planning-board.md
+- 3: f58eccf4a4
+- 3: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest tests/test_card_poll_shared_id.py` → 15 passed
+- O2: `pytest tests/test_card_poll_shared_id.py` → 15 passed
+- O3: `pytest tests/test_card_poll_shared_id.py` → 15 passed
+- O4: `pytest tests/test_card_poll_shared_id.py` → 15 passed
+
 ## Review triage
 
 - agy-plan r1: 4 findings

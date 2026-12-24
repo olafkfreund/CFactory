@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 669
 tiers:
   1: "standard - local new logic on the lost-write path: no lock, write or send decision changes, and a regression test covers it"
@@ -139,3 +139,7 @@ Revert the PR. Audit entries already written stay; the old code reads any kind.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 2 findings
+- agy-plan r1 F1 the guide does not say that stopping a TFactory task needs its project => fixed (d1c810993a)
+- agy-plan r1 F2 only the dispatched state of a live record is tested => fixed (d1c810993a)

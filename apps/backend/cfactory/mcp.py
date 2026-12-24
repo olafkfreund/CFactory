@@ -65,7 +65,7 @@ from .api_deps import action_transport_dep, cards_store_dep
 from .audit import get_audit_store
 from .auth import COCKPIT, READ, WRITE, extract_key, get_keystore, secret_matches
 from .capabilities import capability_matrix
-from .card_intake import InvestigationCardError
+from .card_intake import AGENTS, InvestigationCardError
 from .card_ops import (
     CardNotFoundError,
     DescriptionNotSavedError,
@@ -208,6 +208,14 @@ _RUN_REPOSITORY_PROP = {
     "description": "The repository_id recorded on the attempt (null when it has none).",
 }
 _RUN_STAGE_PROP = {"type": "string", "enum": ["plan", "code", "test"]}
+_AGENT_PROP = {
+    "type": "string",
+    "enum": list(AGENTS),
+    "description": (
+        "Coding agent AIFactory builds the code stage with. Omit for the tier's model. "
+        "The reply warns when AIFactory did not use it."
+    ),
+}
 _RUN_ID_PROP = {"type": "string", "description": "The attempt's run_id from stage_runs."}
 
 # The two ids the phase-8 git surface addresses, declared once so every tool
@@ -466,7 +474,7 @@ BOARD_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "required": ["card_key"],
-            "properties": {"card_key": _CARD_KEY_PROP},
+            "properties": {"card_key": _CARD_KEY_PROP, "agent": _AGENT_PROP},
         },
     },
     {
@@ -499,7 +507,7 @@ BOARD_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "required": ["card_key"],
-            "properties": {"card_key": _CARD_KEY_PROP},
+            "properties": {"card_key": _CARD_KEY_PROP, "agent": _AGENT_PROP},
         },
     },
     {
@@ -1807,12 +1815,13 @@ def _tool_stage_card(stage: str) -> Callable[[dict[str, Any], ToolContext], Any]
 
     def handler(args: dict[str, Any], ctx: ToolContext) -> Any:
         card_key = args.get("card_key", "")
+        agent = args.get("agent") if stage in ("", "code") else None
         if not stage:
             return card_ops.run_card_sequence(
-                ctx.cards, ctx.audit, card_key, transport=ctx.transport
+                ctx.cards, ctx.audit, card_key, transport=ctx.transport, agent=agent
             )
         return card_ops.run_card_stage(
-            ctx.cards, ctx.audit, card_key, stage, transport=ctx.transport
+            ctx.cards, ctx.audit, card_key, stage, transport=ctx.transport, agent=agent
         )
 
     return handler
@@ -2036,6 +2045,8 @@ _TOOL_ERRORS: tuple[tuple[type[Exception], Callable[[Any], dict[str, Any]]], ...
     ),
     # 422 over REST; only the run-identity tools take a stage argument (#584).
     (UnknownStageError, lambda exc: {"error": f"unknown stage {exc.args[0]!r}"}),
+    # 422 over REST (#676).
+    (card_ops.InvalidAgentError, lambda exc: {"error": str(exc), "reason": "invalid_agent"}),
     # A description its issue did not take (CFactory#585): 409 over REST.
     (DescriptionNotSavedError, lambda exc: {"error": exc.message, "reason": exc.code}),
     # A rejected git configuration: 400 over REST, the same sentence here.

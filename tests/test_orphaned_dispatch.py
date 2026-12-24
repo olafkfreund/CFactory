@@ -151,3 +151,19 @@ def test_an_id_the_record_already_holds_is_not_an_orphan(cards, audit, status):
     assert lost["dispatched"] is False
     assert "orphaned_upstream_id" not in lost
     assert _orphans(audit) == []
+
+
+def test_the_entry_names_the_agent_that_was_asked_for(cards, audit):
+    key = cards.create(CardCreate(title="With an agent", tier="low")).card_key
+
+    def handler(_request):
+        cards.delete(key)
+        return httpx.Response(201, json={"task_id": "proj-1:001", "agent": "codex"})
+
+    ctx = card_ops.AuditContext(audit, "tester", endpoint="/api/cards")
+    card_ops.run_card_stage(
+        cards, ctx, key, "code", transport=httpx.MockTransport(handler), agent="codex"
+    )
+
+    entry = next(e for e in audit.list() if e.kind == "orphaned_dispatch")
+    assert entry.endpoint.endswith(f"/{key}?agent=codex")

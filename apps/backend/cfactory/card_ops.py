@@ -198,10 +198,12 @@ def record_dispatch(ctx: AuditContext, card_key: str, result: dict[str, Any]) ->
     implementation for all three sources: an auto-advanced stage leaves exactly
     the entry a human's button press would.
     """
+    # A send no card record points at is keyed by the upstream's own id (#669).
+    orphan = str(result.get("orphaned_upstream_id") or "")
     ctx.audit.record(
         actor=ctx.actor,
-        kind="dispatch_card",
-        correlation_key=str(result.get("correlation_key") or card_key),
+        kind="orphaned_dispatch" if orphan else "dispatch_card",
+        correlation_key=orphan[:128] or str(result.get("correlation_key") or card_key),
         target_service=str(result.get("target_service", _SELF)),
         endpoint=f"{ctx.endpoint}/{card_key}",
         status_code=int(result.get("status_code", 0)),

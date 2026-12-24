@@ -165,3 +165,6 @@ Revert the PR. Audit entries already written stay; the old code reads any kind.
 - agy-diff r1 F2 The retry test does not hold the id in the history => fixed (86375744bd)
 - agy-diff r1 F3 The three not-an-orphan cases pass without the change => rejected: they guard against a false report, which the old code could not make
 - agy-diff r1 F4 Two test counts in the plan text are from the trial => fixed (86375744bd)
+- agy-diff r2: 2 findings
+- agy-diff r2 F1 The project from the answer is checked only when it is stored => fixed (4f6acc8b77)
+- agy-diff r2 F2 A lost send stays unnamed when only one side names its project => rejected: reporting it could name a live task as lost, and records without a project are from before #672

@@ -115,6 +115,14 @@ discard without the field.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_card_stage_discard_status.py` with the code of dev → 6 failed, 2 passed
+- 1: 7143870
+- 1: `pytest` over the whole of tests/ in four parts, before step 3 → 2620 passed, 1 skipped, 4 failed (three stale gates that step 3 clears; test_run_refuses_cfactory_from_outside_the_snapshot, which fails on dev on this machine too)
+- 1: `python scripts/ratchet_lint.py --base origin/dev`, for ruff and mypy → no new violations
+- 2: docs/guides/planning-board.md
+- 3: db4566d
+- 3: `factory verify run model-cfactory-card-lifecycle` → holds
+
 ## Review triage
 
 - agy-plan r1: 3 findings

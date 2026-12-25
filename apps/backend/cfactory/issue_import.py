@@ -67,7 +67,7 @@ from .cards import (
 )
 from .config import Settings, get_settings
 from .error_ref import error_reference
-from .git_config import project_is_addressable
+from .git_config import owns_project, project_is_addressable
 from .git_connections import GitResourceNotFoundError
 from .git_providers import (
     IssueProvider,
@@ -613,12 +613,18 @@ def import_issues(  # noqa: PLR0912, PLR0913 — every parameter after `store` i
     # covers a host that answers with merge requests anyway.
     issues = [issue for issue in issues if not _is_pull_request(issue)]
 
+    # An unregistered project is read through another repository's connection; its
+    # cards must not be bound to that repository (#725).
+    repository_id = git.repository_id if owns_project(git, target) else None
+    if repository_id is None:
+        project_id = None
+
     tally = {"imported": 0, "updated": 0, "skipped": 0}
     for issue in issues:
         ref = IssueRef(target, issue.number)
         try:
             outcome = _import_one(
-                store, ref, issue, git.repository_id, project_id=project_id, access=access
+                store, ref, issue, repository_id, project_id=project_id, access=access
             )
             if outcome is not None:
                 tally[outcome] += 1

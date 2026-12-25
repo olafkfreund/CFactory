@@ -258,6 +258,45 @@ On GitLab each imported card costs one comment request on every poll, plus one
 list request per 100 confidential issues for each repository. Set
 `CFACTORY_IMPORT_COMMENTS=false` if that is too many for your instance.
 
+### Which repository an imported card belongs to
+
+A card belongs to the repository its issue came from. `?project=<path>` can read
+a repository you have not registered, through the default repository's
+connection; those cards are bound to no repository. Their `plan`, `code` and
+`test` stages are refused with `issue_repository_not_registered` until you
+register that project in Settings > Git integration. Letter case does not matter,
+and a repository's intake project counts as its own. With project grants, type
+the path as registered when importing. If two repositories share an
+intake project and neither is the default, pass `repository_id` when you import.
+For cards already imported from such a project, make one of the two the default.
+A card that the ready-card intake refused is left `blocked`: after registering,
+move it back to ready.
+
+Sync and write-back use the issue's own project path, but the host is not stored
+on the card. A card bound to no repository uses the connection its path resolves
+to, else the default's. Until you register its project, changing the default to
+another host or account sends its sync there, or makes it fail.
+
+If project grants are enabled after such an import, the card has no project and
+stays refused for everyone, org admins included.
+
+The card editor says when a card's issue is not in its repository. A card
+imported before this rule can still be bound to the default repository: it is
+refused the same way. A card with an issue cannot be moved, and import does not
+bring a deleted card back, so it stays refused.
+
+The same refusal appears if you change a repository's path, intake project or
+work-item project after importing its cards. Setting it back lifts the refusal.
+
+Also note:
+
+- A stage already queued in a sequence on such a card stays `queued`. Stop it by
+  hand.
+- Boards filtered by project list a card with no repository under the default
+  repository's project, even after you register its own repository.
+- With only the deployment's environment variables (no repository registered),
+  the card editor shows no warning; the refusal reason says it at dispatch.
+
 ### What you get
 
 | Issue | Card | Owner |

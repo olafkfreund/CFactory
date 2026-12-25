@@ -28,21 +28,6 @@ class Died(BaseException):
     """The process going away between the claim and the answer."""
 
 
-def during_send(upstream: Upstream, monkeypatch, then) -> None:
-    """Run ``then`` once, while the first upstream POST is still unanswered."""
-    plain = upstream.transport().handler
-    pending = [then]
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if pending:
-            upstream.calls.append((request.url.path, {}))
-            pending.pop()()
-            upstream.calls.pop()
-        return plain(request)
-
-    monkeypatch.setattr(upstream, "transport", lambda: httpx.MockTransport(handler))
-
-
 @pytest.fixture
 def client_with_hook(monkeypatch, request):
     """The REST client, with ``hook(then)`` to act during the next upstream send."""

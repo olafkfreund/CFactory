@@ -230,3 +230,5 @@ None yet.
 - agy-plan r1 F2 [blocker] lost press stops or misleads _advance and _sequence_blocks => fixed (apps/backend/cfactory/card_intake.py: _advance and _claim read _answered; tests/test_card_stage_claim.py::test_a_lost_press_does_not_hide_a_stop_from_the_sequence and ::test_a_lost_earlier_press_does_not_hold_back_the_sequence)
 - agy-plan r1 F3 _answered drops older history, so _reported_unsent can lose a dispatch => fixed (plan/2026-12-25-713-claim-first-stage-send.md Step 1 says it keeps history[1:]; test_a_press_with_no_answer_leaves_the_earlier_attempt_standing asserts it)
 - agy-plan r1 F4 lost-press tests must assert the claim so they fail on old code => fixed (tests/test_card_stage_claim.py: the _lose helper asserts queued and pressed; plan Step 1 says so)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 the test helper during_send is never used => fixed (removed from tests/test_card_stage_claim.py)

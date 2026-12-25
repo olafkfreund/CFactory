@@ -135,12 +135,12 @@ export function stopNotice(cardKey: string, stage: CardStage, result: StageStopR
  * The one-line summary an import leaves in the notice banner (RFC-0020 §3.6).
  *
  * Says three things the human cannot see from the board itself: how much came
- * in, whether `CFACTORY_IMPORT_MAX` truncated the run (a board holding the first
- * 1000 of 3000 issues looks complete and is not), and how stale it is — import
+ * in, whether `CFACTORY_IMPORT_MAX` cut the run short (a board holding 1000 of
+ * 3000 issues looks complete and is not), and how stale it is — import
  * is a poll, never live.
  */
 export function importNotice(result: CardImport): string {
-  const truncated = result.truncated ? " (truncated — raise CFACTORY_IMPORT_MAX)" : "";
+  const truncated = result.truncated ? " (more issues are waiting; if this repeats, raise CFACTORY_IMPORT_MAX)" : "";
   return (
     `Imported ${String(result.imported)}, updated ${String(result.updated)}, ` +
     `skipped ${String(result.skipped)} from ${result.project}${truncated}. ` +

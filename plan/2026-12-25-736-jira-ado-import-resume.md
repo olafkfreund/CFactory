@@ -208,7 +208,7 @@ an ordinary time. After a revert, run `full` for any project that last reported
 - 2: f2249d9
 - O1: `pytest tests/test_import_resume_jira_ado.py` → passed
 - O2: `pytest tests/test_import_resume_jira_ado.py` → passed
-- O3: `pytest tests/test_import_resume.py` → passed
+- O3: `pytest tests/test_import_resume_jira_ado.py` → passed
 
 ## Review triage
 
@@ -216,3 +216,6 @@ an ordinary time. After a revert, run `full` for any project that last reported
 - agy-plan r1 F1 the precision of the ChangedDate clause is not stated => rejected: the patch already uses _stamp, whole seconds rounded down
 - agy-plan r1 F2 no test for a project name with an apostrophe in the new query => fixed (tests/test_import_resume_jira_ado.py)
 - agy-plan r1 F3 the check for old text misses the prose in the sync guide => rejected: the patch rewrites that prose, and the diff shows it
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 the evidence for O3 names the wrong test file => fixed (plan/2026-12-25-736-jira-ado-import-resume.md)
+- agy-diff r1 F2 a time without a zone is read as local time in the Jira clause => rejected: the only caller passes the stored mark, which always has a zone

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import httpx
 import pytest
-from cards_harness import Upstream
 from cfactory import card_intake, issue_import
 from test_card_stage_actions import (  # noqa: F401 — fixtures
     _card,

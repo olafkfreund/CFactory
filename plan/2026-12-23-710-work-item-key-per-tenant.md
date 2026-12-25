@@ -69,9 +69,11 @@ A tried diff passes these tests (ask the manager for `cf710.patch`).
    - New revision file: `upgrade` creates the unique index
      `ix_work_items_tenant_id_correlation_key`, drops and recreates
      `ix_work_items_correlation_key` as plain, all with `if_[not_]exists`.
-     `downgrade` raises `RuntimeError` naming shared keys before any change.
+     `downgrade` raises `RuntimeError` naming shared keys before any change, and
+     makes the old unique index before it drops the new one.
    - `store.py`: `WorkItemRow.__table_args__` and no `unique=True`;
-     `_ensure_tenant_key_index` after `_ensure_reports_column`;
+     `_ensure_tenant_key_index` after `_ensure_reports_column` (returns early
+     only when the new index exists and the old one is plain);
      `_get_row` orders by `id`; `_picked`, used by `reports`;
      `tenant` property; `retenant` as above.
    - Head assertions in `tests/test_investigation_store.py` and
@@ -89,10 +91,14 @@ A tried diff passes these tests (ask the manager for `cf710.patch`).
      limit to `store.tenant` when set and send `view.get(key)` to each tenant.
      Drop the `partial` import.
    - `routes_live_agents.py`: list filter and console use `listed`;
-     `live_agent_proxy.py` takes `owned(spec_id)` and checks it on the task it
-     is about to stream.
+     `live_agent_proxy.py` `resolve_task` takes `owned(spec_id)` and returns the
+     first task on the key that is the caller's, so another tenant's task listed
+     earlier does not hide it.
    - `card_scope.py`: `foreign_to_default`, used by `upstream_ws.handle_message`
-     and `routes_events.ingest_event`.
+     and `routes_events.ingest_event`. There it runs after the existing 403
+     check, so a refused caller learns nothing about who holds a key. It reads
+     every tenant's rows, also from a scoped store, and refuses a task id that
+     another tenant's item shows and `default`'s does not.
    - `upstream_ws.py`: remove the `try/except IntegrityError`.
    - Tests: `test_upstream_ws_tenant.py` (another tenant's unbound run leaves
      `default` alone; `default`'s own run and first-held key still apply; second
@@ -128,12 +134,22 @@ key; remove or rename one of those rows first.
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 Each tenant has and sees its own item | `test_two_tenants_hold_the_same_key`, `test_a_push_carries_the_receiving_tenants_own_item`, `test_a_polled_task_never_lands_on_another_tenants_older_row`, `test_deleting_an_item_does_not_hand_its_tasks_to_another_tenant`, `test_live_agents_and_console_go_to_the_tasks_tenant_only`, `tests/test_upstream_ws_tenant.py`, `tests/test_tenant_live.py` | pre-merge |
+| O1 Each tenant has and sees its own item | `test_two_tenants_hold_the_same_key`, `test_a_push_carries_the_receiving_tenants_own_item`, `test_a_polled_task_never_lands_on_another_tenants_older_row`, `test_deleting_an_item_does_not_hand_its_tasks_to_another_tenant`, `test_retenant_skips_a_key_the_tenant_already_has`, `test_live_agents_and_console_go_to_the_tasks_tenant_only`, `tests/test_upstream_ws_tenant.py`, `tests/test_tenant_live.py` | pre-merge |
 | O2 Multi-tenancy off is unchanged | `test_single_tenant_behaves_as_before`, whole suite | pre-merge |
 | O3 Existing databases upgrade and roll back | `test_an_old_database_upgrades_and_keeps_its_rows`, `test_a_half_done_upgrade_resumes`, `test_downgrade_restores_the_old_index_and_refuses_shared_keys` | pre-merge |
+
+## Deviations
+
+None yet.
 
 ## Evidence
 
 ## Review triage
 
-## Deviations
+- agy-plan r1: 6 findings
+- agy-plan r1 F1 [blocker] The console looks only at the first task on a key, so another tenant's earlier task hides the caller's own agent => fixed (plan/2026-12-23-710-work-item-key-per-tenant.md)
+- agy-plan r1 F2 The order of the 403 and the new 409 is not stated, which could tell a refused caller who holds a key => fixed (plan/2026-12-23-710-work-item-key-per-tenant.md)
+- agy-plan r1 F3 An unbound event for a task another tenant's item shows still lands on default when default's item is oldest => fixed (spec/2026-12-23-710-work-item-key-per-tenant.md)
+- agy-plan r1 F4 The index guard's condition and the downgrade order are not stated => fixed (plan/2026-12-23-710-work-item-key-per-tenant.md)
+- agy-plan r1 F5 With a primary key that lists every tenant, the poll picks one newest task per key and may record a writer on default's item => rejected: the guide tells operators to bind the primary key to the org of default; the limit is now stated in the spec and the guide
+- agy-plan r1 F6 No named test for retenant skipping a taken key, nor for refresh on a shared key => fixed (plan/2026-12-23-710-work-item-key-per-tenant.md)

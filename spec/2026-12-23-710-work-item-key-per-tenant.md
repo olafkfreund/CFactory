@@ -47,9 +47,13 @@ Existing rows cannot break the new index: it is weaker than the old one.
 Without the old unique index, an unbound event for another tenant's key would
 create `default`'s item and could move `default`'s card with the same key (both
 tenants have `FCT-1`). `default` takes it only when nobody holds the key,
-`default`'s item is the oldest, `default`'s item already shows the task id, or a
-card of `default` sent the task. So it reaches `default` in every case it does
-today, and no other new one except `default`'s own run.
+`default`'s item already shows the task id, a card of `default` sent the task, or
+`default`'s item is the oldest and no other tenant's item shows the task id. So a
+task that is visibly another tenant's never lands on `default`.
+
+Limit: a primary key that lists every tenant's tasks makes the poll choose one
+newest task per key across tenants, and file a task no item shows yet under
+`default`. The guide tells operators to bind the primary key to `default`'s org.
 
 Unchanged from today: for a key nobody holds yet, the first unbound event is
 `default`'s even if only another tenant has a card for it.

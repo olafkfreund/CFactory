@@ -101,6 +101,16 @@ old code.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_card_stage_build_branch.py` on dev → 9 failed, 2 passed
+- 1: `pytest tests/test_card_stage_build_branch.py` → 11 passed
+- 1: `pytest tests` in four parts → 2665 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails on dev here too)
+- 2: docs/guides/planning-board.md
+- 3: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest tests/test_card_stage_build_branch.py` → 11 passed
+- O2: `pytest tests/test_card_stage_build_branch.py` → 11 passed
+- O3: `pytest tests/test_card_stage_build_branch.py` → 11 passed
+- O4: `pytest tests/test_card_stage_build_branch.py` → 11 passed
+
 ## Review triage
 
 Three read-only reviews of the draft and trial (design, operations, proof).

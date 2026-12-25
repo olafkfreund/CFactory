@@ -569,8 +569,8 @@ def stop_card_stage(
     200 with `outcome: "refused"` and a `reason` code (`run_not_found`,
     `revision_mismatch`, `already_terminal`, `stop_in_progress`, `not_stoppable`);
     it writes nothing and sends nothing. The one refusal that did send is
-    `upstream_refused` (the factory answered 409): the stage is left as it was and
-    `detail` carries the factory's sentence. Otherwise `outcome` is `stopped`, or
+    `upstream_refused` (the factory answered 409, or PFactory is too old for #706):
+    the stage is left as it was and `detail` says why. Otherwise `outcome` is `stopped`, or
     `stop_accepted` when the upstream has not confirmed the stop (see `reason`).
 
     `mark_ended: true` (#696) is a person saying the run is over. The stop is sent

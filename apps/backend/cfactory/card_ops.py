@@ -1052,7 +1052,7 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
     nothing is sent upstream and nothing is audited. Otherwise the outcome is
     ``stopped`` (confirmed) or ``stop_accepted`` (reserved; the upstream has not
     confirmed, see ``reason``), and the call is audited. When the upstream itself
-    refuses (409) the answer is ``refused`` / ``upstream_refused`` with its sentence
+    refuses the answer is ``refused`` / ``upstream_refused`` with the reason
     in ``detail``: the stage is left as it was, and the call is audited.
 
     ``mark_ended`` must be a real boolean, checked before anything is read or sent.

@@ -383,9 +383,14 @@ session.
   `dispatched`; stop again when the run ends.
 - A session PFactory shows as `approved` or `emitted` is not discarded: the stop
   is refused. When the status cannot be read, nothing is discarded and the stage
-  stays `stopping`. A session approved in the instant between that check and the
-  discard is discarded. If you approved the plan as you stopped it, check it in
-  PFactory; if it shows as discarded, press **Plan** again.
+  stays `stopping`.
+- The discard names the status that was just read (`expected_status`). If the
+  session has another status by then, PFactory changes nothing. A plan that is
+  now `approved` or `emitted` is kept and the stop is refused; one already
+  `discarded` counts as stopped; for any other status the stop is refused and you
+  can stop again.
+- An older PFactory does not know `expected_status`. It discards nothing and the
+  stop is refused; update PFactory, then stop again.
 - When PFactory gives no answer, the stage stays `stopping`; stop again. This
   also works for a `plan` stage left `stopping` by an earlier version. When no
   session id is stored at all, the answer says to discard the plan in PFactory

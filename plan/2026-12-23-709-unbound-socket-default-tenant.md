@@ -128,6 +128,17 @@ Revert the commit. No data or schema changes.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_upstream_ws_tenant.py tests/test_tenant_live.py` with the code of dev → 5 failed, 27 passed
+- 1: 721a2d8
+- 1: `pytest` over the whole of tests/ in four parts → 2631 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails on dev on this machine too)
+- 1: `python scripts/ratchet_lint.py --base origin/dev`, for ruff and mypy → no new violations
+- 2: docs/guides/multi-tenant.md
+- O1: `pytest tests/test_upstream_ws_tenant.py tests/test_tenant_live.py` → 32 passed
+- O2: `pytest tests/test_upstream_ws_tenant.py tests/test_tenant_live.py` → 32 passed
+- O3: `pytest tests/test_upstream_ws_tenant.py tests/test_tenant_live.py` → 32 passed
+- O4: `pytest tests/test_upstream_ws_tenant.py tests/test_tenant_live.py` → 32 passed
+- O5: docs/guides/multi-tenant.md
+
 ## Review triage
 
 - agy-plan r1: 4 findings

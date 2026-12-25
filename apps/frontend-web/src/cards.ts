@@ -7,7 +7,7 @@
 // Planning statuses are NOT the PARR pipeline stage statuses rendered by
 // Board.tsx: that board is execution (plan → code → test); this one is the
 // planning axis (backlog → done). They are deliberately separate surfaces.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   confirmIssueState,
   fetchCardSyncState,
@@ -424,7 +424,12 @@ export type CardsState = {
  * Load the card list for `filters` and expose the optimistic mutation. Follows
  * the ServicesView fetch convention (effect + alive guard + reloadSignal).
  */
-export function useCards(filters: CardFilters, reloadSignal: number): CardsState {
+export function useCards(
+  filters: CardFilters,
+  reloadSignal: number,
+  feedSignal = 0,
+  hold = false,
+): CardsState {
   const [cards, setCards] = useState<Card[]>([]);
   const [tenant, setTenant] = useState<string | null>(null);
   const [pendingIssues, setPendingIssues] = useState(new Map<string, PendingIssueState>());
@@ -439,8 +444,26 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
   // Serialise the filter object so the effect re-runs on value (not identity).
   const filterKey = JSON.stringify(filters);
 
+  // A feed read (#714) runs beside the loud one below. It never starts while a
+  // card read or save is in flight or a form is open (`hold`), and its answer is
+  // dropped and asked for again if the user did something meanwhile.
+  const seenFeed = useRef(feedSignal);
+  const owed = useRef(false); // a feed read is wanted
+  const busy = useRef(0); // card reads and saves in flight
+  const changes = useRef(0); // raised by the user's own reads and saves
+  const [again, setAgain] = useState(0);
+  const begin = useCallback(() => {
+    busy.current += 1;
+    changes.current += 1;
+  }, []);
+  const end = useCallback(() => {
+    busy.current -= 1;
+    if (!busy.current && owed.current) setAgain((n) => n + 1);
+  }, []);
+
   useEffect(() => {
     let alive = true;
+    begin();
     setLoading(true);
     fetchCards(JSON.parse(filterKey) as CardFilters)
       .then((list) => {
@@ -454,11 +477,37 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
       })
       .finally(() => {
         if (alive) setLoading(false);
+        end();
       });
     return () => {
       alive = false;
     };
-  }, [filterKey, reloadSignal, tick]);
+  }, [filterKey, reloadSignal, tick, begin, end]);
+
+  // Silent: no loading text, and a failure keeps the cards and the banner as they are.
+  useEffect(() => {
+    if (feedSignal !== seenFeed.current) owed.current = true;
+    seenFeed.current = feedSignal;
+    if (hold) changes.current += 1;
+    if (!owed.current || busy.current || hold) return;
+    owed.current = false;
+    busy.current += 1;
+    const before = changes.current;
+    Promise.all([
+      fetchCards(JSON.parse(filterKey) as CardFilters),
+      tenant === null ? null : fetchPendingIssueStates(tenant).catch(() => null),
+    ])
+      .then(([list, pending]) => {
+        if (changes.current !== before) {
+          owed.current = true;
+          return;
+        }
+        setCards(list);
+        if (pending) setPendingIssues(new Map(pending.map((item) => [item.card_key, item])));
+      })
+      .catch(() => undefined)
+      .finally(end);
+  }, [feedSignal, again, hold, filterKey, tenant, end]);
 
   useEffect(() => {
     let alive = true;
@@ -511,6 +560,7 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
 
   const mutate = useCallback(
     async (cardKey: string, patch: CardPatch) => {
+      begin();
       try {
         await optimisticPatch(cards, cardKey, patch, setCards);
         setError(null);
@@ -518,15 +568,18 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
         setError(e instanceof Error ? e.message : String(e));
       } finally {
         if (patch.status !== undefined) setPendingTick((value) => value + 1);
+        changes.current += 1;
+        end();
       }
     },
-    [cards],
+    [cards, begin, end],
   );
 
   // Not optimistic, unlike `mutate`: a dispatch's outcome is not knowable in
   // advance (it may be refused, skipped, or blocked upstream), so the card is
   // replaced only with what the server actually reports.
   const runStage = useCallback(async (cardKey: string, action: StageAction) => {
+    begin();
     try {
       const result = await runCardStage(cardKey, action);
       if (result.card) {
@@ -538,8 +591,11 @@ export function useCards(filters: CardFilters, reloadSignal: number): CardsState
     } catch (e) {
       setNotice(null);
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      changes.current += 1;
+      end();
     }
-  }, []);
+  }, [begin, end]);
 
   const reload = useCallback(() => {
     setTick((t) => t + 1);

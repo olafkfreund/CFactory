@@ -3,7 +3,7 @@ status: draft
 issue: 4064
 tiers:
   1: "standard - mechanical, but in more than two workflow files"
-  2: "standard - a copy of reviewed hub files, used by issue import and intake"
+  2: "standard - a copy of reviewed hub files, with a new test"
 reviewers:
   - agy (plan)   # the copy may meet a caller that relied on the old lists
   - agy (diff)   # the implementer's blind spots
@@ -16,6 +16,7 @@ files:
   - .github/workflows/workflow-duplication.yml
   - apps/backend/runners/github/providers/azure_devops_provider.py
   - apps/backend/runners/github/providers/gitlab_provider.py
+  - tests/test_hub_provider_lists.py
   - plan/2026-12-25-4064-hub-providers-and-fetch-retry.md
 dependencies: []
 ---
@@ -39,7 +40,9 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
   address still fails at once.
 - **O2.** The provider files equal the hub's at the pinned commit, which is on
   the hub's `main`.
-- **O3.** Existing callers of the providers keep working.
+- **O3.** Through this copy, a labelled GitLab issue behind the first page is
+  found, and an Azure DevOps item in a custom finished state counts as closed;
+  the callers' tests still pass.
 
 ## Design
 
@@ -49,7 +52,10 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 - The two provider files are copied unchanged from the hub at
   `12f4814103e24a1490d9aa89bc1a4d77eff2bf62`; `HUB_SHA` moves there from `2b8c9b8446f5`.
   Nothing else under the hub's `shared/factory-github` changed in between.
-- The board's issue import reads GitLab lists page by page up to the limit, and Azure DevOps items by their real state.
+- Callers here: `cfactory/git_providers.py`, for every host but GitLab, whose issue import has its own paging (#724), and `github_sync.py`.
+  GitLab matched every given label before too, so which issues match does not
+  change; issues behind the first page are now found.
+- A small test shows that this copy has the fix; the hub tests every case.
 
 Rejected: a cache of the hub files (a second copy to keep right); a retry of
 whole jobs (hides real failures and is slow).
@@ -62,8 +68,8 @@ fails.
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 downloads are repeated | no hub `curl` without the flag | pre-merge |
-| O2 the copy equals the hub | `cmp` with the hub at the new pin; the drift check in CI | pre-merge |
-| O3 callers keep working | the provider tests | pre-merge |
+| O2 the copy equals the hub | `cmp` with the hub at the new pin; the pin is an ancestor of the hub's `main`; the drift check in CI | pre-merge |
+| O3 the fix works here | `tests/test_hub_provider_lists.py`, red before; the tests of the callers | pre-merge |
 
 ## Steps
 
@@ -76,9 +82,10 @@ fails.
    Skills: none
 2. Copy `azure_devops_provider.py` and `gitlab_provider.py` from the hub's
    `shared/factory-github/providers`, and set `HUB_SHA` in
-   `factory-github-drift.yml`.
-   Check: `tests/test_azure_devops_wiql.py tests/test_gitlab_import.py tests/test_issue_import.py tests/test_git_providers.py` pass; `cmp` with the hub.
-   Deps: none
+   `factory-github-drift.yml`. New test `tests/test_hub_provider_lists.py`.
+   Check: `tests/test_azure_devops_wiql.py tests/test_gitlab_import.py tests/test_issue_import.py tests/test_git_providers.py` and
+   `tests/test_hub_provider_lists.py` pass; `cmp` with the hub.
+   Deps: 1 (same workflow file)
    Traps: never edit the copies; do not format them
    Skills: none
 
@@ -93,3 +100,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 [blocker] the tree already holds the changes while the plan is a draft => rejected: they were uncommitted trials; the code is committed after this approval
+- agy-plan r1 F2 the board's GitLab import has its own paging and does not use this list => fixed (plan/2026-12-25-4064-hub-providers-and-fetch-retry.md, Design)
+- agy-plan r1 F3 no test fails without the provider change => fixed (tests/test_hub_provider_lists.py)
+- agy-plan r1 F4 the pin's place on the hub's main is not checked before CI => fixed (plan/2026-12-25-4064-hub-providers-and-fetch-retry.md, Done when)

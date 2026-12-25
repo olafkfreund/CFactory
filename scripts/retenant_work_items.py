@@ -4,7 +4,8 @@ Usage: CFACTORY_DATABASE_URL=... PYTHONPATH=apps/backend \
     python scripts/retenant_work_items.py --tenant acme --keys-file keys.txt \
     [--from-tenant default] [--dry-run]
 
-keys.txt holds one correlation key per line. Rows owned by another tenant are skipped.
+keys.txt holds one correlation key per line. Rows owned by another tenant are
+skipped, and so are keys ``--tenant`` already has.
 """
 
 from __future__ import annotations

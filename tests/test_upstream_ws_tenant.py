@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from datetime import UTC, datetime
 
 import pytest
@@ -15,7 +14,6 @@ from cfactory.models import Service
 from cfactory.store import WorkItemStore
 from cfactory.upstream_ws import parse_upstream_message
 from cfactory.ws import ConnectionManager
-from sqlalchemy.exc import IntegrityError
 
 KEY = "task-7"
 
@@ -115,32 +113,80 @@ def test_no_org_binding_leaves_another_tenants_card_and_work_item(cards, items):
 
 
 @pytest.mark.usefixtures("multi")
-def test_an_org_bound_socket_still_reaches_its_tenant(cards, items, caplog):
+def test_an_org_bound_socket_still_reaches_its_tenant(cards, items):
     _card(cards, "b")
     _own_item(items, "b")
 
     _send(items, "b")
     assert (_code(cards, "b"), _status(items, "b")) == ("done", "done")
 
-    # Another binding on b's key is dropped, not raised out of the subscriber.
-    with caplog.at_level(logging.WARNING, logger=upstream_ws.log.name):
-        assert _send(items, "a", status="failed") is not None
-    assert "belongs to another tenant" in caplog.text
-    assert _status(items, "b") == "done"
+    # Another binding on the same key writes its own item, never b's (#710).
+    assert _send(items, "a", status="failed") is not None
+    assert (_status(items, "a"), _status(items, "b")) == ("failed", "done")
 
 
 @pytest.mark.usefixtures("multi")
-def test_an_unbound_socket_that_reads_a_new_key_first_owns_it(cards, items):
-    """Known limit: keys are unique across tenants, so a service-wide primary key
-    takes b's new key for ``default`` and b's own socket then drops it."""
+def test_an_unbound_socket_reading_a_new_key_first_leaves_the_owner_its_own(cards, items):
+    """#710: keys are per tenant, so ``default``'s item does not take b's."""
     _card(cards, "b")
 
     _send(items, status="coding")
     _send(items, "b")
 
-    assert _code(cards, "b") == "dispatched"
-    assert items.scoped("b").get(KEY) is None
+    assert (_code(cards, "b"), _status(items, "b")) == ("done", "done")
     assert _status(items, "default") == "coding"
+
+
+def _sent_key(cards, tenant):
+    """The upstream answered the dispatch with the key itself, and no task id."""
+    cards.scoped(tenant).update_stage_runs(
+        "FCT-1", lambda runs: ({**runs, "code": {**runs["code"], "ref": KEY}}, {})
+    )
+
+
+@pytest.mark.usefixtures("multi")
+def test_an_unbound_event_of_another_tenants_run_leaves_default_alone(cards, items):
+    for tenant in ("default", "b"):
+        _card(cards, tenant)
+        _sent_key(cards, tenant)
+    _own_item(items, "b")
+
+    assert _send(items, task_id="b-task") is not None
+
+    assert (_code(cards, "default"), _code(cards, "b")) == ("dispatched", "dispatched")
+    assert items.scoped("default").get(KEY) is None
+
+
+@pytest.mark.usefixtures("multi")
+def test_an_unbound_event_of_defaults_own_run_still_settles_it(cards, items):
+    _card(cards, "default")
+    _own_item(items, "b")
+
+    _send(items, task_id="ai-default")
+
+    assert _code(cards, "default") == "done"
+    assert (_status(items, "default"), _status(items, "b")) == ("done", "coding")
+
+
+@pytest.mark.usefixtures("multi", "cards")
+def test_default_that_had_the_key_first_keeps_every_unbound_event(items):
+    _own_item(items, "default")
+    _own_item(items, "b")
+
+    _send(items, task_id="a-later-run")
+
+    assert (_status(items, "default"), _status(items, "b")) == ("done", "coding")
+
+
+@pytest.mark.usefixtures("multi", "cards")
+def test_a_task_another_tenant_shows_is_not_defaults_even_if_default_was_first(items):
+    _own_item(items, "default")
+    _own_item(items, "b")
+    _send(items, tenant="b", status="coding", task_id="b-task")
+
+    _send(items, task_id="b-task")
+
+    assert (_status(items, "default"), _status(items, "b")) == ("coding", "coding")
 
 
 @pytest.mark.usefixtures("single")
@@ -150,13 +196,3 @@ def test_multi_tenant_off_is_unscoped(cards, items):
 
     _send(items)
     assert (_code(cards, "b"), _status(items, "b")) == ("done", "done")
-
-
-@pytest.mark.usefixtures("cards", "single")
-def test_multi_tenant_off_still_raises_an_integrity_error(items, monkeypatch):
-    def fail(_event):
-        raise IntegrityError("insert", {}, Exception("duplicate"))
-
-    monkeypatch.setattr(items, "upsert_from_event", fail)
-    with pytest.raises(IntegrityError):
-        _send(items)

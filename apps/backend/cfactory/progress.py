@@ -127,8 +127,7 @@ def _created(item: AdapterItem) -> datetime | None:
 
 def _current_task(store: WorkItemStore, item: AdapterItem) -> str | None:
     """The task id the row for ``item``'s key currently shows for its service."""
-    wi = store.get(item.correlation_key)
-    return getattr(wi, item.service.value).task_id if wi is not None else None
+    return store.current_task(item.correlation_key, item.service, item.task_id)
 
 
 def poll_progress_once(
@@ -152,7 +151,7 @@ def poll_progress_once(
             # as "running"; it stays in the store, stored as stalled.
             stuck_ids = {i.task_id for i in items if _is_dead_stage(i.status)}
             running = [i for i in items if i.task_id not in stuck_ids]
-            rows: dict[str, datetime] = {}
+            rows: dict[tuple[str, str], datetime] = {}
             if store is not None:
                 # Tasks sharing a key share one row. When every task on a key has
                 # a creation time, the newest one owns the row, dead or alive
@@ -211,7 +210,7 @@ def poll_progress_once(
             # Published after the write above, so a record never precedes its report.
             for item in running:
                 lp = progress_from_item(item)
-                lp.row = rows.get(item.correlation_key)
+                lp.row = rows.get((item.correlation_key, lp.writer or ""))
                 hub.update(lp)
                 changed.append(lp)
         except AdapterError as exc:

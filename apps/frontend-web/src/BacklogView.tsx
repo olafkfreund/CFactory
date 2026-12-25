@@ -219,7 +219,7 @@ export default function BacklogView({
             ? { repository_id: target.repositoryId }
             : {}),
         };
-        // An empty PATCH is not a no-op server side (it can sync or dispatch).
+        // The server refuses an empty PATCH (422).
         if (Object.keys(patch).length > 0) await mutate(editCard.card_key, patch);
       }
       setEditing(null);

@@ -142,3 +142,5 @@ back an older status until it is reloaded. Say so in the PR description.
 - agy-plan r1: 2 findings
 - agy-plan r1 F1 an empty PATCH is refused with 422, not run => fixed (plan/2026-12-25-730-card-form-changed-fields.md)
 - agy-plan r1 F2 the verify command leaves out the build => fixed (plan/2026-12-25-730-card-form-changed-fields.md)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 the comment about an empty PATCH is wrong => fixed (apps/frontend-web/src/BacklogView.tsx)

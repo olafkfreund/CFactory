@@ -335,6 +335,28 @@ BOARD_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "cfactory_add_card_comment",
+        "description": (
+            "Add one comment to the card's linked GitHub or GitLab issue. It posts "
+            "publicly to the issue, once, with the body exactly as given. After an error "
+            "saying it may have been posted, or any error you cannot explain, do not call "
+            "again without checking the issue."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["repository_id", "card_key", "issue_ref", "body"],
+            "properties": {
+                "repository_id": {"type": "integer"},
+                "card_key": _CARD_KEY_PROP,
+                "issue_ref": {
+                    "type": "string",
+                    "description": "The card's own issue_ref, e.g. owner/repo#12.",
+                },
+                "body": {"type": "string", "minLength": 1, "maxLength": 2000},
+            },
+        },
+    },
+    {
         "name": "cfactory_card_comments",
         "description": (
             "Read the imported issue DISCUSSION on one card, oldest comment first. "
@@ -1266,6 +1288,7 @@ TOOL_SCOPES: dict[str, str] = {
     "cfactory_list_pending_issue_states": READ,
     "cfactory_get_card": READ,
     "cfactory_card_comments": READ,
+    "cfactory_add_card_comment": WRITE,
     "cfactory_create_card": WRITE,
     "cfactory_update_card": WRITE,
     "cfactory_move_card": WRITE,
@@ -1621,6 +1644,19 @@ def _tool_card_comments(args: dict[str, Any], ctx: ToolContext) -> Any:
     return card_ops.card_comments(ctx.cards, args.get("card_key", ""))
 
 
+def _tool_add_card_comment(args: dict[str, Any], ctx: ToolContext) -> Any:
+    return card_ops.add_card_comment(
+        ctx.cards,
+        ctx.audit,
+        args.get("card_key", ""),
+        repository_id=_repository_id(args),
+        issue_ref=args.get("issue_ref", ""),
+        body=args.get("body", ""),
+        access=ctx.access,
+        transport=ctx.transport,
+    )
+
+
 def _tool_create_card(args: dict[str, Any], ctx: ToolContext) -> Any:
     data = CardCreate(**args)
     card = card_ops.create_card(
@@ -1968,6 +2004,7 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "cfactory_list_pending_issue_states": _tool_list_pending_issue_states,
     "cfactory_get_card": _tool_get_card,
     "cfactory_card_comments": _tool_card_comments,
+    "cfactory_add_card_comment": _tool_add_card_comment,
     "cfactory_create_card": _tool_create_card,
     "cfactory_update_card": _tool_update_card,
     "cfactory_move_card": _tool_update_card,
@@ -2034,6 +2071,7 @@ _TOOL_ERRORS: tuple[tuple[type[Exception], Callable[[Any], dict[str, Any]]], ...
     (InvestigationCardError, lambda exc: {"error": str(exc), "reason": exc.reason}),
     (CardNotFoundError, lambda exc: {"error": f"no card {exc.args[0]!r}"}),
     (card_ops.TargetLockedError, lambda exc: {"error": str(exc)}),
+    (card_ops.CommentRefusedError, lambda exc: {"error": str(exc)}),
     (DuplicateCardKeyError, lambda exc: {"error": f"card already exists: {exc.args[0]!r}"}),
     (
         DuplicateIssueRefError,
@@ -2214,7 +2252,7 @@ def _tool_call_error(tool_name: str, exc: Exception, rpc_id: Any) -> dict[str, A
 _THREADED_NAMES = (
     _INVESTIGATION_NAMES
     | _NOTES_PUBLICATION_NAMES
-    | {"cfactory_get_rollups", "cfactory_get_anomalies"}
+    | {"cfactory_get_rollups", "cfactory_get_anomalies", "cfactory_add_card_comment"}
 )
 
 

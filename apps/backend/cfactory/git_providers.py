@@ -83,6 +83,7 @@ __all__ = [
     "EmptyRepository",
     "HttpGitHubProvider",
     "IssueProvider",
+    "add_issue_comment",
     "build_provider",
     "confidential_issue_numbers",
     "fetch_issues",
@@ -1130,6 +1131,33 @@ async def _gitlab_issue_pages(
                 break
             page += 1
     return issues[:limit]
+
+
+async def add_issue_comment(provider: IssueProvider, number: IssueRef, body: str) -> int:
+    """POST one comment to an issue and return its id (#722).
+
+    Never the vendored ``add_comment``: it tries the merge or pull request with
+    the same number first and can post twice.
+    """
+    if isinstance(provider, HttpGitHubProvider):
+        path = f"/repos/{provider.repo}/issues/{as_issue_int(number, 'GitHub')}/comments"
+        client = provider._client()
+    elif isinstance(provider, GitLabProvider):
+        iid = as_issue_int(number, "GitLab")
+        path = f"/api/v4/projects/{provider._project_id}/issues/{iid}/notes"
+        client = provider._client()
+    else:
+        raise NotImplementedError(
+            f"{provider.provider_type.value}: issue comments are not supported"
+        )
+    async with client:
+        resp = await client.post(path, json={"body": body})
+        resp.raise_for_status()
+        data = resp.json()
+    comment_id = data.get("id") if isinstance(data, dict) else None
+    if not isinstance(comment_id, int) or isinstance(comment_id, bool):
+        raise ValueError("The provider did not return a comment id")
+    return comment_id
 
 
 def build_provider(

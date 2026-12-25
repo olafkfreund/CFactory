@@ -488,6 +488,58 @@ marked one, the old result can no longer be taken.
 
 ---
 
+### A verify that did not pass
+
+TFactory keeps the status `triaged` or `triaged_empty` when a verify fails or
+tests nothing, and says so in `outcome` and `halt_reason`. The cockpit reads
+`outcome`:
+
+| `outcome` | shown status |
+| --------- | ------------ |
+| `success`, or none sent | as sent |
+| `failure`, or a value the cockpit does not know | `verify_failed` |
+| `empty` (nothing was tested, even with a stated skip reason) | `verify_failed_empty` |
+| `human_review` | `verify_failed_attention` |
+
+All three read as failed: the test stage is `failed`, the card is `blocked`, and
+the card is not done. The stage's detail (the tooltip on its chip) carries
+`halt_reason`. This also holds when polling had already marked the stage `done`
+and the event arrives later for the same TFactory task; a done write-back made
+in between is not undone. A report from another TFactory task or project on the
+same key does not move a card whose test is done, also when you started that task
+by hand. When TFactory lists one task id in two projects on one key, the list
+names neither: a polled report then does not move a done test, and the work item
+can show the other project's failed verify until a running status or an event.
+
+To verify again, fix the cause, delete the task in TFactory (its report is lost)
+and press **Test**: TFactory refuses to run a finished task twice. The new run is
+a new verify and costs as much. An `empty` run with a stated skip reason will be
+empty again unless what caused the skip has changed.
+
+Until TFactory first reports on the new run, the work item still holds the old
+failed status. An event of another stage that arrives in that window fails the
+new attempt at once, with the old reason. The attempt stays `failed` even if
+TFactory then passes; only the card status follows the pass.
+
+Polling moves a card only for a test the cockpit started with **Test**. For a
+card verified through the AIFactory to TFactory handoff, a poll updates the work
+item only: if the event is lost, the card stays as it was, often `done`, and
+**Test** may be refused there.
+
+If the event is lost, polling reads TFactory's task list. The list has `outcome`
+but no `halt_reason`, so no reason is shown. It also leaves out the checks only
+the event applies (token ceiling, identity mismatch, dependency review,
+conflicting criteria, a failed verify Job): a run stopped by one of those can
+still poll as passed. The list has no `outcome` for `generated_empty`, so that
+status polls as before. A re-run that polling never saw running and whose event is
+lost leaves the card `done` while its work item still reads as failed.
+
+Cards already `done` before this change stay `done`, and their issues stay
+closed. The work item can change to failed on the next poll, and a later event of
+any stage on that work item then blocks the card. **Test** is refused on such a
+card (its test has already completed). To verify one you doubt, delete the task
+in TFactory and start the test in TFactory.
+
 ## Intake: how a card becomes a build
 
 > **As a human planner**, I want promoting a card to `ready` to *actually start

@@ -341,6 +341,28 @@ def _apply_worker(prev: dict, event: CompletionEvent) -> dict:
 _POLL_BLIND_FIELDS = ("usage", "workers", "worker_progress", "by_provider", "by_model")
 
 
+def _hold_failed_verify(
+    service: Service, existing: dict[str, Any], new_slice: dict[str, Any]
+) -> None:
+    """Keep this task's ``verify_failed*`` over a polled done-looking status (#716)."""
+    # The same id in two TFactory projects is two tasks. A missing one names neither.
+    projects = {(s.get("extra") or {}).get("project_id") for s in (existing, new_slice)}
+    if (
+        service == Service.TFACTORY
+        and existing.get("task_id") == new_slice.get("task_id")
+        and len(projects - {None}) <= 1
+        and str(existing.get("status")).startswith("verify_failed")
+        # The list sends no outcome for ``generated_empty``, so it arrives unrewritten.
+        # A listed failure is held too: a row without ``phase`` would drop the reason.
+        and (
+            is_done(new_slice.get("status"))
+            or str(new_slice.get("status")).startswith(("generated_empty", "verify_failed"))
+        )
+    ):
+        new_slice["status"] = existing["status"]
+        new_slice["phase"] = existing.get("phase")
+
+
 def _apply_terminal_or_scalar(prev: dict, event: CompletionEvent) -> dict:
     """Build the slice for an ordinary / terminal event.
 
@@ -403,6 +425,9 @@ _ANNOTATION_FIELDS = (
     # review = #245 PFactory plan-review verdict, so the cockpit can disable
     # Approve on a gate-blocked plan instead of letting the click 409.
     "review",
+    # #716: TFactory's verdict and the reason for it.
+    "outcome",
+    "halt_reason",
 )
 
 
@@ -815,6 +840,10 @@ class WorkItemStore:
                             },
                             **new_slice["extra"],
                         }
+                    # #716: TFactory's list leaves out gates its event applies, so
+                    # a poll never turns the same task's failed verify back to done.
+                    # A re-run passes through a running status, or sends an event.
+                    _hold_failed_verify(service, existing, new_slice)
                     # A TFactory poll owns only the project (#672): a changed one must
                     # reach the row without dropping what events put beside it.
                     project_changed = False

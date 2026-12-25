@@ -30,6 +30,7 @@ from pydantic import (
 # instead of re-declared per service. The JSON shape is unchanged (see the
 # behaviour tests in tests/test_factory_contracts_consumption.py).
 from ._contracts.factory_contracts import RuntimeEntry, Usage as _SharedUsage
+from .status_taxonomy import verify_status
 
 
 @overload
@@ -242,6 +243,10 @@ class CompletionEvent(BaseModel):
     project_id: str | None = None
     status: str
     phase: str | None = None
+    # #716: TFactory's verdict and why. A verify that did not pass keeps a done
+    # ``status`` upstream, so ``_apply_outcome`` rewrites it here.
+    outcome: str | None = None
+    halt_reason: str | None = None
     # #471 cutover: CloudEvents ``time`` is the canonical event timestamp; the
     # legacy ``updated_at`` is being retired from producers. Accept either —
     # ``_reconcile_timestamps`` backfills both so existing ``updated_at`` readers
@@ -321,6 +326,23 @@ class CompletionEvent(BaseModel):
     def _project_str_or_none(cls, value: Any) -> Any:
         """Anything but a non-empty string is dropped, never a 422 (#672)."""
         return value if isinstance(value, str) and value else None
+
+    @field_validator("outcome", mode="before")
+    @classmethod
+    def _outcome_str_or_unknown(cls, value: Any) -> Any:
+        """A non-string or an empty string is not success, and never a 422 (#716)."""
+        return value if value is None or (isinstance(value, str) and value) else "unknown"
+
+    @field_validator("halt_reason", mode="before")
+    @classmethod
+    def _reason_bounded(cls, value: Any) -> Any:
+        return value[:500] if isinstance(value, str) else None
+
+    @model_validator(mode="after")
+    def _apply_outcome(self) -> CompletionEvent:
+        if self.service is Service.TFACTORY:
+            self.status = verify_status(self.status, self.outcome)
+        return self
 
     @field_validator("correlation", mode="before")
     @classmethod

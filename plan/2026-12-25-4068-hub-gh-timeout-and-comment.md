@@ -25,7 +25,7 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
   the output open, so the caller could wait for ever. The hub fixed that
   (Factory#4068).
 - The hub's GitLab provider can now change a comment on a merge request
-  (Factory#4070).
+  (Factory#4070, `GitLabProvider.update_pr_comment`).
 - This repository keeps a copy of both files, pinned to a hub commit, so neither
   is here yet.
 
@@ -46,7 +46,7 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 - `gh` now starts in its own session, so the time-out can end it with everything
   it started. Ctrl-C in a terminal no longer reaches `gh` by itself; the client
   ends it when its call is cancelled.
-- Users of the client here: `cfactory/git_providers.py` and the GitHub providers.
+- Users of the client here: none in `cfactory`; `GitHubProvider` of the copy, which this service does not use.
 - A small test shows that this copy has both fixes; the hub tests every case.
 
 Rejected: a change in this copy only (the next copy would undo it).
@@ -65,7 +65,8 @@ Risk: a write that timed out is still tried again, as before (Factory#4072).
 
 1. Copy the two files, set `HUB_SHA` in `factory-github-drift.yml`, add
    `tests/test_hub_client_copy.py`.
-   Check: `pytest tests/test_hub_client_copy.py tests/test_hub_provider_lists.py`; `cmp` with the hub.
+   Check: `pytest tests/test_hub_client_copy.py tests/test_hub_provider_lists.py`; `cmp` with the hub, and
+   `git merge-base --is-ancestor` of the pin and the hub's `main`.
    Deps: none
    Traps: never edit or format the copies
    Skills: none
@@ -81,3 +82,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 the time-out test may pass before the copy => rejected: tests/test_hub_client_copy.py fails on the old copies (2 failed), seen before the drafts
+- agy-plan r1 F2 git_providers.py does not use the client => fixed (plan/2026-12-25-4068-hub-gh-timeout-and-comment.md)
+- agy-plan r1 F3 the check command leaves out PYTHONPATH => rejected: the test puts apps/backend on the path itself
+- agy-plan r1 F4 the new comment method is not named => fixed (plan/2026-12-25-4068-hub-gh-timeout-and-comment.md)

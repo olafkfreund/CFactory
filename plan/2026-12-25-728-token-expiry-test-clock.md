@@ -129,3 +129,5 @@ Drafting runs on a trial copy with the change applied:
 - Three reviewers, minor: the risk note said such a change would show in CI.
   Confirmed and reworded. Not added: a check that makes the slow pass fail.
 - One reviewer, minor: the citation missed `ws.py`. Confirmed and added.
+
+- agy-plan r1: 0 findings

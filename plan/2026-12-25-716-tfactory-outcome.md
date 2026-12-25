@@ -205,6 +205,15 @@ written as `verify_failed*` keep that status, and the old model ignores `outcome
 
 ## Evidence
 
+- 1 red: `pytest tests/test_tfactory_outcome.py` on dev → 19 failed, 13 passed
+- 1: `pytest tests/test_tfactory_outcome.py` → 32 passed
+- 1: `pytest tests` in four parts → 2748 passed, 1 skipped, 4 failed (test_card_lifecycle_model.py: three wanted the card check rerun, done below; one fails here on dev too)
+- 1: `factory verify run model-cfactory-card-lifecycle` → holds
+- 2: docs/guides/planning-board.md
+- O1: `pytest tests/test_tfactory_outcome.py` → passed within the 32
+- O2: `pytest tests/test_tfactory_outcome.py` → passed within the 32
+- O3: `pytest tests/test_tfactory_outcome.py` → passed within the 32
+
 ## Review triage
 
 - agy-plan r1: 5 findings

@@ -115,14 +115,12 @@ None yet.
 
 ## Evidence
 
-Drafting runs on a trial copy with the change applied:
-
-- The five files under Tests: 146 passed.
-- 3.1 s injected before the upgrade and before the snapshot: 2 passed. Both
-  failed on the old test.
-- Load: `taskset -c 0` with 8 busy loops on the same core, three runs of 20
-  one after another: 20 passed each (83 to 89 s). Parallel test processes were
-  not run (drafting allowed one at a time).
+- 1 red: `pytest tests/test_slow_runner_728.py` (3.1 s added before the upgrade, and before the snapshot) on dev → 2 failed
+- 1: `pytest tests/test_slow_runner_728.py` → 2 passed
+- 1: `taskset -c 7 pytest tests/test_repeat_728.py`, three at once on one core → 20 passed each
+- 1: `pytest` on the four socket and visibility files → 138 passed
+- O1: `pytest tests/test_slow_runner_728.py` → 2 passed
+- O2: `pytest tests/test_visibility_sockets.py` → passed within the 138
 
 ## Review triage
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from cfactory import config, grants, visibility
@@ -317,10 +318,13 @@ def test_a_viewer_gets_nothing_of_another_tenant(make_env):
         assert _keys(alice.receive_json()) == _keys(owner.receive_json()) == {"ours-1"}
 
 
-def test_the_socket_closes_when_the_token_expires(env):
+def test_the_socket_closes_when_the_token_expires(env, monkeypatch):
     env.items()
-    soon = int(time.time()) + 3
-    with env.client.websocket_connect("/api/ws", headers=headers("alice", exp=soon)) as socket:
+    expires = int(time.time()) + 300
+    # Only the socket's clock: the token still verifies, and the socket has 0.2 s of it left.
+    clock = SimpleNamespace(time=lambda: expires - 0.2, monotonic=time.monotonic)
+    monkeypatch.setattr(visibility, "time", clock)
+    with env.client.websocket_connect("/api/ws", headers=headers("alice", exp=expires)) as socket:
         socket.receive_json()
         with pytest.raises(WebSocketDisconnect) as closed:
             socket.receive_json()

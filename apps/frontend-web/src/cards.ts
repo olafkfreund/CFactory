@@ -253,6 +253,31 @@ export function issueUrl(
 export type IssueHost = { provider: string; baseUrl: string };
 
 /**
+ * True when the card's issue is in none of the paths of the repository the card
+ * resolves to, so the backend refuses its stages (#725). Mirrors that rule.
+ */
+export function issueRepositoryUnregistered(
+  connections: GitConnections | null,
+  card: Card,
+): boolean {
+  const at = card.issue_ref?.lastIndexOf("#") ?? -1;
+  if (!connections || !card.issue_ref || at < 1) return false;
+  const project = card.issue_ref.slice(0, at).trim().toLowerCase();
+  const all = connections.connections.flatMap((connection) => connection.repositories);
+  const names = (paths: (string | null | undefined)[]) =>
+    paths.some((path) => path?.toLowerCase() === project);
+  // Two repositories may share a tracker; then only the default settles it.
+  const intake = all.filter((r) => names([r.intake_project]));
+  const repository =
+    all.find((r) => r.id === card.repository_id) ??
+    all.find((r) => names([r.project, r.work_item_project])) ??
+    (intake.length === 1 ? intake[0] : undefined) ??
+    all.find((r) => r.id === connections.default_repository_id);
+  if (!repository) return false;
+  return !names([repository.project, repository.intake_project, repository.work_item_project]);
+}
+
+/**
  * Turn the tenant's connections into a `card -> issue URL` builder.
  *
  * Resolved per CARD, not per tenant. A tenant has several connections and a card

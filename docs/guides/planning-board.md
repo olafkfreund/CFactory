@@ -349,6 +349,26 @@ To stop an attempt from `dispatch_receipt`, pass its `stage`, `run_id` and
 A stale revision is refused with `revision_mismatch`. Read the attempt again
 with `cfactory_get_card_stage_run` before retrying with its current revision.
 
+### Which code the test stage verifies
+
+The `test` stage asks TFactory to verify the branch of the card's build (`ref`),
+however the test is started. TFactory reads that branch and pushes nothing to it.
+AIFactory's completion event names no branch, so CFactory derives it from the
+task id AIFactory answered: `aifactory/<spec id>`.
+
+- If no branch can be derived (AIFactory answered no task id, or the card now
+  points at another project or repository than the one it was built in), nothing
+  is sent:
+  the `test` attempt is `failed`, the card `blocked`, and the detail says why.
+  TFactory's default branch is never tested instead.
+- If the branch is not on the remote when TFactory fetches it, TFactory reports
+  that run as not run. A second send is refused while that task exists: delete it
+  in TFactory before testing again.
+- Once the pull request is merged and its branch deleted, the card's test can no
+  longer verify it: start the test in TFactory on the default branch.
+- A card with no completed build cannot be tested from the card
+  (`no_build_to_verify`).
+
 ### Stopping a running stage from the board
 
 A card whose `plan`, `code` or `test` stage is `dispatched` or `stopping` shows
@@ -444,8 +464,9 @@ same task again:
   description or criteria changed, nothing is recovered and the new attempt is
   `failed`: delete the task in TFactory first. A run sent before this version did
   not record the card's text, so it is re-run without that check.
-- If the card's `code` stage was sent again after the earlier test, nothing is
-  recovered: start the test in TFactory.
+- If the card's `code` stage was sent again after the earlier test, or the
+  earlier test did not ask for this build's branch (any run sent before that was
+  added), nothing is recovered: start the test in TFactory.
 - A re-run that ends `failed` can be run again. If TFactory's answer to the
   re-run is lost, the attempt is `failed` although the run may be going; look in
   TFactory.
@@ -466,6 +487,58 @@ stage, and you can take it the same way. Once a new attempt has replaced the
 marked one, the old result can no longer be taken.
 
 ---
+
+### A verify that did not pass
+
+TFactory keeps the status `triaged` or `triaged_empty` when a verify fails or
+tests nothing, and says so in `outcome` and `halt_reason`. The cockpit reads
+`outcome`:
+
+| `outcome` | shown status |
+| --------- | ------------ |
+| `success`, or none sent | as sent |
+| `failure`, or a value the cockpit does not know | `verify_failed` |
+| `empty` (nothing was tested, even with a stated skip reason) | `verify_failed_empty` |
+| `human_review` | `verify_failed_attention` |
+
+All three read as failed: the test stage is `failed`, the card is `blocked`, and
+the card is not done. The stage's detail (the tooltip on its chip) carries
+`halt_reason`. This also holds when polling had already marked the stage `done`
+and the event arrives later for the same TFactory task; a done write-back made
+in between is not undone. A report from another TFactory task or project on the
+same key does not move a card whose test is done, also when you started that task
+by hand. When TFactory lists one task id in two projects on one key, the list
+names neither: a polled report then does not move a done test, and the work item
+can show the other project's failed verify until a running status or an event.
+
+To verify again, fix the cause, delete the task in TFactory (its report is lost)
+and press **Test**: TFactory refuses to run a finished task twice. The new run is
+a new verify and costs as much. An `empty` run with a stated skip reason will be
+empty again unless what caused the skip has changed.
+
+Until TFactory first reports on the new run, the work item still holds the old
+failed status. An event of another stage that arrives in that window fails the
+new attempt at once, with the old reason. The attempt stays `failed` even if
+TFactory then passes; only the card status follows the pass.
+
+Polling moves a card only for a test the cockpit started with **Test**. For a
+card verified through the AIFactory to TFactory handoff, a poll updates the work
+item only: if the event is lost, the card stays as it was, often `done`, and
+**Test** may be refused there.
+
+If the event is lost, polling reads TFactory's task list. The list has `outcome`
+but no `halt_reason`, so no reason is shown. It also leaves out the checks only
+the event applies (token ceiling, identity mismatch, dependency review,
+conflicting criteria, a failed verify Job): a run stopped by one of those can
+still poll as passed. The list has no `outcome` for `generated_empty`, so that
+status polls as before. A re-run that polling never saw running and whose event is
+lost leaves the card `done` while its work item still reads as failed.
+
+Cards already `done` before this change stay `done`, and their issues stay
+closed. The work item can change to failed on the next poll, and a later event of
+any stage on that work item then blocks the card. **Test** is refused on such a
+card (its test has already completed). To verify one you doubt, delete the task
+in TFactory and start the test in TFactory.
 
 ## Intake: how a card becomes a build
 
@@ -502,7 +575,26 @@ There is no new "dispatched" column. **`correlation_key` non-NULL is
 "already in the factory"**, so re-promoting a live card returns
 `{"dispatched": false, "ok": true, "reason": "already dispatched"}` and does
 nothing else. You cannot double-build a card by clicking twice, by racing REST
-against MCP, or by a retry.
+against MCP, or by a retry once the answer is recorded.
+
+A stage send is claimed on the card before the factory is called, for the
+`plan`, `code`, `test` and `run` actions too. While the answer is out, the stage
+reads `queued` and a second press, from the board, REST, MCP or another replica,
+is refused with `stage_already_running` and sends nothing. One exception: the
+recovery of a `409` on `test` can take longer than the 15 s claim, and a press
+after that can send twice.
+
+If CFactory dies before the answer is recorded, the claim lapses after 15 s and
+pressing again sends the same attempt. For a single `plan`, `code` or `test`
+press, no completion event sends it for you, and the card status follows the
+stages that did answer. A stage that `run` had queued is different: a later
+completion event sends it again once the claim lapses, so look in the factory
+before that. Editing or re-promoting a
+`ready` card does send it again. The factory may already have received the lost
+send, so look there first. If the run is there, do not press. The board has no
+Stop for a `queued` stage: use `cfactory_stop_card_stage` with the stage's
+`repository_id`, `run_id` and `revision` from the card. The card reads `blocked` and does not pick
+up that run's result, so follow or stop the run in the factory.
 
 ### When dispatch fails
 
@@ -1218,6 +1310,13 @@ on the session the event names (`task_id`) instead.
   key.
 - A session no card holds is looked up by key, as before. It does not settle a
   plan attempt that sent a different session.
+- Once a card's `plan` stage is `done` or `failed`, a session other than that
+  attempt's (an unknown or unnamed one, or an earlier one of the card) still updates the
+  live work item, but no longer changes the card's status. An attempt that
+  recorded no session id ignores only unnamed and earlier sessions. To show a
+  re-run made in PFactory itself, or to correct a card such a session already
+  moved, move the card by hand. A card with no `plan` record (planned outside
+  CFactory) follows its key as before.
 
 With multi-tenancy on, the session is searched in the event's tenant only:
 `X-Tenant-Id` on `/api/events`, or the org binding of the relay socket, else

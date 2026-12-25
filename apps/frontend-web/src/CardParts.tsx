@@ -153,9 +153,11 @@ export function CardStageActions({
 }: {
   card: Card;
   busy: boolean;
-  onStage: (action: StageAction) => void;
+  onStage: (action: StageAction) => Promise<void>;
   onStop?: ((stage: CardStage, markEnded?: boolean) => Promise<void>) | undefined;
 }) {
+  // #713: the press is unanswered; no second one from here.
+  const [sending, setSending] = useState<StageAction | null>(null);
   const running = CARD_STAGES.find((s) => {
     const run = card.stage_runs[s];
     return run?.run_id && (run.status === "dispatched" || run.status === "stopping");
@@ -180,14 +182,18 @@ export function CardStageActions({
           <button
             key={key}
             className={`card-btn card-btn--stage${state ? ` card-btn--stage-${state}` : ""}`}
-            disabled={busy || blocked !== null}
+            disabled={busy || sending !== null || blocked !== null}
+            aria-busy={sending === key}
             title={blocked ?? hint}
             aria-label={`${label} ${card.card_key}`}
             onClick={() => {
-              onStage(key);
+              setSending(key);
+              void onStage(key).finally(() => {
+                setSending(null);
+              });
             }}
           >
-            {label}
+            {sending === key ? `${label}…` : label}
             {state && <span className="card-stage-dot" aria-hidden="true" />}
           </button>
         );
@@ -454,7 +460,7 @@ export function CardBody({
   pendingIssue?: PendingIssueState | undefined;
   onConfirmIssueState?: ((pending: PendingIssueState) => Promise<void>) | undefined;
   onMutate: (patch: CardPatch) => void;
-  onStage?: ((action: StageAction) => void) | undefined;
+  onStage?: ((action: StageAction) => Promise<void>) | undefined;
   onStop?: ((stage: CardStage, markEnded?: boolean) => Promise<void>) | undefined;
   onEdit?: (() => void) | undefined;
   onDelete?: (() => void) | undefined;

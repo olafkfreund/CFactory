@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 706
 spec: spec/2026-12-23-706-discard-expected-status.md
 tiers:
@@ -116,3 +116,8 @@ discard without the field.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 a mismatch answer without a status gives an odd sentence => rejected: PFactory always sends the status with this code, and the plan is kept either way
+- agy-plan r1 F2 the check of step 1 omits the type check => fixed (7e06ccd)
+- agy-plan r1 F3 the intent speaks of tests that do not exist yet => fixed (7e06ccd)

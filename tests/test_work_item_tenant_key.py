@@ -98,11 +98,17 @@ def test_an_old_database_upgrades_and_keeps_its_rows(url, stamped):
     assert store.scoped("default").get("K-1").timeline == []
 
 
-def test_a_half_done_upgrade_resumes(url):
+@pytest.mark.parametrize("old_dropped", [True, False], ids=["dropped", "still_unique"])
+@pytest.mark.parametrize("stamped", [True, False], ids=["upgraded", "adopted"])
+def test_a_half_done_upgrade_resumes(url, stamped, old_dropped):
     before = _old_database(url)
     _sql(url, f"CREATE UNIQUE INDEX {_NEW} ON work_items (tenant_id, correlation_key)")
-    _sql(url, f"DROP INDEX {_OLD}")
+    if old_dropped:
+        _sql(url, f"DROP INDEX {_OLD}")
+    if not stamped:
+        _sql(url, "DROP TABLE alembic_version")
     bootstrap_schema(url)
+    WorkItemStore(url)
     _assert_upgraded(url, before)
 
 
@@ -186,6 +192,22 @@ def test_a_push_carries_the_receiving_tenants_own_item(url, monkeypatch):
     config.reset_settings()
     assert [e["id"] for e in a.sent[0]["item"]["timeline"]] == ["ea"]
     assert [e["id"] for e in b.sent[0]["item"]["timeline"]] == ["eb"]
+
+
+@pytest.mark.usefixtures("multi")
+def test_a_tenants_own_write_is_pushed_to_that_tenant_only(url):
+    store = WorkItemStore(url)
+    for tenant in ("a", "b"):
+        store.scoped(tenant).upsert_from_event(_event("FCT-1", f"e{tenant}"))
+    manager, a, b = ConnectionManager(), _Socket(), _Socket()
+
+    async def push():
+        await manager.connect(a, "a")
+        await manager.connect(b, "b")
+        await manager.broadcast_item(store.scoped("a"), "FCT-1", {"type": "workitem"}, True)
+
+    asyncio.run(push())
+    assert (len(a.sent), len(b.sent)) == (1, 0)
 
 
 @pytest.fixture

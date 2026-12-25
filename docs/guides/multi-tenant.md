@@ -56,9 +56,10 @@ the primary key can see its tasks.
 
 The upstream decides what a socket hears from its key, so the primary key should
 be one the upstream binds to the `default` tenant's org. A service-wide primary
-key also hears other tenants: `default` then gets its own copy of their work
-items, including those of keys they already have. Their bound sockets still
-update their own items and cards.
+key also hears other tenants: `default` then gets its own copy of a work item
+whose key it hears first, before the owning tenant has it. Events for a key that
+another tenant had first are dropped, as above. The bound sockets still update
+their own tenants' items and cards.
 
 The progress poll, `POST /api/refresh`, the live agent list and the agent
 console read the upstreams with the primary key. Each upstream task goes to the

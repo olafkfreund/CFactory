@@ -148,11 +148,11 @@ None yet.
 - 1: 6eed95e2ce
 - 1: `alembic upgrade b4f7a1c92d35:c3a8f1d70e54 --sql` (Postgres, printed only, not run) → create unique index, drop old index, create plain index, version update
 - 2 red: `pytest tests/test_work_item_tenant_key.py tests/test_upstream_ws_tenant.py tests/test_tenant_live.py` on origin/dev → 19 failed, 32 passed
-- 2: `pytest tests/test_work_item_tenant_key.py tests/test_upstream_ws_tenant.py tests/test_tenant_live.py tests/test_visibility.py tests/test_schema_bootstrap.py` → 107 passed
+- 2: `pytest tests/test_work_item_tenant_key.py tests/test_upstream_ws_tenant.py tests/test_tenant_live.py tests/test_visibility.py tests/test_schema_bootstrap.py` → 111 passed
 - 3: docs/guides/multi-tenant.md
-- O1: `pytest tests/test_work_item_tenant_key.py tests/test_upstream_ws_tenant.py tests/test_tenant_live.py` → passed, part of the 107
+- O1: `pytest tests/test_work_item_tenant_key.py tests/test_upstream_ws_tenant.py tests/test_tenant_live.py` → passed, part of the 111
 - O2: `pytest tests` in four parts → 2650 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails on dev too)
-- O3: `pytest tests/test_work_item_tenant_key.py tests/test_schema_bootstrap.py` → passed, part of the 107 (SQLite only)
+- O3: `pytest tests/test_work_item_tenant_key.py tests/test_schema_bootstrap.py` → passed, part of the 111 (SQLite only)
 
 ## Review triage
 
@@ -162,4 +162,8 @@ None yet.
 - agy-plan r1 F3 An unbound event for a task another tenant's item shows still lands on default when default's item is oldest => fixed (spec/2026-12-23-710-work-item-key-per-tenant.md)
 - agy-plan r1 F4 The index guard's condition and the downgrade order are not stated => fixed (plan/2026-12-23-710-work-item-key-per-tenant.md)
 - agy-plan r1 F5 With a primary key that lists every tenant, the poll picks one newest task per key and may record a writer on default's item => rejected: the guide tells operators to bind the primary key to the org of default; the limit is now stated in the spec and the guide
-- agy-plan r1 F6 No named test for retenant skipping a taken key, nor for refresh on a shared key => fixed (plan/2026-12-23-710-work-item-key-per-tenant.md)
+- agy-plan r1 F6 No named test for retenant skipping a taken key, nor for refresh on a shared key => fixed (tests/test_work_item_tenant_key.py)
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 No test on a shared key fails when a scoped writer's push is no longer limited to its tenant => fixed (tests/test_work_item_tenant_key.py)
+- agy-diff r1 F2 The guide says default gets a copy of keys other tenants already have, but those events are dropped => fixed (docs/guides/multi-tenant.md)
+- agy-diff r1 F3 The half-done upgrade test covers one state only, and refresh is tested through hydrate, which the route calls, not through POST /api/refresh => fixed (tests/test_work_item_tenant_key.py)

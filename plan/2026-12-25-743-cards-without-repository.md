@@ -204,6 +204,17 @@ Revert the commit. No data change; the only API change is one added response fie
 
 ## Evidence
 
+- 1 red: `npx vitest run src/projectRoute.test.ts` with dev's page → 8 failed, 4 passed
+- 1 red: `pytest tests/test_card_access.py` with dev's code → 1 failed, 65 passed
+- 1: `npm test` → 407 passed; typecheck, lint (238 warnings, limit 239) and build pass
+- 1: `pytest tests` in four parts → 2856 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails on this computer without the change too)
+- 1: `ratchet_lint (ruff, mypy) and dump_api_contract --check` → no regression, up to date
+- 2: 75668c6
+- O1: `npx vitest run src/projectMounted.test.tsx` → passed
+- O2: `npx vitest run src/projectMounted.test.tsx` → passed
+- O3: `npx vitest run src/projectRoute.test.ts src/projectMounted.test.tsx` → passed
+- O4: `npx vitest run src/projectMounted.test.tsx` and `pytest tests/test_card_access.py` → passed
+
 ## Review triage
 
 - agy-plan r1: 4 findings

@@ -144,6 +144,16 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_work_item_tenant_key.py tests/test_upstream_ws_tenant.py tests/test_tenant_live.py` on origin/dev → 19 failed, 32 passed
+- 1: 6eed95e2ce
+- 1: `alembic upgrade b4f7a1c92d35:c3a8f1d70e54 --sql` (Postgres, printed only, not run) → create unique index, drop old index, create plain index, version update
+- 2 red: `pytest tests/test_work_item_tenant_key.py tests/test_upstream_ws_tenant.py tests/test_tenant_live.py` on origin/dev → 19 failed, 32 passed
+- 2: `pytest tests/test_work_item_tenant_key.py tests/test_upstream_ws_tenant.py tests/test_tenant_live.py tests/test_visibility.py tests/test_schema_bootstrap.py` → 107 passed
+- 3: docs/guides/multi-tenant.md
+- O1: `pytest tests/test_work_item_tenant_key.py tests/test_upstream_ws_tenant.py tests/test_tenant_live.py` → passed, part of the 107
+- O2: `pytest tests` in four parts → 2650 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails on dev too)
+- O3: `pytest tests/test_work_item_tenant_key.py tests/test_schema_bootstrap.py` → passed, part of the 107 (SQLite only)
+
 ## Review triage
 
 - agy-plan r1: 6 findings

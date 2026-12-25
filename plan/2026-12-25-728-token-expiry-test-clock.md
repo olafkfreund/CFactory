@@ -118,9 +118,9 @@ None yet.
 - 1 red: `pytest tests/test_slow_runner_728.py` (3.1 s added before the upgrade, and before the snapshot) on dev → 2 failed
 - 1: `pytest tests/test_slow_runner_728.py` → 2 passed
 - 1: `taskset -c 7 pytest tests/test_repeat_728.py`, three at once on one core → 20 passed each
-- 1: `pytest` on the four socket and visibility files → 138 passed
+- 1: `pytest tests/test_access_limit.py tests/test_visibility.py tests/test_visibility_routes.py tests/test_visibility_sockets.py tests/test_live_agent_proxy.py` → 146 passed
 - O1: `pytest tests/test_slow_runner_728.py` → 2 passed
-- O2: `pytest tests/test_visibility_sockets.py` → passed within the 138
+- O2: `pytest tests/test_visibility_sockets.py` → passed within the 146
 
 ## Review triage
 
@@ -129,3 +129,5 @@ None yet.
 - One reviewer, minor: the citation missed `ws.py`. Confirmed and added.
 
 - agy-plan r1: 0 findings
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 Evidence names four files where Tests names five => fixed (plan/2026-12-25-728-token-expiry-test-clock.md)

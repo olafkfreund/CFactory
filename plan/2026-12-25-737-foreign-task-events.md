@@ -335,6 +335,19 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_card_foreign_task.py` with dev's code → 23 failed, 5 passed
+- 1: `pytest tests` in four parts → 2884 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails on this computer without the change too)
+- 1: `python scripts/ratchet_lint.py --base origin/dev` with ruff and with mypy → passed
+- 2: `pytest tests/test_card_stage_rerun.py` → passed, as part of the run above
+- 3: eaad8cd
+- 4: `factory verify run model-cfactory-card-lifecycle` → holds
+- 4: a59d2a0
+- O1: `pytest tests/test_card_foreign_task.py` → passed
+- O2: `pytest tests/test_card_foreign_task.py` → passed
+- O3: `pytest tests/test_card_foreign_task.py` → passed
+- O4: `pytest tests/test_card_foreign_task.py` → passed
+- O5: `pytest tests/test_card_foreign_task.py` → passed
+
 ## Review triage
 
 - agy-plan r1: 5 findings

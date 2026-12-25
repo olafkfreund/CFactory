@@ -575,7 +575,26 @@ There is no new "dispatched" column. **`correlation_key` non-NULL is
 "already in the factory"**, so re-promoting a live card returns
 `{"dispatched": false, "ok": true, "reason": "already dispatched"}` and does
 nothing else. You cannot double-build a card by clicking twice, by racing REST
-against MCP, or by a retry.
+against MCP, or by a retry once the answer is recorded.
+
+A stage send is claimed on the card before the factory is called, for the
+`plan`, `code`, `test` and `run` actions too. While the answer is out, the stage
+reads `queued` and a second press, from the board, REST, MCP or another replica,
+is refused with `stage_already_running` and sends nothing. One exception: the
+recovery of a `409` on `test` can take longer than the 15 s claim, and a press
+after that can send twice.
+
+If CFactory dies before the answer is recorded, the claim lapses after 15 s and
+pressing again sends the same attempt. For a single `plan`, `code` or `test`
+press, no completion event sends it for you, and the card status follows the
+stages that did answer. A stage that `run` had queued is different: a later
+completion event sends it again once the claim lapses, so look in the factory
+before that. Editing or re-promoting a
+`ready` card does send it again. The factory may already have received the lost
+send, so look there first. If the run is there, do not press. The board has no
+Stop for a `queued` stage: use `cfactory_stop_card_stage` with the stage's
+`repository_id`, `run_id` and `revision` from the card. The card reads `blocked` and does not pick
+up that run's result, so follow or stop the run in the factory.
 
 ### When dispatch fails
 

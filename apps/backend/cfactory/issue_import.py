@@ -55,6 +55,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .access import TENANT_ACCESS, CardAccess
 from .audit import AuditStore
+from .card_intake import _answered
 from .cards import (
     SYSTEM_ACTOR,
     Card,
@@ -214,7 +215,8 @@ def _entered_the_factory(card: Card) -> bool:
     Nor is ``stage_runs`` alone enough: a card adopted from a pre-Phase-7 board
     carries a key and no per-stage record. Either signal means hands off.
     """
-    return card.correlation_key is not None or bool(card.stage_runs)
+    # A first send with no answer is not a dispatch: the issue still moves the card (#713).
+    return card.correlation_key is not None or any(_answered(card.stage_runs or {}).values())
 
 
 def _changes_for(card: Card, issue: IssueData) -> dict[str, Any]:

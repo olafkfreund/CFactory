@@ -1424,7 +1424,7 @@ describe("cards follow the live feed", () => {
     let fail: (e: Error) => void = () => undefined;
     let held = false;
     await open("planning");
-    // The board's read passes its filters; the sidebar's own read passes none.
+    // The board's read passes its filters; useDashboard's own read passes none.
     api.fetchCards.mockImplementation((filters?: unknown) => {
       if (!filters || held) return Promise.resolve([finished("alpha-task")]);
       held = true;
@@ -1477,6 +1477,7 @@ describe("cards follow the live feed", () => {
     api.fetchCards.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
     await send(event);
     await settle();
+    expect(api.fetchCards).toHaveBeenCalledTimes(1); // in flight now
     await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
     await act(async () => {
       answer([]);

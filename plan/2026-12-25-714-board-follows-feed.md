@@ -145,7 +145,7 @@ Revert the commit. No data, API or setting changes.
 
 ## Evidence
 
-- 1 red: `npx vitest run src/projectMounted.test.tsx -t "live feed"` with the new tests on dev's code →⎯⎯⎯⎯⎯⎯ Failed 10 ⎯⎯⎯⎯⎯⎯⎯
+- 1 red: `npx vitest run src/projectMounted.test.tsx -t "live feed"` with the new tests on dev's code → 11 failed, 43 skipped
  10 failed | 1 passed | 43 skipped (54)
 - 1: `npm test` in `apps/frontend-web` → 384 passed
 - 1: `npm run typecheck`, `lint`, `format:check`, `build` → pass, 237 lint warnings (ceiling 239)
@@ -162,3 +162,6 @@ Revert the commit. No data, API or setting changes.
 - agy-plan r1 F2 interval test, reads that pass without the change, no test for a stage start => fixed (apps/frontend-web/src/projectMounted.test.tsx); the interval test already takes the 30 000 ms callback and the failure tests already assert that a read was sent
 - agy-plan r1 F3 pending issue states need their own guard => rejected: the code skips them without a tenant and keeps them when their read fails
 - agy-plan r1 F4 the read without arguments is in useDashboard, not the sidebar => fixed (plan/2026-12-25-714-board-follows-feed.md)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 the test of a read in flight when a form opens passes without the change => fixed (apps/frontend-web/src/projectMounted.test.tsx)
+- agy-diff r1 F2 stale comment about the sidebar and the number of red tests => fixed (apps/frontend-web/src/projectMounted.test.tsx); the count under Why is from the trial, the final count is in the evidence

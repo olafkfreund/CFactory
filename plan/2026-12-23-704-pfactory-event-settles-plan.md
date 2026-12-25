@@ -197,3 +197,4 @@ None yet.
 - agy-plan r1 F4 no case for a late event on a stopped plan => fixed (f890c50)
 - agy-plan r1 F5 the settings are not resolved before the tenant check => fixed (f890c50)
 - agy-plan r2: 0 findings
+- agy-diff r1: 0 findings

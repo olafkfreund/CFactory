@@ -54,6 +54,7 @@ export default function App() {
     connectionsLoaded,
     connectionsError,
     defaultRepositoryId,
+    connections,
     setProjectSlug,
     busy,
     live,
@@ -330,6 +331,7 @@ export default function App() {
                     cardsSignal={cardsTick}
                     project={activeProject}
                     defaultRepositoryId={defaultRepositoryId}
+                    connections={connections}
                   />
                 )}
                 {view === "pipeline" && (

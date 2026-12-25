@@ -5,6 +5,7 @@ import type {
   TenantProject,
   WorkItem,
 } from "./api";
+import { issueCardRepository, issueRepositoryUnregistered } from "./cards";
 import { NAV, type View } from "./dashboard";
 
 export type CockpitProject = {
@@ -112,17 +113,52 @@ export function buildCockpitPath(slug: string | null, view: View): string {
   return `${base}${view === "overview" ? "" : `/${view}`}` || "/";
 }
 
+/**
+ * The project id or repository id a card belongs to; undefined when it belongs to
+ * none (#743). An unpinned card with an issue follows the issue's repository. When
+ * no repository holds the issue, a stored project id that is only the default's
+ * the current default's does not count. Any other one is kept: it may belong to a
+ * repository this user cannot see (or be a former default's stamp). A user with
+ * limited access never gets "none".
+ */
+function cardOwner(
+  card: Card,
+  defaultRepoId: number | null | undefined,
+  connections: GitConnections | null | undefined,
+): number | string | null | undefined {
+  const repository =
+    card.repository_id == null ? issueCardRepository(connections, card) : undefined;
+  if (repository) {
+    // The key the server groups projects by; repository_ids can omit an unlinked repository.
+    if (!issueRepositoryUnregistered(connections, card)) {
+      return repository.aifactory_project_id ?? repository.id;
+    }
+    // With a partial list the issue's repository may just be hidden: never say it is missing.
+    if (
+      !connections?.restricted &&
+      (card.project_id == null || card.project_id === repository.aifactory_project_id)
+    ) {
+      return undefined;
+    }
+  }
+  return card.project_id ?? card.repository_id ?? defaultRepoId ?? null;
+}
+
+/** True when the card is on no project's board, only under All projects. */
+export const isStrayCard = (card: Card, connections: GitConnections | null | undefined): boolean =>
+  cardOwner(card, null, connections) === undefined;
+
+const ownedBy = (owner: number | string | null | undefined, project: CockpitProject): boolean =>
+  typeof owner === "string" ? owner === project.id : project.repositoryIds.includes(owner ?? -1);
+
 export function filterCardsForProject(
   cards: Card[],
   project: CockpitProject | null,
   defaultRepoId: number | null | undefined,
+  connections?: GitConnections | null,
 ): Card[] {
   if (!project) return cards;
-  return cards.filter((card) =>
-    card.project_id != null
-      ? card.project_id === project.id
-      : project.repositoryIds.includes(card.repository_id ?? defaultRepoId ?? -1),
-  );
+  return cards.filter((card) => ownedBy(cardOwner(card, defaultRepoId, connections), project));
 }
 
 export function filterWorkItemsForProject(
@@ -131,22 +167,21 @@ export function filterWorkItemsForProject(
   cards: Card[],
   projects: CockpitProject[],
   defaultRepoId: number | null | undefined,
+  connections?: GitConnections | null,
 ): WorkItem[] {
   if (!project) return items;
   const byKey = new Map<string, number | string | null>();
   for (const card of cards) {
     if (!card.correlation_key) continue;
-    const owner = card.project_id ?? card.repository_id ?? defaultRepoId ?? null;
+    const owner = cardOwner(card, defaultRepoId, connections);
+    if (owner === undefined) continue; // belongs to none: the item's own repo decides
     byKey.set(
       card.correlation_key,
       byKey.has(card.correlation_key) && byKey.get(card.correlation_key) !== owner ? null : owner,
     );
   }
   return items.filter((item) => {
-    if (byKey.has(item.correlation_key)) {
-      const owner = byKey.get(item.correlation_key);
-      return typeof owner === "string" ? owner === project.id : project.repositoryIds.includes(owner ?? -1);
-    }
+    if (byKey.has(item.correlation_key)) return ownedBy(byKey.get(item.correlation_key), project);
     const paths = [item.pfactory.repo, item.aifactory.repo, item.tfactory.repo].filter(Boolean);
     const owners = projects.filter((candidate) =>
       paths.some((repo) =>

@@ -20,10 +20,12 @@ import { filterCardsForProject, type CockpitProject } from "./projectRoute";
 
 export default function PlanningBoard({
   reloadSignal,
+  cardsSignal,
   project,
   defaultRepositoryId,
 }: {
   reloadSignal: number;
+  cardsSignal?: number;
   project?: CockpitProject | null | undefined;
   defaultRepositoryId?: number | null | undefined;
 }) {
@@ -33,7 +35,7 @@ export default function PlanningBoard({
   const {
     cards, loading, error, notice, mutate, runStage, stopStage, importing, importIssues, syncState,
     pendingIssues, confirmPendingIssue,
-  } = useCards(filters, reloadSignal);
+  } = useCards(filters, reloadSignal, cardsSignal);
   const hrefOf = useIssueUrl();
 
   const projectCards = filterCardsForProject(cards, project ?? null, defaultRepositoryId);

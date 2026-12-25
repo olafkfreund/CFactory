@@ -20,6 +20,7 @@ const api = vi.hoisted(() => ({
   fetchPendingIssueStates: vi.fn(),
   confirmIssueState: vi.fn(),
   patchCard: vi.fn(),
+  runCardStage: vi.fn(),
   fetchSettings: vi.fn(),
   fetchGitConnections: vi.fn(),
   fetchGitCapabilities: vi.fn(),
@@ -1343,5 +1344,201 @@ describe("mounted project controls", () => {
     await mount(<div />);
     await mount(<App />);
     expect(host.textContent).toContain("Review me");
+  });
+});
+
+// #714: a stage that finishes reaches the board without Refresh.
+describe("cards follow the live feed", () => {
+  const settle = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+    });
+  const send = async (message: unknown) => {
+    await act(async () => {
+      must(feed)(message);
+      await Promise.resolve();
+    });
+  };
+  const event = { type: "workitem", item: work("alpha-task", "acme/alpha", "success") };
+  const finished = (key: string) => ({ ...card(key, 1), title: `${key} finished` });
+  const open = async (view: string) => {
+    dom.window.history.replaceState({}, "", `/p/alpha/${view}`);
+    await mount(<App />);
+    api.fetchCards.mockClear();
+    api.fetchCards.mockResolvedValue([finished("alpha-task")]);
+  };
+
+  it("refetches once for a burst of workitem messages, with no loading text", async () => {
+    await open("planning");
+    const pendingReads = api.fetchPendingIssueStates.mock.calls.length;
+    for (let i = 0; i < 5; i++) await send(event);
+    expect(host.textContent).not.toContain("Loading");
+    await settle();
+    expect(api.fetchCards).toHaveBeenCalledTimes(1);
+    expect(api.fetchPendingIssueStates.mock.calls.length).toBe(pendingReads + 1);
+    expect(host.textContent).toContain("alpha-task finished");
+  });
+
+  it("re-reads under a steady stream of messages, not only once it stops", async () => {
+    await open("planning");
+    for (let i = 0; i < 5; i++) {
+      await send(event);
+      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 300)));
+    }
+    expect(api.fetchCards).toHaveBeenCalled();
+  });
+
+  // The progress poll settles a card 10 minutes after the work item changed, and
+  // sends no message then.
+  it("re-reads on a slow interval with no message at all", async () => {
+    const interval = vi.spyOn(dom.window, "setInterval");
+    await open("planning");
+    const [run] = must(interval.mock.calls.find((call) => call[1] === 30_000));
+    act(() => {
+      (run as () => void)();
+    });
+    await settle();
+    expect(host.textContent).toContain("alpha-task finished");
+  });
+
+  it("shows no loading text while the feed's read is in flight", async () => {
+    await open("backlog");
+    api.fetchCards.mockReturnValue(new Promise(() => undefined));
+    await send(event);
+    await settle();
+    expect(api.fetchCards).toHaveBeenCalledTimes(1);
+    expect(host.textContent).not.toContain("Loading");
+  });
+
+  it("keeps the cards and says nothing when the feed's read fails", async () => {
+    await open("planning");
+    api.fetchCards.mockRejectedValue(new Error("feed read broke"));
+    await send(event);
+    await settle();
+    expect(api.fetchCards).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("alpha-task");
+    expect(host.textContent).not.toContain("feed read broke");
+  });
+
+  it("does not cancel a slow read the user asked for, and reads again after it", async () => {
+    let fail: (e: Error) => void = () => undefined;
+    let held = false;
+    await open("planning");
+    // The board's read passes its filters; useDashboard's own read passes none.
+    api.fetchCards.mockImplementation((filters?: unknown) => {
+      if (!filters || held) return Promise.resolve([finished("alpha-task")]);
+      held = true;
+      return new Promise((_, reject) => (fail = reject));
+    });
+    const reads = () => api.fetchCards.mock.calls.filter((call) => call.length).length;
+    await click(must(host.querySelector('button[aria-label="Refresh"]')));
+    await send(event);
+    await settle();
+    expect(reads()).toBe(1);
+    await act(async () => {
+      fail(new Error("list failed"));
+      await Promise.resolve();
+    });
+    expect(reads()).toBe(2);
+    expect(host.textContent).toContain("list failed");
+  });
+
+  const moveFirst = async () => {
+    const move = must(host.querySelector<HTMLSelectElement>(".column select"));
+    await act(async () => {
+      move.value = "in_progress";
+      move.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await Promise.resolve();
+    });
+  };
+
+  it("drops a feed read sent before a move and answered after it", async () => {
+    let answer: (list: Card[]) => void = () => undefined;
+    await open("planning");
+    api.fetchCards.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    await send(event);
+    await settle();
+    const moved = { ...card("alpha-task", 1), status: "in_progress", title: "moved" } as Card;
+    api.patchCard.mockResolvedValue(moved);
+    api.fetchCards.mockResolvedValue([moved]);
+    await moveFirst();
+    await act(async () => {
+      answer([{ ...card("alpha-task", 1), title: "stale" }]);
+      await Promise.resolve();
+    });
+    expect(host.textContent).not.toContain("stale");
+    expect(host.textContent).toContain("moved");
+    expect(api.fetchCards).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops a feed read that was in flight when a form opened", async () => {
+    let answer: (list: Card[]) => void = () => undefined;
+    await open("backlog");
+    api.fetchCards.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    await send(event);
+    await settle();
+    expect(api.fetchCards).toHaveBeenCalledTimes(1); // in flight now
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    await act(async () => {
+      answer([]);
+      await Promise.resolve();
+    });
+    expect(host.querySelector(".card-form")).not.toBeNull();
+  });
+
+  it("holds the update while a card is being edited", async () => {
+    await open("backlog");
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    const form = must(host.querySelector(".card-form"));
+    await send(event);
+    await settle();
+    expect(api.fetchCards).not.toHaveBeenCalled();
+    expect(host.querySelector(".card-form")).toBe(form);
+    await click(must([...form.querySelectorAll("button")].find((b) => b.textContent === "Cancel")));
+    expect(host.textContent).toContain("alpha-task finished");
+  });
+
+  it("keeps a feed update that lands while a stage is being started", async () => {
+    const tiered = { ...card("alpha-task", 1), tier: "low" as const };
+    api.fetchCards.mockResolvedValue([tiered, card("alpha-two", 1)]);
+    let started: (value: unknown) => void = () => undefined;
+    api.runCardStage.mockReturnValue(new Promise((resolve) => (started = resolve)));
+    await open("planning");
+    api.fetchCards.mockResolvedValue([tiered, finished("alpha-two")]);
+    await act(async () => {
+      must(host.querySelector<HTMLElement>('[aria-label="Plan alpha-task"]')).click();
+      await Promise.resolve();
+    });
+    expect(api.runCardStage).toHaveBeenCalledTimes(1);
+    await send(event);
+    await settle();
+    expect(host.textContent).not.toContain("alpha-two finished"); // it waits
+    await act(async () => {
+      started({ stage: { dispatched: true }, card: tiered });
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("alpha-two finished");
+  });
+
+  it("keeps a feed update that lands while a move is being saved", async () => {
+    api.fetchCards.mockResolvedValue([card("alpha-task", 1), card("alpha-two", 1)]);
+    let saved: (value: Card) => void = () => undefined;
+    api.patchCard.mockReturnValue(new Promise<Card>((resolve) => (saved = resolve)));
+    await open("planning");
+    api.fetchCards.mockResolvedValue([card("alpha-task", 1), finished("alpha-two")]);
+    const move = must(host.querySelector<HTMLSelectElement>(".column select"));
+    await act(async () => {
+      move.value = "in_progress";
+      move.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(api.patchCard).toHaveBeenCalledWith("alpha-task", { status: "in_progress" });
+    await send(event);
+    await settle();
+    await act(async () => {
+      saved({ ...card("alpha-task", 1), status: "in_progress" });
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("alpha-two finished");
   });
 });

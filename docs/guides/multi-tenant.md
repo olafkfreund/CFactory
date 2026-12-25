@@ -29,8 +29,39 @@ caller's tenant does not have yet. Sign every producer before turning the flag o
 ## Cards and events with no tenant
 
 Card keys are numbered per tenant, so two tenants can both have `FCT-1`. The
-upstream socket with no org binding and the progress poll carry no tenant. Once
-they have found a card, they read and write it as that card's tenant only.
+progress poll carries no tenant. Once it has found a card, it reads and writes it
+as that card's tenant only.
+
+An upstream socket with no org binding is the `default` tenant's: its events
+reach only that tenant's work items and cards. That is the socket opened with the
+factory's primary key, and one opened with an `..._ORG_TOKENS` entry that names
+no tenant. An event whose correlation key belongs to another tenant's work item
+is dropped, and the backend logs `belongs to another tenant`.
+
+For another tenant to get live updates over a socket, give it an org binding:
+`CFACTORY_PFACTORY_ORG_TOKENS`, `CFACTORY_AIFACTORY_ORG_TOKENS` and
+`CFACTORY_TFACTORY_ORG_TOKENS` take `tenant=key` entries, comma separated, one
+socket each. A key equal to the primary key is ignored, so the primary key cannot
+be bound. Without a binding, that tenant's work items change only through
+`POST /api/events` with its `X-Tenant-Id` and through `POST /api/refresh`.
+
+A binding works only if the primary socket does not hear that tenant's events.
+The upstream decides what a socket hears from its key, so the primary key must be
+one the upstream binds to the `default` tenant's org. A service-wide primary key
+(or one bound to another org, or owned by a user in several orgs) also hears other
+tenants. For a new correlation key, the socket that reads it first owns the work
+item. If that is the primary socket, the item is stored under `default`, the
+tenant's own socket drops every later event for the key, and neither socket
+updates that tenant's cards.
+
+Work items that already exist for a tenant may be owned by `default`, and its
+bound socket drops their events until they are moved. Before or right after
+adding the binding, list the tenant's correlation keys, one per line, and run:
+
+```
+CFACTORY_DATABASE_URL=... PYTHONPATH=apps/backend \
+  python scripts/retenant_work_items.py --tenant <tenant> --keys-file keys.txt
+```
 
 If cards in more than one tenant claim one correlation key, an event settles a
 card only when exactly one of them sent that run. Otherwise no card changes and

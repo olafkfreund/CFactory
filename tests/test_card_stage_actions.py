@@ -500,7 +500,8 @@ async def test_an_upstream_advance_is_audited_for_the_cards_tenant(  # noqa: PLR
     bound,
     tenants_on,  # noqa: ARG001
 ):
-    """#679: the socket may have no tenant; the card it advances always has one."""
+    """#679: the audit row names the card's tenant. A socket with no org binding
+    is the default tenant's (#709)."""
     settings = Settings(intake_project_id="proj-1", multi_tenant=True)
     monkeypatch.setattr(card_intake, "get_settings", lambda: settings)
     monkeypatch.setattr(upstream_ws, "get_cards_store", lambda: cards)
@@ -510,16 +511,16 @@ async def test_an_upstream_advance_is_audited_for_the_cards_tenant(  # noqa: PLR
         "apply_status",
         partial(card_intake.apply_status, transport=upstream.transport()),
     )
-    acme = cards.scoped("acme")
-    card = acme.create(CardCreate(title="t", acceptance_criteria=["AC#1: x"], tier="hard"))
-    card_intake.start_sequence(acme, card, settings=settings, transport=upstream.transport())
+    owner = cards.scoped(bound or "default")
+    card = owner.create(CardCreate(title="t", acceptance_criteria=["AC#1: x"], tier="hard"))
+    card_intake.start_sequence(owner, card, settings=settings, transport=upstream.transport())
     raw = json.dumps(
         {"id": "ev-plan", "correlation_key": "task-7", "task_id": "task-7", "status": "completed"}
     )
 
     await upstream_ws.handle_message(Service.PFACTORY, raw, items, ConnectionManager(), bound)
 
-    assert [e.kind for e in audit.scoped("acme").list()] == ["dispatch_card"]
+    assert [e.kind for e in audit.scoped(owner.tenant).list()] == ["dispatch_card"]
     assert audit.scoped("globex").list() == []
 
 

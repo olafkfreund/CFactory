@@ -41,7 +41,12 @@ def cards(tmp_path):
 
 @pytest.fixture
 def socket(tmp_path, cards, monkeypatch):
-    """Deliver one event on the upstream socket with no org binding (no tenant)."""
+    """Deliver one event through the upstream socket with the stores unscoped.
+
+    ``_configured`` patches ``config.get_settings``, so ``handle_message`` reads
+    multi-tenant as off and ``apply_status`` gets an unscoped store. A
+    real unbound socket is the default tenant's (#709).
+    """
     monkeypatch.setenv("CFACTORY_MULTI_TENANT", "true")
     config.reset_settings()
     items = WorkItemStore(f"sqlite:///{tmp_path / 'items.db'}")

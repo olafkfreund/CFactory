@@ -115,8 +115,25 @@ def test_unbound_upstream_push(multi, items):
     a, b = _sockets(multi)
     raw = json.dumps(_event("kb", "e3", "approved").model_dump(mode="json"))
     asyncio.run(upstream_ws.handle_message(Service.PFACTORY, raw, items, get_manager()))
+    # #709: the socket is the default tenant's, so b's row is not written or pushed.
     assert a.keys("workitem") == ([] if multi else ["kb"])
-    assert b.keys("workitem") == ["kb"]
+    assert b.keys("workitem") == ([] if multi else ["kb"])
+
+
+def test_unbound_push_reaches_the_default_tenant(items, monkeypatch):
+    monkeypatch.setenv("CFACTORY_MULTI_TENANT", "true")
+    config.reset_settings()
+    mine, other = _WS(), _WS()
+
+    async def connect():
+        await get_manager().connect(mine, "default")
+        await get_manager().connect(other, "a")
+
+    asyncio.run(connect())
+    raw = json.dumps(_event("new", "e4", "approved").model_dump(mode="json"))
+    asyncio.run(upstream_ws.handle_message(Service.PFACTORY, raw, items, get_manager()))
+    assert mine.keys("workitem") == ["new"]
+    assert other.keys("workitem") == []
 
 
 def test_poll_loop_progress_push(multi, items, monkeypatch):

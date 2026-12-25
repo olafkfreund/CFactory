@@ -2021,7 +2021,10 @@ class CardStore:
            lives in, so a card imported from a GitLab repo syncs back to GitLab
            and not to whatever the tenant's default happens to be. The default
            wins the tie when two connections hold the same path, which is the
-           only ambiguity possible here and the only answer that is stable;
+           only ambiguity possible here and the only answer that is stable.
+           An exact match beats one that differs in letter case only. Failing
+           both, a repository's ``intake_project`` counts, when one repository
+           (or the default) names it;
         3. the tenant default.
 
         ``None`` only when the tenant has no repositories at all, which the caller
@@ -2036,11 +2039,17 @@ class CardStore:
         wanted = (project or "").strip()
         if wanted:
             # A mixed connection's cards name the WORK-ITEM project in their issue_ref.
-            matches = [
-                repo
-                for repo in self.repositories()
-                if wanted in (repo.project, repo.work_item_project)
+            repos = self.repositories()
+            folded = wanted.casefold()
+            matches = [r for r in repos if wanted in (r.project, r.work_item_project)] or [
+                r
+                for r in repos
+                if folded in (r.project.casefold(), (r.work_item_project or "").casefold())
             ]
+            if not matches:
+                intake = [r for r in repos if folded == (r.intake_project or "").casefold()]
+                # Two repositories may share a tracker; only the default settles that.
+                matches = [r for r in intake if r.is_default or len(intake) == 1]
             chosen = next(
                 (repo for repo in matches if repo.is_default), matches[0] if matches else None
             )

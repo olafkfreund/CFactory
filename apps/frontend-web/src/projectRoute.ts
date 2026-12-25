@@ -116,8 +116,8 @@ export function buildCockpitPath(slug: string | null, view: View): string {
 /**
  * The project id or repository id a card belongs to; undefined when it belongs to
  * none (#743). An unpinned card with an issue follows the issue's repository. When
- * no repository holds the issue, a stored project id that is only the default's
- * the current default's does not count. Any other one is kept: it may belong to a
+ * no repository holds the issue, a stored project id of the current default does
+ * not count. Any other one is kept: it may belong to a
  * repository this user cannot see (or be a former default's stamp). A user with
  * limited access never gets "none".
  */

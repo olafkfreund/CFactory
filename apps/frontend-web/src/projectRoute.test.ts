@@ -382,6 +382,6 @@ describe("cards without a repository (#743)", () => {
         { ...known.connections[0], repositories: [...known.connections[0]!.repositories].reverse() },
       ],
     });
-    expect(onBoard(stored("acme/widgets#1", {}), alpha, twice)).toBe(true);
+    expect(onBoard(stored("acme/widgets#1", { project_id: "beta" }), alpha, twice)).toBe(true);
   });
 });

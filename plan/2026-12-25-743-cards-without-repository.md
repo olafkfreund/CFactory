@@ -222,3 +222,6 @@ Revert the commit. No data change; the only API change is one added response fie
 - agy-plan r1 F2 issueCardRepository does not compare repository.tenant_id with card.tenant_id => rejected: the server resolves the same way. The unscoped single-tenant CardStore reads repositories as tenant 'default' (cards.py repositories()) for every row, so a client filter would differ from the server's rule. A leftover other-tenant row stays listed under All projects
 - agy-plan r1 F3 live-event filter untested; skipping owner===undefined changes no-issue items with no default => fixed (apps/frontend-web/src/projectMounted.test.tsx: notification test, fails without the filter's connections). Second half rejected: cardOwner ends in '?? defaultRepoId ?? null', so a non-stray card never returns undefined and the skip is not taken
 - agy-plan r1 F4 Planning and Pipeline also show the old placement before connections load => fixed (plan/2026-12-25-743-cards-without-repository.md: Limits)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 the test for a path in two repositories passes on the old code => fixed (apps/frontend-web/src/projectRoute.test.ts)
+- agy-diff r1 F2 a phrase is doubled in a comment => fixed (apps/frontend-web/src/projectRoute.ts)

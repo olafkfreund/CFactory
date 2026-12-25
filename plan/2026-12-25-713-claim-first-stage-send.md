@@ -210,6 +210,19 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_card_stage_claim.py tests/test_card_stage_actions.py tests/test_orphaned_dispatch.py tests/test_issue_import.py` on dev → 16 failed, 164 passed
+- 1: `pytest tests/test_card_stage_claim.py tests/test_card_stage_actions.py tests/test_orphaned_dispatch.py tests/test_issue_import.py` → 180 passed
+- 1: `pytest tests` in four parts → 2797 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, fails here on dev too)
+- 2 red: `npx vitest run cardStageSending.test.tsx cardStop.test.tsx cards.test.tsx` on dev → 1 failed, 122 passed
+- 2: `npx vitest run`, `npx tsc --noEmit`, `npm run lint` and `npm run build` in apps/frontend-web → 385 passed, 0 errors
+- 3: docs/guides/planning-board.md
+- 4: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest tests/test_card_stage_claim.py` → passed within the 180
+- O2: `pytest tests/test_card_stage_claim.py` → passed within the 180
+- O3: `pytest tests/test_card_stage_claim.py` → passed within the 180
+- O4: `npx vitest run cardStageSending.test.tsx` → passed within the 385
+- O5: `pytest tests/test_card_stage_claim.py` → passed within the 180
+
 ## Review triage
 
 - agy-plan r1: 4 findings

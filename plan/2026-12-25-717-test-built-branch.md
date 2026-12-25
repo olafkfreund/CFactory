@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 717
 spec: spec/2026-12-25-717-test-built-branch.md
 tiers:

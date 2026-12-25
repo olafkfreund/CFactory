@@ -644,6 +644,32 @@ The MCP twin is `cfactory_card_comments`, under the same parity law as every oth
 board capability: an agent planning from a card reads the discussion the same way
 a human does.
 
+### Adding one
+
+As someone working from the board (or by voice through RFactory), I want to add
+a comment to a card's issue without opening the host.
+
+`POST /api/cards/{card_key}/comments`, or the MCP tool
+`cfactory_add_card_comment`, takes four inputs: `repository_id`, `card_key`,
+`issue_ref` (the card's own) and `body` (1 to 2000 characters, not blank). It
+needs the `write` scope and works on GitHub and GitLab only. The body is posted
+publicly, exactly as given, so mentions notify people. The answer is
+`{"outcome": "posted", "card_key", "issue_ref", "comment_id"}`.
+
+Nothing is sent (422 on REST, `{"error": ...}` over MCP) when the body is bad,
+the card has no linked issue or `issue_ref` is not its own, the card or issue is
+outside `repository_id`, the provider is not GitHub or GitLab, issue sync is not
+configured, the GitHub ref is a pull request or cannot be read, a GitLab body has
+a line starting `/` (a quick action), or the host clearly rejects the comment.
+An unknown card is 404 and an investigation card 409.
+
+The POST is never retried. If the answer is unclear (timeout, 5xx, 408, 409, 429,
+no comment id) REST answers 502 and MCP a JSON-RPC error saying the comment may
+have been posted. Check the issue before trying again: calling twice posts twice.
+
+Each attempted POST is audited as `add_card_comment`, without the body. The card
+shows the comment after the next issue import.
+
 ### `synced_at` is the honesty field
 
 **An empty thread and a failed download are not the same thing, and are never

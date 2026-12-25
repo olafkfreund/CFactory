@@ -59,7 +59,8 @@
       "post"
     ],
     "/api/cards/{card_key}/comments": [
-      "get"
+      "get",
+      "post"
     ],
     "/api/cards/{card_key}/stages/{stage}/runs/{run_id}": [
       "get"

@@ -1111,6 +1111,8 @@ async def _gitlab_issue_pages(
     async with provider._client() as client:
         page = 1
         while len(issues) < limit:
+            if page > max(_ISSUE_RECOVERY_MAX_PAGES, limit // _GITLAB_PAGE_SIZE):
+                raise RuntimeError("too many issue pages; does the host filter them?")
             resp = await client.get(
                 f"/api/v4/projects/{provider._project_id}/issues",
                 params={**params, "per_page": _GITLAB_PAGE_SIZE, "page": page},

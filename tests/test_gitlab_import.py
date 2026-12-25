@@ -253,3 +253,25 @@ def test_no_thread_is_read_when_the_confidential_list_is_too_long(cards, setting
 
     assert (result["comments"]["ok"], result["comments"]["pending"]) == (False, 1)
     assert host.note_reads == []
+
+
+def test_the_confidential_list_stops_when_the_host_does_not_filter_it(cards, settings, monkeypatch):
+    monkeypatch.setattr(settings, "import_comments", True)
+    monkeypatch.setattr(git_providers, "_ISSUE_RECOVERY_MAX_PAGES", 1)
+    host = Host([_issue(n) for n in range(1, 302)])
+    host.ignores_confidential = True
+    pages: list[str] = []
+    answer = host.handler
+
+    def counted(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("confidential") == "true":
+            pages.append(request.url.params["page"])
+        return answer(request)
+
+    monkeypatch.setattr(host, "handler", counted)
+
+    result = _run(cards, settings, monkeypatch, host)
+
+    assert pages == ["1"]
+    assert result["comments"]["ok"] is False
+    assert host.note_reads == []

@@ -11,6 +11,7 @@ import {
   fetchSettings,
   type Card,
   type CardFilters,
+  type CardPatch,
   type CardStatus,
   type CardTier,
   type GitConnections,
@@ -22,6 +23,7 @@ import {
   CARD_TIERS,
   matchesQuery,
   useCards,
+  issueRepositoryUnregistered,
   issueUrlResolver,
 } from "./cards";
 import { CardBanners, CardBody, CardFilterBar } from "./CardParts";
@@ -71,6 +73,23 @@ const criteria = (s: string): string[] =>
     .filter(Boolean);
 
 const nullable = (s: string): string | null => s.trim() || null;
+
+const fieldsOf = (d: Draft) => ({
+  title: d.title.trim(),
+  acceptance_criteria: criteria(d.acceptance),
+  status: d.status,
+  tier: (nullable(d.tier) as CardTier | null) ?? null,
+  assignee: nullable(d.assignee),
+  milestone: nullable(d.milestone),
+  ...(d.priority.trim() ? { priority: Number(d.priority) } : {}),
+});
+
+const changedFields = (before: CardPatch, after: CardPatch): CardPatch =>
+  Object.fromEntries(
+    Object.entries(after).filter(
+      ([key, value]) => JSON.stringify(value) !== JSON.stringify(before[key as keyof CardPatch]),
+    ),
+  );
 
 type CardTarget = { projectId: string; repositoryId: number | null };
 
@@ -142,6 +161,11 @@ export default function BacklogView({
   const defaultRepo = defaultRepositoryId ?? connections?.default_repository_id;
 
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
+  // The form as it was opened: an edit sends only what differs from this (#730).
+  const [opened, setOpened] = useState<{ draft: Draft; repositoryId: number | null }>({
+    draft: EMPTY_DRAFT,
+    repositoryId: null,
+  });
   const [target, setTarget] = useState<CardTarget>({ projectId: "", repositoryId: null });
   const [explicitCreateTarget, setExplicitCreateTarget] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -157,6 +181,7 @@ export default function BacklogView({
     setEditing(card === "create" ? "create" : card.card_key);
     setDraft(card === "create" ? EMPTY_DRAFT : draftOf(card));
     const repoId = (card === "create" ? null : card.repository_id) ?? defaultRepo ?? null;
+    if (card !== "create") setOpened({ draft: draftOf(card), repositoryId: repoId });
     const repoProject = activeProjects.find((candidate) =>
       repoId !== null && candidate.repositoryIds.includes(repoId),
     );
@@ -175,15 +200,7 @@ export default function BacklogView({
       setError("a card needs a title");
       return;
     }
-    const fields = {
-      title: draft.title.trim(),
-      acceptance_criteria: criteria(draft.acceptance),
-      status: draft.status,
-      tier: (nullable(draft.tier) as CardTier | null) ?? null,
-      assignee: nullable(draft.assignee),
-      milestone: nullable(draft.milestone),
-      ...(draft.priority.trim() ? { priority: Number(draft.priority) } : {}),
-    };
+    const fields = fieldsOf(draft);
     setBusy(true);
     try {
       if (editing === "create") {
@@ -197,13 +214,14 @@ export default function BacklogView({
       } else if (editCard) {
         // Edits of an existing card go through the same optimistic path as a
         // board move, so a rejected PATCH rolls the row back.
-        const currentRepo = editCard.repository_id ?? defaultRepo ?? null;
-        await mutate(editCard.card_key, {
-          ...fields,
-          ...(!editCard.issue_ref && target.repositoryId !== currentRepo
+        const patch: CardPatch = {
+          ...changedFields(fieldsOf(opened.draft), fields),
+          ...(!editCard.issue_ref && target.repositoryId !== opened.repositoryId
             ? { repository_id: target.repositoryId }
             : {}),
-        });
+        };
+        // The server refuses an empty PATCH (422).
+        if (Object.keys(patch).length > 0) await mutate(editCard.card_key, patch);
       }
       setEditing(null);
     } catch (e) {
@@ -221,6 +239,15 @@ export default function BacklogView({
       return (
         <p>
           Repository: {repo?.path ?? card.issue_ref.split("#")[0]} · Issue: {card.issue_ref}
+          {issueRepositoryUnregistered(connections, card) && (
+            <strong>
+              {" · "}
+              {card.repository_id == null
+                ? "No registered repository for this issue"
+                : "Not this issue’s repository"}
+              : plan, code and test are refused.
+            </strong>
+          )}
         </p>
       );
     }
@@ -372,7 +399,7 @@ export default function BacklogView({
                   void mutate(card.card_key, patch);
                 }}
                 onStage={(action) => {
-                  void runStage(card.card_key, action);
+                  return runStage(card.card_key, action);
                 }}
                 onStop={(stage, markEnded) => stopStage(card, stage, markEnded)}
                 onEdit={() => {

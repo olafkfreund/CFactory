@@ -135,12 +135,12 @@ export function stopNotice(cardKey: string, stage: CardStage, result: StageStopR
  * The one-line summary an import leaves in the notice banner (RFC-0020 §3.6).
  *
  * Says three things the human cannot see from the board itself: how much came
- * in, whether `CFACTORY_IMPORT_MAX` truncated the run (a board holding the first
- * 1000 of 3000 issues looks complete and is not), and how stale it is — import
+ * in, whether `CFACTORY_IMPORT_MAX` cut the run short (a board holding 1000 of
+ * 3000 issues looks complete and is not), and how stale it is — import
  * is a poll, never live.
  */
 export function importNotice(result: CardImport): string {
-  const truncated = result.truncated ? " (truncated — raise CFACTORY_IMPORT_MAX)" : "";
+  const truncated = result.truncated ? " (more issues are waiting; if this repeats, raise CFACTORY_IMPORT_MAX)" : "";
   return (
     `Imported ${String(result.imported)}, updated ${String(result.updated)}, ` +
     `skipped ${String(result.skipped)} from ${result.project}${truncated}. ` +
@@ -251,6 +251,31 @@ export function issueUrl(
 
 /** The provider and host one repository is reached through. */
 export type IssueHost = { provider: string; baseUrl: string };
+
+/**
+ * True when the card's issue is in none of the paths of the repository the card
+ * resolves to, so the backend refuses its stages (#725). Mirrors that rule.
+ */
+export function issueRepositoryUnregistered(
+  connections: GitConnections | null,
+  card: Card,
+): boolean {
+  const at = card.issue_ref?.lastIndexOf("#") ?? -1;
+  if (!connections || !card.issue_ref || at < 1) return false;
+  const project = card.issue_ref.slice(0, at).trim().toLowerCase();
+  const all = connections.connections.flatMap((connection) => connection.repositories);
+  const names = (paths: (string | null | undefined)[]) =>
+    paths.some((path) => path?.toLowerCase() === project);
+  // Two repositories may share a tracker; then only the default settles it.
+  const intake = all.filter((r) => names([r.intake_project]));
+  const repository =
+    all.find((r) => r.id === card.repository_id) ??
+    all.find((r) => names([r.project, r.work_item_project])) ??
+    (intake.length === 1 ? intake[0] : undefined) ??
+    all.find((r) => r.id === connections.default_repository_id);
+  if (!repository) return false;
+  return !names([repository.project, repository.intake_project, repository.work_item_project]);
+}
 
 /**
  * Turn the tenant's connections into a `card -> issue URL` builder.

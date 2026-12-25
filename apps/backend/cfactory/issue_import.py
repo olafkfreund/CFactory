@@ -55,6 +55,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .access import TENANT_ACCESS, CardAccess
 from .audit import AuditStore
+from .card_intake import _answered
 from .cards import (
     SYSTEM_ACTOR,
     Card,
@@ -66,7 +67,7 @@ from .cards import (
 )
 from .config import Settings, get_settings
 from .error_ref import error_reference
-from .git_config import project_is_addressable
+from .git_config import owns_project, project_is_addressable
 from .git_connections import GitResourceNotFoundError
 from .git_providers import (
     IssueProvider,
@@ -214,7 +215,8 @@ def _entered_the_factory(card: Card) -> bool:
     Nor is ``stage_runs`` alone enough: a card adopted from a pre-Phase-7 board
     carries a key and no per-stage record. Either signal means hands off.
     """
-    return card.correlation_key is not None or bool(card.stage_runs)
+    # A first send with no answer is not a dispatch: the issue still moves the card (#713).
+    return card.correlation_key is not None or any(_answered(card.stage_runs or {}).values())
 
 
 def _changes_for(card: Card, issue: IssueData) -> dict[str, Any]:
@@ -256,13 +258,22 @@ def _filters(settings: Settings, since: datetime | None) -> IssueFilters:
     )
 
 
-def _next_watermark(issues: list[IssueData], previous: datetime | None) -> datetime | None:
-    """The ``since`` for the next pass: newest ``updated_at`` seen, minus the overlap."""
+def _next_watermark(
+    issues: list[IssueData], previous: datetime | None, *, cut: bool, host: str
+) -> datetime | None:
+    """The ``since`` for the next pass: newest ``updated_at`` seen, minus the overlap.
+
+    A run cut at the limit keeps the newest itself (#731): GitHub and GitLab answer oldest
+    update first, so that is where reading stopped. Taking the overlap off could
+    put the mark back where this run started, and the next would repeat it.
+    """
     seen = [issue.updated_at for issue in issues if isinstance(issue.updated_at, datetime)]
     if not seen:
         return previous
     newest = max(stamp.astimezone(UTC) for stamp in seen)
-    return newest - _OVERLAP
+    # Only these two are asked for oldest first, so only they can be read on from.
+    oldest_first = (host or "github").strip().lower() in ("github", "gitlab")
+    return newest if cut and oldest_first else newest - _OVERLAP
 
 
 def _import_one(  # noqa: PLR0911, PLR0913 — early exits distinguish import outcomes
@@ -611,12 +622,18 @@ def import_issues(  # noqa: PLR0912, PLR0913 — every parameter after `store` i
     # covers a host that answers with merge requests anyway.
     issues = [issue for issue in issues if not _is_pull_request(issue)]
 
+    # An unregistered project is read through another repository's connection; its
+    # cards must not be bound to that repository (#725).
+    repository_id = git.repository_id if owns_project(git, target) else None
+    if repository_id is None:
+        project_id = None
+
     tally = {"imported": 0, "updated": 0, "skipped": 0}
     for issue in issues:
         ref = IssueRef(target, issue.number)
         try:
             outcome = _import_one(
-                store, ref, issue, git.repository_id, project_id=project_id, access=access
+                store, ref, issue, repository_id, project_id=project_id, access=access
             )
             if outcome is not None:
                 tally[outcome] += 1
@@ -640,7 +657,9 @@ def import_issues(  # noqa: PLR0912, PLR0913 — every parameter after `store` i
     # cannot say so — it does not move on a repository nobody has touched (#374).
     polled_at = datetime.now(UTC)
     if access.mode == "tenant":
-        watermark = _next_watermark(issues, since)
+        watermark = _next_watermark(
+            issues, since, cut=len(issues) >= filters.limit, host=side.provider
+        )
         if watermark is not None:
             store.set_watermark(target, watermark)
         store.mark_polled(target, polled_at)
@@ -648,7 +667,8 @@ def import_issues(  # noqa: PLR0912, PLR0913 — every parameter after `store` i
         watermark = store.get_watermark(target)
 
     # A truncated import is REPORTED, never silent: a board that quietly holds
-    # the first 1000 of 3000 issues looks complete and is not.
+    # 1000 of 3000 issues looks complete and is not. On GitHub and GitLab the next
+    # pass reads on.
     seen = sum(tally.values()) if access.mode == "grants" else len(issues)
     truncated = seen >= filters.limit
     return _result(

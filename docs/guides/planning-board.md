@@ -151,6 +151,11 @@ Backlog and Planning board share their data hook and optimistic-mutation path
 the same write as the same change made in the other. Both write straight through
 to the card API — there is no local-only board state to lose.
 
+Saving the Backlog edit form sends only the fields you changed since you opened
+it, so a status (or other field) that moved in the meantime is kept. If you and
+something else changed the same field, your save wins. Saving an unchanged form
+sends nothing.
+
 ---
 
 ## The REST surface
@@ -488,6 +493,58 @@ marked one, the old result can no longer be taken.
 
 ---
 
+### A verify that did not pass
+
+TFactory keeps the status `triaged` or `triaged_empty` when a verify fails or
+tests nothing, and says so in `outcome` and `halt_reason`. The cockpit reads
+`outcome`:
+
+| `outcome` | shown status |
+| --------- | ------------ |
+| `success`, or none sent | as sent |
+| `failure`, or a value the cockpit does not know | `verify_failed` |
+| `empty` (nothing was tested, even with a stated skip reason) | `verify_failed_empty` |
+| `human_review` | `verify_failed_attention` |
+
+All three read as failed: the test stage is `failed`, the card is `blocked`, and
+the card is not done. The stage's detail (the tooltip on its chip) carries
+`halt_reason`. This also holds when polling had already marked the stage `done`
+and the event arrives later for the same TFactory task; a done write-back made
+in between is not undone. A report from another TFactory task or project on the
+same key does not move a card whose test is done, also when you started that task
+by hand. When TFactory lists one task id in two projects on one key, the list
+names neither: a polled report then does not move a done test, and the work item
+can show the other project's failed verify until a running status or an event.
+
+To verify again, fix the cause, delete the task in TFactory (its report is lost)
+and press **Test**: TFactory refuses to run a finished task twice. The new run is
+a new verify and costs as much. An `empty` run with a stated skip reason will be
+empty again unless what caused the skip has changed.
+
+Until TFactory first reports on the new run, the work item still holds the old
+failed status. An event of another stage that arrives in that window fails the
+new attempt at once, with the old reason. The attempt stays `failed` even if
+TFactory then passes; only the card status follows the pass.
+
+Polling moves a card only for a test the cockpit started with **Test**. For a
+card verified through the AIFactory to TFactory handoff, a poll updates the work
+item only: if the event is lost, the card stays as it was, often `done`, and
+**Test** may be refused there.
+
+If the event is lost, polling reads TFactory's task list. The list has `outcome`
+but no `halt_reason`, so no reason is shown. It also leaves out the checks only
+the event applies (token ceiling, identity mismatch, dependency review,
+conflicting criteria, a failed verify Job): a run stopped by one of those can
+still poll as passed. The list has no `outcome` for `generated_empty`, so that
+status polls as before. A re-run that polling never saw running and whose event is
+lost leaves the card `done` while its work item still reads as failed.
+
+Cards already `done` before this change stay `done`, and their issues stay
+closed. The work item can change to failed on the next poll, and a later event of
+any stage on that work item then blocks the card. **Test** is refused on such a
+card (its test has already completed). To verify one you doubt, delete the task
+in TFactory and start the test in TFactory.
+
 ## Intake: how a card becomes a build
 
 > **As a human planner**, I want promoting a card to `ready` to *actually start
@@ -523,7 +580,26 @@ There is no new "dispatched" column. **`correlation_key` non-NULL is
 "already in the factory"**, so re-promoting a live card returns
 `{"dispatched": false, "ok": true, "reason": "already dispatched"}` and does
 nothing else. You cannot double-build a card by clicking twice, by racing REST
-against MCP, or by a retry.
+against MCP, or by a retry once the answer is recorded.
+
+A stage send is claimed on the card before the factory is called, for the
+`plan`, `code`, `test` and `run` actions too. While the answer is out, the stage
+reads `queued` and a second press, from the board, REST, MCP or another replica,
+is refused with `stage_already_running` and sends nothing. One exception: the
+recovery of a `409` on `test` can take longer than the 15 s claim, and a press
+after that can send twice.
+
+If CFactory dies before the answer is recorded, the claim lapses after 15 s and
+pressing again sends the same attempt. For a single `plan`, `code` or `test`
+press, no completion event sends it for you, and the card status follows the
+stages that did answer. A stage that `run` had queued is different: a later
+completion event sends it again once the claim lapses, so look in the factory
+before that. Editing or re-promoting a
+`ready` card does send it again. The factory may already have received the lost
+send, so look there first. If the run is there, do not press. The board has no
+Stop for a `queued` stage: use `cfactory_stop_card_stage` with the stage's
+`repository_id`, `run_id` and `revision` from the card. The card reads `blocked` and does not pick
+up that run's result, so follow or stop the run in the factory.
 
 ### When dispatch fails
 
@@ -1464,7 +1540,7 @@ contract an agent actually discovers.
 | `PATCH` or `GET` an unknown card key | 404 | Loud |
 | Send an invalid `status` or `tier` | 422 from validation | Loud |
 | Point a second card at an issue another card already tracks | 409 / `another card already tracks issue ...` — one issue, one card, enforced by a unique index | Loud |
-| Import from a repo with more issues than `CFACTORY_IMPORT_MAX` | `truncated: true` in the result and in the board's import summary | Loud |
+| Import from a repo with more issues than `CFACTORY_IMPORT_MAX` | `truncated: true` in the result; the board's import summary says more issues are waiting, and on GitHub and GitLab the next run reads on (with project grants, only the poll does); on Jira and Azure DevOps raise the limit | Loud |
 | Expect an issue filed a moment ago to be on the board | It appears on the next poll cycle (default 5 min), not instantly — import is **not live** (no webhook receiver) | Documented, and the board's sync line shows how long ago it last read |
 | Edit a mirrored field (title, labels, tier, assignee, milestone) on the board | The next poll overwrites it from the issue — the repository is the record of truth (RFC-0003) | **Silent — and intended.** Edit the issue. See the sync guide's mirrored-field table |
 | Edit `description` on a card whose issue body changed on the host since the last sync | The whole call is refused: `409` with reason `description_conflict` (REST) or `{"error", "reason"}` (MCP); nothing is stored and nothing is sent. The same refusal answers an edit made while the card's issue is still being created on a GitHub target. Reason `description_not_saved` means the host did not accept the write | **Loud.** Sync the card, then retry |

@@ -268,7 +268,7 @@ describe("stopping a running stage from the card", () => {
         <CardStageActions
           card={card("test", { status: "dispatched", run_id })}
           busy={busy}
-          onStage={() => undefined}
+          onStage={async () => {}}
           onStop={() => Promise.resolve()}
         />,
       );

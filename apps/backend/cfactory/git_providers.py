@@ -44,7 +44,7 @@ import re
 from collections.abc import AsyncIterator, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http import HTTPStatus
 from typing import Any, Protocol, TypeVar, runtime_checkable
@@ -114,6 +114,64 @@ _ISSUE_RECOVERY_MAX_PAGES = 50
 _COMMENT_MAX_PAGES = 50
 
 _T = TypeVar("_T")
+
+
+def _stamp(when: datetime) -> str:
+    """A time as the issue list filters take it."""
+    return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _check_new_page(batch: list[Any], previous: list[Any] | None) -> None:
+    """A host that ignores ``page`` would be read for ever, as repeats add nothing."""
+    if batch == previous:
+        raise RuntimeError("the issue list repeats a page")
+
+
+def _past_the_count(item: dict[str, Any], since: str | None, page: int) -> bool:
+    """Later than the second being counted: not kept, the next read gets it in order.
+
+    An issue before it may have slid back unread, and a run cut here would pass it.
+    """
+    when = item.get("updated_at")
+    return bool(page > 1 and since and when and _stamp(datetime.fromisoformat(when)) > since)
+
+
+def _next_page(
+    params: dict[str, Any], key: str, batch: list[dict[str, Any]], page: int, size: int
+) -> int | None:
+    """The next page of an oldest-update-first list, ``None`` when it is read (#731).
+
+    Counting pages is not safe: an issue edited during the read moves to the end,
+    and one issue slides back past the page boundary unread. So move ``params[key]``
+    up to the last time seen, and count pages only through a full page of one
+    second. When that second ends, read from the next one, so that a later issue
+    which slid back is not missed.
+
+    shortcut: within one second pages are still counted, so an edit mid-read can
+    skip one issue of that second (100 or more of them; a ``full`` run gets it),
+    and CFACTORY_IMPORT_MAX or more in one second are read again and again.
+    Cursor paging by (time, number) would be needed, and neither host offers it.
+    """
+    full = len(batch) >= size
+    first = batch[0].get("updated_at") if batch else None
+    last = batch[-1].get("updated_at") if batch else None
+    if not (first and last):
+        return page + 1 if full else None
+    second, stamp = (_stamp(datetime.fromisoformat(when)) for when in (first, last))
+    since = params.get(key, "")
+    if page > 1 and since and second >= since and stamp > since:
+        params[key] = _stamp(datetime.fromisoformat(since) + timedelta(seconds=1))
+        return 1
+    if not full:
+        return None
+    if page == 1:
+        if second < since:  # or the step past a shared second could repeat for ever
+            raise RuntimeError("the issue list ignores the time filter")
+        if stamp > max(since, second):
+            params[key] = stamp
+            return 1
+    params[key] = max(since, second)
+    return page + 1
 
 
 @runtime_checkable
@@ -442,7 +500,13 @@ class HttpGitHubProvider:
         plan.
         """
         filters = filters or IssueFilters()
-        params: dict[str, Any] = {"state": filters.state, "per_page": _GITHUB_PAGE_SIZE}
+        # Oldest update first, so a run cut at ``limit`` can be read on from (#731).
+        params: dict[str, Any] = {
+            "state": filters.state,
+            "sort": "updated",
+            "direction": "asc",
+            "per_page": _GITHUB_PAGE_SIZE,
+        }
         if filters.labels:
             params["labels"] = ",".join(filters.labels)
         if filters.assignee:
@@ -452,12 +516,13 @@ class HttpGitHubProvider:
         if filters.since is not None:
             # GitHub's `since` is "updated at or after", which is precisely the
             # watermark semantics the incremental pass wants.
-            params["since"] = filters.since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            params["since"] = _stamp(filters.since)
 
-        issues: list[IssueData] = []
+        issues: dict[Any, IssueData] = {}  # by number: a re-read one moves to the end
         async with self._client() as client:
-            page = 1
-            while len(issues) < filters.limit:
+            page: int | None = 1
+            previous = None
+            while page and len(issues) < filters.limit:
                 resp = await client.get(
                     f"/repos/{self._repo}/issues", params={**params, "page": page}
                 )
@@ -465,6 +530,9 @@ class HttpGitHubProvider:
                 batch = resp.json()
                 if not isinstance(batch, list) or not batch:
                     break
+                # Only a counted page can repeat: a new time may answer the same issues.
+                _check_new_page(batch, previous if page > 1 else None)
+                previous = batch
                 for item in batch:
                     if (
                         not filters.include_prs
@@ -472,11 +540,13 @@ class HttpGitHubProvider:
                         and "pull_request" in item
                     ):
                         continue
-                    issues.append(self._parse_issue(item))
-                if len(batch) < _GITHUB_PAGE_SIZE:
-                    break
-                page += 1
-        return issues[: filters.limit]
+                    if _past_the_count(item, params.get("since"), page):
+                        continue
+                    issue = self._parse_issue(item)
+                    issues.pop(issue.number, None)
+                    issues[issue.number] = issue
+                page = _next_page(params, "since", batch, page, _GITHUB_PAGE_SIZE)
+        return list(issues.values())[: filters.limit]
 
     async def iter_issues_for_recovery(self) -> AsyncIterator[IssueData]:
         """Yield all states without an import watermark or a silent result cap."""
@@ -1081,13 +1151,14 @@ async def fetch_issues(provider: IssueProvider, filters: IssueFilters) -> list[I
     """
     if not isinstance(provider, GitLabProvider):
         return await provider.fetch_issues(filters)
-    params: dict[str, Any] = {"confidential": "false"}
+    # Oldest update first, so a run cut at ``limit`` can be read on from (#731).
+    params: dict[str, Any] = {"confidential": "false", "order_by": "updated_at", "sort": "asc"}
     if filters.state != "all":
         params["state"] = "opened" if filters.state == "open" else filters.state
     if filters.labels:
         params["labels"] = ",".join(filters.labels)
     if filters.since is not None:
-        params["updated_after"] = filters.since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        params["updated_after"] = _stamp(filters.since)
     return await _gitlab_issue_pages(provider, params, filters.limit)
 
 
@@ -1110,11 +1181,20 @@ async def _gitlab_issue_pages(
 ) -> list[IssueData]:
     # Checked here too: a proxy or host that drops the parameter must not leak (#724).
     confidential = params["confidential"] == "true"
-    issues: list[IssueData] = []
+    # The confidential list asks for no order, so it has no time to move on from
+    # and keeps #724's page count.
+    ordered = "order_by" in params
+    # A read that moves on in time reads some issues twice: up to three requests
+    # for a page of new ones, so the ordered list gets four times the count.
+    cap = max(_ISSUE_RECOVERY_MAX_PAGES, limit // _GITLAB_PAGE_SIZE) * (4 if ordered else 1)
+    issues: dict[Any, IssueData] = {}  # by number: a re-read one moves to the end
     async with provider._client() as client:
-        page = 1
-        while len(issues) < limit:
-            if page > max(_ISSUE_RECOVERY_MAX_PAGES, limit // _GITLAB_PAGE_SIZE):
+        page: int | None = 1
+        previous = None
+        requests = 0
+        while page and len(issues) < limit:
+            requests += 1
+            if requests > cap:
                 raise RuntimeError("too many issue pages; does the host filter them?")
             resp = await client.get(
                 f"/api/v4/projects/{provider._project_id}/issues",
@@ -1122,15 +1202,21 @@ async def _gitlab_issue_pages(
             )
             resp.raise_for_status()
             batch = resp.json()
-            issues += [
-                provider._parse_issue_data(item)
-                for item in batch
-                if bool(item.get("confidential")) is confidential
-            ]
-            if len(batch) < _GITLAB_PAGE_SIZE:
-                break
-            page += 1
-    return issues[:limit]
+            for item in batch:
+                if _past_the_count(item, params.get("updated_after"), page):
+                    continue
+                if bool(item.get("confidential")) is confidential:
+                    issue = provider._parse_issue_data(item)
+                    issues.pop(issue.number, None)
+                    issues[issue.number] = issue
+            if not ordered:
+                page = page + 1 if len(batch) >= _GITLAB_PAGE_SIZE else None
+                continue
+            # Only a counted page can repeat: a new time may answer the same issues.
+            _check_new_page(batch, previous if page > 1 else None)
+            previous = batch
+            page = _next_page(params, "updated_after", batch, page, _GITLAB_PAGE_SIZE)
+    return list(issues.values())[:limit]
 
 
 async def add_issue_comment(provider: IssueProvider, number: IssueRef, body: str) -> int:

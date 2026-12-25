@@ -67,7 +67,7 @@ from .actions import (
 from .adapters.base import AdapterItem
 from .cards import Card, CardStore
 from .config import Settings, get_settings
-from .git_config import clone_url, qualify_repo
+from .git_config import GitTarget, clone_url, owns_project, qualify_repo
 from .models import CompletionEvent, Service, ServiceState, Stage, WorkItem
 from .status_taxonomy import is_done, is_failure_or_stuck, is_terminal
 
@@ -246,6 +246,24 @@ def repo_ref(store: CardStore, settings: Settings, card: Card) -> str | None:
     """
     target = store.git_target_for_card(card, settings)
     return qualify_repo(target.provider, target.project)
+
+
+def _repository_refusal(card: Card, target: GitTarget) -> StageRefusal | None:
+    """Refuse a stage whose repository is not the one the card's issue is in (#725)."""
+    project, _, number = (card.issue_ref or "").rpartition("#")
+    if not number or not project or owns_project(target, project):
+        return None
+    remedy = (
+        f"register {project} in Settings > Git integration"
+        if card.repository_id is None
+        else "if you changed that repository's path, intake project or work-item project, "
+        "set it back; otherwise it stays refused, as a card with an issue cannot be moved"
+    )
+    return StageRefusal(
+        "issue_repository_not_registered",
+        f"{card.card_key} is for {card.issue_ref}, but the card's repository is "
+        f"{target.project}; {remedy}.",
+    )
 
 
 def card_clone_url(store: CardStore, settings: Settings, card: Card) -> str | None:
@@ -626,6 +644,17 @@ def _entry(runs: dict[str, Any], name: str) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _answered(runs: dict[str, Any]) -> dict[str, Any]:
+    """``runs`` as the status mappings read it: a press with no answer counts for
+    nothing, so the attempt before it still stands (#713)."""
+    read = dict(runs)
+    for name, entry in runs.items():
+        if isinstance(entry, dict) and entry.get("status") == QUEUED and entry.get("pressed"):
+            past = [h for h in entry.get("history") or [] if isinstance(h, dict)]
+            read[name] = {**past[0], "history": past[1:]} if past else {}
+    return read
+
+
 def _write_runs(
     store: CardStore,
     card: Card,
@@ -674,11 +703,12 @@ def _write_runs(
                 applied_names.clear()
             return None
         fields = dict(card_fields)
+        read = _answered(runs)
         if fields.get("status") != "blocked" and (
             any(
-                isinstance(run, dict) and run.get("status") in _STOP_STATES for run in runs.values()
+                isinstance(run, dict) and run.get("status") in _STOP_STATES for run in read.values()
             )
-            or _holds_refused(runs)
+            or _holds_refused(read)
         ):
             fields.pop("status", None)
         return runs, fields
@@ -1069,15 +1099,16 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             "status_code": 0,
             "reason": "superseded: the stage is being stopped",
         }
-    claimed = _claim(store, card, stage, advancing=advancing)
+    claimed = _claim(store, card, stage, {"service": action.target_service, **identity}, advancing)
     if isinstance(claimed, dict):
         refused = {**claimed, "target_service": action.target_service}
         return {**refused, "unclaimed": True} if advancing else refused  # read by _advance
     card = claimed
     claimed_at = _entry(_runs(card), stage.value).get("claimed_at")
-    if queued and _send_window_over(claimed_at):
+    if _send_window_over(claimed_at):
         # The claim may lapse while this request runs, and another caller would
-        # send the stage a second time (#673). A later event claims it again.
+        # send the stage a second time (#673). A later event claims a queued attempt
+        # again; a ``pressed`` one waits for a person (#713).
         return {
             "dispatched": False,
             "ok": False,
@@ -1229,6 +1260,16 @@ def dispatch_card(
         }
 
     target = store.git_target_for_card(card, settings)
+    refusal = _repository_refusal(card, target)
+    if refusal is not None:
+        store.update(card.card_key, {"status": "blocked"})
+        return {
+            "dispatched": False,
+            "ok": False,
+            "status_code": 0,
+            "refused": refusal.code,
+            "reason": refusal.message,
+        }
     action = prepare_dispatch(
         card,
         project_id=target.aifactory_project_id,
@@ -1321,7 +1362,7 @@ def dispatch_stage(  # noqa: PLR0913 — independent dispatch inputs
             ),
             stage,
         )
-    refusal = refuse_reason(card, stage, project_id=project_id)
+    refusal = _repository_refusal(card, target) or refuse_reason(card, stage, project_id=project_id)
     if refusal is not None:
         return _refused(refusal, stage)
     action = prepare_stage(
@@ -1349,7 +1390,7 @@ def dispatch_stage(  # noqa: PLR0913 — independent dispatch inputs
     return {**sent, "warnings": [*warnings, *sent.get("warnings", [])]}
 
 
-def start_sequence(  # noqa: PLR0913 — independent dispatch inputs
+def start_sequence(  # noqa: PLR0911, PLR0913 — one return per refusal; dispatch inputs
     store: CardStore,
     card: Card,
     *,
@@ -1405,11 +1446,11 @@ def start_sequence(  # noqa: PLR0913 — independent dispatch inputs
             "sequence": [],
             **({"warnings": ignored} if ignored else {}),
         }
-    repository_id = (
-        store.git_target_for_card(card, settings).repository_id
-        if enforce_project
-        else store.repository_id_for_card(card)
-    )
+    target = store.git_target_for_card(card, settings)
+    unregistered = _repository_refusal(card, target)
+    if unregistered is not None:  # before anything is queued
+        return _refused(unregistered, todo[0])
+    repository_id = target.repository_id if enforce_project else store.repository_id_for_card(card)
     queued = {
         s.value: {
             "service": STAGE_SERVICE[s].value,
@@ -1519,7 +1560,10 @@ def _reserve_stop(  # noqa: PLR0911 — one return per row of the reserve table
     if _sending(entry):
         return "stop_in_progress", None  # its send may be in flight (#673)
     if status == QUEUED:
-        return "stopped", {"status": STOPPED, "detail": "stopped before dispatch"}
+        detail = "stopped before dispatch"
+        if entry.get("pressed"):
+            detail = "stopped; the send got no answer, check the factory for a run"
+        return "stopped", {"status": STOPPED, "detail": detail}
     if status == STOPPING and not _relay_due(entry, now):
         return "stop_in_progress", None
     if status not in (DISPATCHED, STOPPING):
@@ -1826,6 +1870,7 @@ def _confirm_stop(  # noqa: PLR0913 — the two extra values are one mark (#696)
 
 def _fields_after_stop(runs: dict[str, Any], status: str) -> dict[str, Any]:
     """The card status once one stage leaves a stop state as ``done``/``failed``."""
+    runs = _answered(runs)
     if status == FAILED:
         return {"status": "blocked"}
     if status != DONE or any(_entry(runs, s.value).get("status") in _STOP_STATES for s in SEQUENCE):
@@ -1896,6 +1941,7 @@ def _polled_status(runs: dict[str, Any]) -> dict[str, Any]:
     """
     slices: dict[str, ServiceState] = {}
     states: set[Any] = set()
+    runs = _answered(runs)
     for stage in SEQUENCE:
         entry = _entry(runs, stage.value)
         state = entry.get("status")
@@ -1962,6 +2008,31 @@ def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     return bool(earlier) and item.pfactory.task_id in earlier
 
 
+def _late_failure(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
+    """#716: TFactory's failure event about this attempt, after a poll settled it."""
+    return (
+        event is not None
+        and entry.get("status") == DONE
+        and event.task_id in (entry.get("upstream_id"), entry.get("listed_id"))
+        and event.project_id in (None, entry.get("upstream_project"))
+    )
+
+
+def _other_tasks_test(item: WorkItem, entry: dict[str, Any]) -> bool:
+    """#716: the TFactory slice is not about the finished test's task."""
+    reported = item.tfactory.task_id
+    sent = entry.get("upstream_id") or entry.get("listed_id")
+    if entry.get("status") != DONE or not sent or not item.tfactory.status:
+        return False
+    # No project on the slice is not the record's: the list blanks it when two
+    # projects hold the id.
+    return (
+        not reported
+        or reported not in (entry.get("upstream_id"), entry.get("listed_id"))
+        or item.tfactory.extra.get("project_id") != entry.get("upstream_project")
+    )
+
+
 def _foreign_to_finished(item: WorkItem, entry: dict[str, Any]) -> bool:
     """Whether the PFactory slice is not from the session of a finished plan (#715)."""
     if entry.get("status") not in (DONE, FAILED):
@@ -1978,6 +2049,7 @@ def _settle(  # noqa: PLR0913 — independent write options
     *,
     polled: bool = False,
     correlation_key: str | None = None,
+    late_fail: CompletionEvent | None = None,
 ) -> Card:
     """Move every in-flight stage record to its terminal state from the timeline.
 
@@ -2017,10 +2089,14 @@ def _settle(  # noqa: PLR0913 — independent write options
                     detail = f"upstream ended: {status}"
                     update = {"status": STOPPED, "detail": detail, "ended": status}
                     card_fields = {"status": "blocked"}
-            elif entry.get("status") != DISPATCHED:
+            elif entry.get("status") != DISPATCHED and not (
+                stage is Stage.TEST and _late_failure(late_fail, entry)
+            ):
                 continue
             elif is_failure_or_stuck(status):
-                update = {"status": FAILED, "detail": status}
+                extra = getattr(item, STAGE_SERVICE[stage].value).extra
+                reason = extra.get("halt_reason") if extra.get("outcome") else None
+                update = {"status": FAILED, "detail": f"{status}: {reason}" if reason else status}
             elif is_done(status):
                 update = {"status": DONE, "detail": status}
             if update:
@@ -2050,11 +2126,13 @@ def _advance(
     that already threads the work-item timeline, which is why this is called from
     :func:`apply_status` and nowhere else.
     """
-    if any(stage_status(card, s) == DISPATCHED for s in SEQUENCE):
+    runs = _answered(_runs(card))  # a press with no answer is never sent from here (#713)
+    states = {s: _entry(runs, s.value).get("status") for s in SEQUENCE}
+    if DISPATCHED in states.values():
         return card  # a stage is still in flight — nothing to advance yet
-    if any(stage_status(card, s) in _STOP_STATES for s in SEQUENCE):
+    if any(state in _STOP_STATES for state in states.values()):
         return card  # a stopped card waits for a person; nothing dispatches itself
-    if any(stage_status(card, s) == FAILED for s in SEQUENCE):
+    if FAILED in states.values():
         # A failed stage stops the sequence and blocks the card. Remaining stages
         # stay QUEUED so re-running `run` resumes rather than restarting.
         written = store.update_stage_runs(
@@ -2063,7 +2141,7 @@ def _advance(
             correlation_key=card.correlation_key,
         )
         return written or card
-    nxt = next((s for s in SEQUENCE if stage_status(card, s) == QUEUED), None)
+    nxt = next((s for s in SEQUENCE if states[s] == QUEUED), None)
     if nxt is None:
         return card
     result = dispatch_stage(
@@ -2076,13 +2154,16 @@ def _advance(
     return store.get(card.card_key) or card
 
 
-def _claim(store: CardStore, card: Card, stage: Stage, *, advancing: bool) -> Card | dict[str, Any]:
+def _claim(
+    store: CardStore, card: Card, stage: Stage, claim: dict[str, Any], advancing: bool
+) -> Card | dict[str, Any]:
     """Reserve the send of ``stage``, or the result saying why not to send (#673).
 
-    One locked write, taken by every send. A queued attempt must be as ``card`` saw
-    it, and is marked ``claimed_at``; the claim lapses like a stop relay's. The
-    revision stays. An ``advancing`` send also checks the rest of the sequence.
-    Returns the card to send from.
+    One locked write, taken by every send. The entry must be as ``card`` saw it,
+    and is marked ``claimed_at``; the claim lapses like a stop relay's. A queued
+    attempt keeps its revision. Any other send first records ``claim`` as a queued
+    attempt, ``pressed`` so that no event sends it again (#713). An ``advancing``
+    send also checks the rest of the sequence. Returns the card to send from.
     """
     seen = _entry(_runs(card), stage.value)
     queued = seen.get("status") == QUEUED and bool(seen.get("run_id"))
@@ -2100,13 +2181,16 @@ def _claim(store: CardStore, card: Card, stage: Stage, *, advancing: bool) -> Ca
         if _sending(entry):
             refusal = _refused(_being_sent(card, stage), stage)
             return None
-        if not queued:
-            refusal = None
-            return None
         if any(entry.get(k) != seen.get(k) for k in ("status", "run_id", "revision")):
             return None
-        if advancing and _sequence_blocks(runs, stage):
+        if advancing and _sequence_blocks(_answered(runs), stage):
             return None
+        if not queued:
+            first = {**claim, "status": QUEUED, "detail": None, "pressed": True}
+            merged = _merge_run(entry, first)
+            if merged is None:  # a stop relay is in flight
+                return None
+            entry = {**merged, "revision": 0}  # the answer's write makes it 1
         refusal = None
         runs[stage.value] = {**entry, "claimed_at": datetime.now(UTC).isoformat()}
         return runs, {}
@@ -2116,7 +2200,7 @@ def _claim(store: CardStore, card: Card, stage: Stage, *, advancing: bool) -> Ca
     written = store.update_stage_runs(card.card_key, mutate, correlation_key=key)
     if refusal is not None or written is None:
         return refusal or card
-    return written if queued else card
+    return written
 
 
 def _sequence_blocks(runs: dict[str, Any], stage: Stage) -> bool:
@@ -2310,7 +2394,14 @@ def apply_status(  # noqa: PLR0913
     # #684: card keys repeat across tenants. Every read and write below is the card's tenant's.
     cards = cards.scoped(card.tenant_id)
     key = item.correlation_key
-    settled = _settle(cards, card, item, correlation_key=key)
+    late_fail = (
+        event
+        if event is not None
+        and event.service == Service.TFACTORY
+        and event.status.startswith("verify_failed")
+        else None
+    )
+    settled = _settle(cards, card, item, correlation_key=key, late_fail=late_fail)
     if settled.correlation_key != key:
         return None  # re-keyed since it was read: the event is no longer about it (#662)
     if event is not None and event.service is Service.PFACTORY:
@@ -2327,6 +2418,7 @@ def apply_status(  # noqa: PLR0913
     )
 
     def status_for(runs: dict[str, Any]) -> str | None:
+        runs = _answered(runs)
         owed = any(_entry(runs, s.value).get("status") in _PENDING for s in SEQUENCE)
         seen = item
         for stage in SEQUENCE:
@@ -2339,6 +2431,10 @@ def apply_status(  # noqa: PLR0913
                 status = None if ended else "running"
                 slice_ = getattr(seen, name).model_copy(update={"status": status})
                 seen = seen.model_copy(update={name: slice_})
+            elif stage is Stage.TEST and _other_tasks_test(item, entry):
+                # #716: another task on the key does not move a done test.
+                slice_ = seen.tfactory.model_copy(update={"status": _RECORD_SLICE[DONE]})
+                seen = seen.model_copy(update={"tfactory": slice_})
         return card_status_for(seen, remaining=owed, refused=_holds_refused(runs, seen))
 
     status = status_for(_runs(advanced))
@@ -2350,10 +2446,8 @@ def apply_status(  # noqa: PLR0913
         # Checked in the same locked call that writes the status, so a stop that
         # lands while this event is handled is not overwritten with ``done`` (#584).
         nonlocal wrote
-        if any(
-            isinstance(runs.get(s.value), dict) and runs[s.value].get("status") in _STOP_STATES
-            for s in SEQUENCE
-        ):
+        read = _answered(runs)
+        if any(_entry(read, s.value).get("status") in _STOP_STATES for s in SEQUENCE):
             return None
         fresh = status_for(runs)  # the records may have changed since the read above
         if fresh is None:

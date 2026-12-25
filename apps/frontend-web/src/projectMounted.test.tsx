@@ -155,6 +155,14 @@ const mount = async (node: React.ReactNode) => {
     await Promise.resolve();
   });
 };
+const choose = async (selector: string, value: string) => {
+  const select = must(host.querySelector<HTMLSelectElement>(selector));
+  await act(async () => {
+    select.value = value;
+    select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    await Promise.resolve();
+  });
+};
 const click = async (node: Element) => {
   await act(async () => {
     node.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
@@ -1097,6 +1105,24 @@ describe("mounted project controls", () => {
     expect(api.patchCard).toHaveBeenCalledWith("alpha-task", expect.objectContaining({ repository_id: 2 }));
   });
 
+  it.each([
+    [1, "Not this issue’s repository"],
+    [null, "No registered repository for this issue"],
+  ])("says when a card's issue is not in its repository (bound to %s)", async (bound, warning) => {
+    api.fetchCards.mockResolvedValue([
+      { ...card("alpha-task", 1), repository_id: bound, issue_ref: "acme/website#7" },
+    ]);
+    await mount(
+      <BacklogView
+        reloadSignal={0}
+        projects={catalogProjects(projects, connections)}
+        defaultRepositoryId={1}
+      />,
+    );
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    expect(host.querySelector(".card-form")?.textContent).toContain(`${warning}: plan, code and test are refused.`);
+  });
+
   it("shows a tracked target as text and omits the target from PATCH", async () => {
     api.fetchCards.mockResolvedValue([{ ...card("alpha-task", 1), issue_ref: "acme/alpha#7" }]);
     await mount(
@@ -1110,10 +1136,58 @@ describe("mounted project controls", () => {
     expect(host.querySelector(".card-form")?.textContent).toContain("Repository: acme/alpha");
     expect(host.querySelector(".card-form")?.textContent).toContain("Issue: acme/alpha#7");
     expect(host.querySelectorAll(".card-form select")).toHaveLength(2); // Status and Tier
+    await choose('[aria-label="Tier"]', "low"); // an unchanged form sends no PATCH
     await click(must(host.querySelector('button[type="submit"]')));
     const patch: unknown = api.patchCard.mock.calls[0]?.[1];
     expect(patch).toBeDefined();
     expect(patch).not.toHaveProperty("repository_id");
+  });
+
+  it("saves only what the person changed when the card moved while the form was open", async () => {
+    const view = (reloadSignal: number) => (
+      <BacklogView
+        reloadSignal={reloadSignal}
+        projects={catalogProjects(projects, connections)}
+        defaultRepositoryId={1}
+      />
+    );
+    // Criteria the form normalises: untouched, they must not be resent.
+    const criteria = { acceptance_criteria: ["  first  ", "", "second"] };
+    api.fetchCards.mockResolvedValue([{ ...card("alpha-task", 1), ...criteria }]);
+    await mount(view(0));
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    api.fetchCards.mockResolvedValue([{ ...card("alpha-task", 2), ...criteria, status: "done" }]);
+    await mount(view(1));
+    await choose('[aria-label="Tier"]', "low");
+    await click(must(host.querySelector('button[type="submit"]')));
+    expect(api.patchCard.mock.calls).toEqual([["alpha-task", { tier: "low" }]]);
+  });
+
+  it("does not send the repository when the card gained an issue while the form was open", async () => {
+    const view = (reloadSignal: number) => (
+      <BacklogView
+        reloadSignal={reloadSignal}
+        projects={catalogProjects(projects, connections)}
+        defaultRepositoryId={1}
+      />
+    );
+    api.fetchCards.mockResolvedValue([card("alpha-task", 1)]);
+    await mount(view(0));
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    await choose(".card-form select", "beta");
+    api.fetchCards.mockResolvedValue([{ ...card("alpha-task", 1), issue_ref: "acme/alpha#7" }]);
+    await mount(view(1));
+    await choose('[aria-label="Tier"]', "low");
+    await click(must(host.querySelector('button[type="submit"]')));
+    expect(api.patchCard.mock.calls).toEqual([["alpha-task", { tier: "low" }]]);
+  });
+
+  it("sends nothing when the edit form is saved unchanged", async () => {
+    await mount(<BacklogView reloadSignal={0} />);
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    await click(must(host.querySelector('button[type="submit"]')));
+    expect(api.patchCard).not.toHaveBeenCalled();
+    expect(host.querySelector(".card-form")).toBeNull();
   });
 
   it.each([

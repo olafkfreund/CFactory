@@ -205,7 +205,14 @@ Do not run their stages then, or delete them first.
 
 - 1 red: `pytest tests/test_import_repository.py` on dev → 7 failed, 4 passed
 - 1: `pytest tests/test_import_repository.py` → 11 passed
-- 1: `factory verify run model-cfactory-card-lifecycle` → holds
+- 1: `pytest tests` in four parts → 2757 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, fails here on dev too)
+- 2 red: `npx vitest run src/cards.test.tsx src/projectMounted.test.tsx` on dev → 5 failed, 136 passed
+- 2: `npx vitest run`, `npx tsc --noEmit`, `npm run lint` and `npm run build` in apps/frontend-web → 389 passed, 0 errors
+- 3: docs/guides/github-card-sync.md
+- 4: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest tests/test_import_repository.py` → 11 passed
+- O2: `pytest tests/test_import_repository.py` → 11 passed
+- O3: `npx vitest run src/cards.test.tsx src/projectMounted.test.tsx` → passed within the 389
 
 ## Review triage
 

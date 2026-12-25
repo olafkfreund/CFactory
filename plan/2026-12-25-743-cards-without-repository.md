@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 743
 tiers:
   1: "standard - local board filtering logic with regression tests that fail on the old code"

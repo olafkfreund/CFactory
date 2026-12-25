@@ -68,7 +68,13 @@ from .config import Settings, get_settings
 from .error_ref import error_reference
 from .git_config import project_is_addressable
 from .git_connections import GitResourceNotFoundError
-from .git_providers import IssueProvider, build_provider, run_sync
+from .git_providers import (
+    IssueProvider,
+    build_provider,
+    confidential_issue_numbers,
+    fetch_issues,
+    run_sync,
+)
 from .github_sync import IssueRef, issue_create_markers, issue_description, sync_enabled
 
 logger = logging.getLogger(__name__)
@@ -92,7 +98,7 @@ _OVERLAP = timedelta(seconds=60)
 
 # Keys a provider's raw payload carries when the "issue" is really a pull /
 # merge request. The belt to the protocol's braces.
-_PR_KEYS = ("pull_request", "merge_request", "merge_requests_count")
+_PR_KEYS = ("pull_request", "merge_request")
 
 # THE DIRECTION OF TRUTH, named rather than implied (#374). RFC-0003 makes the
 # repository the record of truth and RFC-0019 §3.5 made that one line of policy;
@@ -382,6 +388,25 @@ def _sync_comments(
         if ref is not None:
             by_number[ref.number] = card
 
+    # An issue made confidential after its import gets no more comments (#724).
+    # If the list cannot be read, no thread is read.
+    try:
+        hidden = run_sync(confidential_issue_numbers(provider))
+    except Exception as exc:  # noqa: BLE001 — same contract as the reads below
+        error_id = error_reference(logger, f"comment read failed for {project}", exc)
+        reason = f"the provider call failed (reference {error_id})"
+        unread = sum(card.comments_synced_at is None for card in by_number.values())
+        return {
+            "ok": False,
+            "cards": 0,
+            "comments": 0,
+            "backfilled": 0,
+            "refreshed": 0,
+            "pending": unread,
+            "reason": reason,
+        }
+    by_number = {n: card for n, card in by_number.items() if n not in hidden}
+
     warm = [n for n, card in by_number.items() if card.comments_synced_at is not None]
     cold = [n for n, card in by_number.items() if card.comments_synced_at is None]
     # Oldest cards first, so a backlog backfills in the order it was imported
@@ -438,6 +463,11 @@ def _sync_comments(
                             updated_at=comment.updated_at,
                         )
                         for comment in comments
+                        # GitLab internal notes are staff-only; a board member
+                        # need not be staff (#724).
+                        if not (
+                            comment.raw_data.get("internal") or comment.raw_data.get("confidential")
+                        )
                     ],
                     synced_at=synced_at,
                     expected=target if access.mode == "grants" else None,
@@ -536,7 +566,7 @@ def import_issues(  # noqa: PLR0912, PLR0913 — every parameter after `store` i
         # ``ok=False, reason`` result rather than escaping a never-raises contract
         # the background poll depends on.
         provider = build_provider(side, target, transport=transport)
-        issues = run_sync(provider.fetch_issues(filters))
+        issues = run_sync(fetch_issues(provider, filters))
     except Exception as exc:  # noqa: BLE001 — the never-raises contract, same as
         # github_sync.sync_card: behind the protocol sits third-party provider
         # code we do not control, and an unlisted exception type must not take

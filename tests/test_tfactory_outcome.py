@@ -61,6 +61,7 @@ def _row(outcome=None, status="triaged", at="2030-01-01T00:00:00+00:00"):
         ("triaged", "failure", "verify_failed"),
         ("triaged", "something_new", "verify_failed"),
         ("triaged", 7, "verify_failed"),
+        ("triaged", "", "verify_failed"),
         ("triaged", "human_review", "verify_failed_attention"),
         ("triaged_empty", "empty", "verify_failed_empty"),
         ("generated_empty", "failure", "verify_failed"),
@@ -78,7 +79,12 @@ def test_the_event_status_follows_the_outcome(status, outcome, expected):
 
 @pytest.mark.parametrize(
     ("status", "outcome"),
-    [("triaged", "failure"), ("triaged_empty", "empty"), ("triaged", "human_review")],
+    [
+        ("triaged", "failure"),
+        ("triaged_empty", "empty"),
+        ("triaged", "human_review"),
+        ("triaged", ""),
+    ],
 )
 def test_a_failed_verify_blocks_the_card_and_says_why(client, cards, status, outcome):
     key = _testing(client, cards)

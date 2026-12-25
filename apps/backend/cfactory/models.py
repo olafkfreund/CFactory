@@ -330,8 +330,8 @@ class CompletionEvent(BaseModel):
     @field_validator("outcome", mode="before")
     @classmethod
     def _outcome_str_or_unknown(cls, value: Any) -> Any:
-        """A non-string is not success, and never a 422 (#716)."""
-        return value if value is None or isinstance(value, str) else "unknown"
+        """A non-string or an empty string is not success, and never a 422 (#716)."""
+        return value if value is None or (isinstance(value, str) and value) else "unknown"
 
     @field_validator("halt_reason", mode="before")
     @classmethod

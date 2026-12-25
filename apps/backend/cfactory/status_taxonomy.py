@@ -85,6 +85,7 @@ __all__ = [
     "is_running",
     "is_stuck",
     "is_terminal",
+    "verify_status",
 ]
 
 

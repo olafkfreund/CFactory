@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 709
 intent: intent/2026-12-23-709-unbound-socket-default-tenant.md
 ---

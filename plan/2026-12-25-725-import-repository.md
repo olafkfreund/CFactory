@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 725
 tiers:
   1: "standard - local guard on stage dispatch and import binding, with regression tests"

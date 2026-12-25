@@ -223,3 +223,4 @@ Revert the commit. No data or schema change.
 - agy-plan r1 F1 [blocker] foreign session moves a hand-moved failed-plan card via _advance => fixed (apps/backend/cfactory/card_intake.py)
 - agy-plan r1 F2 design table overstates _holds_refused for a refused plan => fixed (plan/2026-12-25-715-foreign-session-finished-plan.md)
 - agy-plan r1 F3 ingested case passes without the fix; no empty-id case for an attempt with no session id => fixed (tests/test_card_pfactory_foreign_session.py)
+- agy-diff r1: 0 findings

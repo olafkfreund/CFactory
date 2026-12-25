@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 724
 spec: spec/2026-12-25-724-gitlab-import-pages.md
 tiers:

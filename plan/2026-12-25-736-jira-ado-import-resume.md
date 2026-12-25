@@ -195,6 +195,10 @@ an ordinary time. After a revert, run `full` for any project that last reported
 
 ## Deviations
 
+- Factory#4064 reached dev after the trial: which Azure DevOps states count as
+  finished now comes from the project, per work item type. `_ado_issues` uses the
+  same lookup (`_finished_states`) and the same clauses, not the fixed 'Closed'.
+
 ## Evidence
 
 ## Review triage

@@ -1228,8 +1228,21 @@ async def _ado_issues(provider: Any, filters: IssueFilters) -> list[IssueData]:
     does not (re-vendor).
     """
     where = [f"[System.TeamProject] = {_wiql_literal(provider._proj)}"]
-    if filters.state != "all":
-        where.append(f"[System.State] {'<>' if filters.state == 'open' else '='} 'Closed'")
+    # Finished states differ per work item type; the vendored reader has the rule (#4064).
+    finished = [
+        (_wiql_literal(kind), ", ".join(map(_wiql_literal, states)))
+        for kind, states in (await provider._finished_states()).items()
+        if states
+    ]
+    if filters.state == "closed":
+        if not finished:
+            return []
+        kinds = (f"([System.WorkItemType] = {k} AND [System.State] IN ({s}))" for k, s in finished)
+        where.append(f"({' OR '.join(kinds)})")
+    elif filters.state == "open":
+        where += [
+            f"([System.WorkItemType] <> {k} OR [System.State] NOT IN ({s}))" for k, s in finished
+        ]
     if filters.since is not None:
         where.append(f"[System.ChangedDate] >= '{_stamp(filters.since)}'")
     query = (

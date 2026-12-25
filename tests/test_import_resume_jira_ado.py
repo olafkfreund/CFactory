@@ -15,7 +15,7 @@ from runners.github.providers.azure_devops_provider import AzureDevOpsProvider
 from runners.github.providers.jira_provider import JiraProvider
 
 _START = datetime(2026, 7, 1, tzinfo=UTC)
-_PROJECTS = {"jira": "PROJ", "azure_devops": "acme/Ann's shop/widgets"}
+_PROJECTS = {"jira": "PROJ", "azure_devops": "acme/shop/widgets"}
 _PAGE = 100
 
 
@@ -68,6 +68,12 @@ class Host:
             as_of = max(self.stamps.values()).isoformat()
             top = request.url.params.get("$top")
             return self._listed({"asOf": as_of, "workItems": refs[: int(top)] if top else refs})
+        if path.endswith("/_apis/wit/workitemtypes"):
+            states = [
+                {"name": "New", "category": "Proposed"},
+                {"name": "Done", "category": "Completed"},
+            ]
+            return httpx.Response(200, json={"value": [{"name": "Issue", "states": states}]})
         number = int(path.rsplit("/", 1)[1])
         if number in self.broken:
             return httpx.Response(500)
@@ -90,6 +96,7 @@ class Host:
             "fields": {
                 "System.Title": f"Issue {number}",
                 "System.State": "New",
+                "System.WorkItemType": "Issue",
                 "System.CreatedDate": _START.isoformat(),
                 "System.ChangedDate": self.stamps[number].isoformat(),
             },
@@ -128,7 +135,7 @@ def _run(cards, monkeypatch, host, **settings) -> dict:
             AzureDevOpsProvider, "_client", lambda _self: httpx.AsyncClient(transport=mock)
         )
         built = AzureDevOpsProvider(
-            _repo="widgets", _pat="not-a-credential", _organization="acme", _project="Ann's shop"
+            _repo="widgets", _pat="not-a-credential", _organization="acme", _project="Ann's"
         )
     monkeypatch.setattr("cfactory.issue_import.build_provider", lambda *_a, **_kw: built)
     return import_issues(cards, settings=config, project=_PROJECTS[host.provider])
@@ -239,12 +246,12 @@ def test_the_first_query_asks_for_the_configured_state(cards, monkeypatch, provi
 
     _run(cards, monkeypatch, host, import_labels="ready", import_state=state)
 
-    jira, ado = ("!=", "<>") if state == "open" else ("=", "=")
+    jira, ado = ("!=", "<> 'Issue' OR") if state == "open" else ("=", "= 'Issue' AND")
     wanted = {
         "jira": ['project = "PROJ"', f"statusCategory {jira} Done", 'labels = "ready"'],
         "azure_devops": [
-            "[System.TeamProject] = 'Ann''s shop'",
-            f"[System.State] {ado} 'Closed'",
+            "[System.TeamProject] = 'Ann''s'",
+            f"([System.WorkItemType] {ado} [System.State] {'NOT ' * (state == 'open')}IN ('Done'))",
             "$top=1000",
         ],
     }

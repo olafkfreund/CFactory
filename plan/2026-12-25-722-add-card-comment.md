@@ -257,3 +257,5 @@ is absent. Posted comments stay on their issues.
 | claude-proof r1 | low: the pull-request reason could be swallowed unnoticed | Fixed: the test asserts "pull request" |
 | claude-proof r1 | low: nothing kept the quick-action check GitLab-only | Fixed: GitHub success case with a `/` line |
 | claude-proof r1 | low: nothing kept the tool in `_THREADED_NAMES` | Fixed: one assertion |
+| agy-diff r1 | low: a reply with a boolean `id` counted as posted | Fixed: booleans are refused as unclear; the test failed first |
+| agy-diff r1 | low: the GitLab tests replace `_client`, so its real redirect setting is not exercised | Accepted as is: the plan records this limit, and agy checked by reading that redirects are off |

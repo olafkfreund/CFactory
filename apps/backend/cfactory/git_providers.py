@@ -1089,7 +1089,7 @@ async def add_issue_comment(provider: IssueProvider, number: IssueRef, body: str
         resp.raise_for_status()
         data = resp.json()
     comment_id = data.get("id") if isinstance(data, dict) else None
-    if not isinstance(comment_id, int):
+    if not isinstance(comment_id, int) or isinstance(comment_id, bool):
         raise ValueError("The provider did not return a comment id")
     return comment_id
 

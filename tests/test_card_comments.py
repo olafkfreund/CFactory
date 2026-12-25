@@ -946,6 +946,7 @@ def test_a_clear_host_rejection_is_a_refusal(cards, audit, host):
         httpx.Response(409),
         httpx.Response(429),
         httpx.Response(201, json={}),
+        httpx.Response(201, json={"id": True}),
         httpx.ReadTimeout("slow"),
     ],
 )

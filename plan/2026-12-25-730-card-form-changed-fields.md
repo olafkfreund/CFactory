@@ -130,6 +130,13 @@ back an older status until it is reloaded. Say so in the PR description.
 
 ## Evidence
 
+- 1 red: `vitest run src/projectMounted.test.tsx` on dev → 3 failed, 54 passed
+- 1: `vitest run` → 387 passed
+- 1: `tsc`, `eslint` and `vite build` → no errors
+- 2: docs/guides/planning-board.md
+- O1: `vitest run src/projectMounted.test.tsx` → passed within the 387
+- O2: `vitest run src/projectMounted.test.tsx` → passed within the 387
+
 ## Review triage
 
 - agy-plan r1: 2 findings

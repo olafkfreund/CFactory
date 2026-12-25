@@ -1097,6 +1097,24 @@ describe("mounted project controls", () => {
     expect(api.patchCard).toHaveBeenCalledWith("alpha-task", expect.objectContaining({ repository_id: 2 }));
   });
 
+  it.each([
+    [1, "Not this issue’s repository"],
+    [null, "No registered repository for this issue"],
+  ])("says when a card's issue is not in its repository (bound to %s)", async (bound, warning) => {
+    api.fetchCards.mockResolvedValue([
+      { ...card("alpha-task", 1), repository_id: bound, issue_ref: "acme/website#7" },
+    ]);
+    await mount(
+      <BacklogView
+        reloadSignal={0}
+        projects={catalogProjects(projects, connections)}
+        defaultRepositoryId={1}
+      />,
+    );
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    expect(host.querySelector(".card-form")?.textContent).toContain(`${warning}: plan, code and test are refused.`);
+  });
+
   it("shows a tracked target as text and omits the target from PATCH", async () => {
     api.fetchCards.mockResolvedValue([{ ...card("alpha-task", 1), issue_ref: "acme/alpha#7" }]);
     await mount(

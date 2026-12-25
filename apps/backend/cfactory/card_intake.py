@@ -67,7 +67,7 @@ from .actions import (
 from .adapters.base import AdapterItem
 from .cards import Card, CardStore
 from .config import Settings, get_settings
-from .git_config import clone_url, qualify_repo
+from .git_config import GitTarget, clone_url, owns_project, qualify_repo
 from .models import CompletionEvent, Service, ServiceState, Stage, WorkItem
 from .status_taxonomy import is_done, is_failure_or_stuck, is_terminal
 
@@ -246,6 +246,24 @@ def repo_ref(store: CardStore, settings: Settings, card: Card) -> str | None:
     """
     target = store.git_target_for_card(card, settings)
     return qualify_repo(target.provider, target.project)
+
+
+def _repository_refusal(card: Card, target: GitTarget) -> StageRefusal | None:
+    """Refuse a stage whose repository is not the one the card's issue is in (#725)."""
+    project, _, number = (card.issue_ref or "").rpartition("#")
+    if not number or not project or owns_project(target, project):
+        return None
+    remedy = (
+        f"register {project} in Settings > Git integration"
+        if card.repository_id is None
+        else "if you changed that repository's path, intake project or work-item project, "
+        "set it back; otherwise it stays refused, as a card with an issue cannot be moved"
+    )
+    return StageRefusal(
+        "issue_repository_not_registered",
+        f"{card.card_key} is for {card.issue_ref}, but the card's repository is "
+        f"{target.project}; {remedy}.",
+    )
 
 
 def card_clone_url(store: CardStore, settings: Settings, card: Card) -> str | None:
@@ -1229,6 +1247,16 @@ def dispatch_card(
         }
 
     target = store.git_target_for_card(card, settings)
+    refusal = _repository_refusal(card, target)
+    if refusal is not None:
+        store.update(card.card_key, {"status": "blocked"})
+        return {
+            "dispatched": False,
+            "ok": False,
+            "status_code": 0,
+            "refused": refusal.code,
+            "reason": refusal.message,
+        }
     action = prepare_dispatch(
         card,
         project_id=target.aifactory_project_id,
@@ -1321,7 +1349,7 @@ def dispatch_stage(  # noqa: PLR0913 — independent dispatch inputs
             ),
             stage,
         )
-    refusal = refuse_reason(card, stage, project_id=project_id)
+    refusal = _repository_refusal(card, target) or refuse_reason(card, stage, project_id=project_id)
     if refusal is not None:
         return _refused(refusal, stage)
     action = prepare_stage(
@@ -1349,7 +1377,7 @@ def dispatch_stage(  # noqa: PLR0913 — independent dispatch inputs
     return {**sent, "warnings": [*warnings, *sent.get("warnings", [])]}
 
 
-def start_sequence(  # noqa: PLR0913 — independent dispatch inputs
+def start_sequence(  # noqa: PLR0911, PLR0913 — one return per refusal; dispatch inputs
     store: CardStore,
     card: Card,
     *,
@@ -1405,11 +1433,11 @@ def start_sequence(  # noqa: PLR0913 — independent dispatch inputs
             "sequence": [],
             **({"warnings": ignored} if ignored else {}),
         }
-    repository_id = (
-        store.git_target_for_card(card, settings).repository_id
-        if enforce_project
-        else store.repository_id_for_card(card)
-    )
+    target = store.git_target_for_card(card, settings)
+    unregistered = _repository_refusal(card, target)
+    if unregistered is not None:  # before anything is queued
+        return _refused(unregistered, todo[0])
+    repository_id = target.repository_id if enforce_project else store.repository_id_for_card(card)
     queued = {
         s.value: {
             "service": STAGE_SERVICE[s].value,

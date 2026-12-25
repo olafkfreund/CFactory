@@ -22,6 +22,7 @@ import {
   CARD_TIERS,
   matchesQuery,
   useCards,
+  issueRepositoryUnregistered,
   issueUrlResolver,
 } from "./cards";
 import { CardBanners, CardBody, CardFilterBar } from "./CardParts";
@@ -221,6 +222,15 @@ export default function BacklogView({
       return (
         <p>
           Repository: {repo?.path ?? card.issue_ref.split("#")[0]} · Issue: {card.issue_ref}
+          {issueRepositoryUnregistered(connections, card) && (
+            <strong>
+              {" · "}
+              {card.repository_id == null
+                ? "No registered repository for this issue"
+                : "Not this issue’s repository"}
+              : plan, code and test are refused.
+            </strong>
+          )}
         </p>
       );
     }

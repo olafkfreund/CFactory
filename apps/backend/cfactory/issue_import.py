@@ -258,13 +258,22 @@ def _filters(settings: Settings, since: datetime | None) -> IssueFilters:
     )
 
 
-def _next_watermark(issues: list[IssueData], previous: datetime | None) -> datetime | None:
-    """The ``since`` for the next pass: newest ``updated_at`` seen, minus the overlap."""
+def _next_watermark(
+    issues: list[IssueData], previous: datetime | None, *, cut: bool, host: str
+) -> datetime | None:
+    """The ``since`` for the next pass: newest ``updated_at`` seen, minus the overlap.
+
+    A run cut at the limit keeps the newest itself (#731): GitHub and GitLab answer oldest
+    update first, so that is where reading stopped. Taking the overlap off could
+    put the mark back where this run started, and the next would repeat it.
+    """
     seen = [issue.updated_at for issue in issues if isinstance(issue.updated_at, datetime)]
     if not seen:
         return previous
     newest = max(stamp.astimezone(UTC) for stamp in seen)
-    return newest - _OVERLAP
+    # Only these two are asked for oldest first, so only they can be read on from.
+    oldest_first = (host or "github").strip().lower() in ("github", "gitlab")
+    return newest if cut and oldest_first else newest - _OVERLAP
 
 
 def _import_one(  # noqa: PLR0911, PLR0913 — early exits distinguish import outcomes
@@ -648,7 +657,9 @@ def import_issues(  # noqa: PLR0912, PLR0913 — every parameter after `store` i
     # cannot say so — it does not move on a repository nobody has touched (#374).
     polled_at = datetime.now(UTC)
     if access.mode == "tenant":
-        watermark = _next_watermark(issues, since)
+        watermark = _next_watermark(
+            issues, since, cut=len(issues) >= filters.limit, host=side.provider
+        )
         if watermark is not None:
             store.set_watermark(target, watermark)
         store.mark_polled(target, polled_at)
@@ -656,7 +667,8 @@ def import_issues(  # noqa: PLR0912, PLR0913 — every parameter after `store` i
         watermark = store.get_watermark(target)
 
     # A truncated import is REPORTED, never silent: a board that quietly holds
-    # the first 1000 of 3000 issues looks complete and is not.
+    # 1000 of 3000 issues looks complete and is not. On GitHub and GitLab the next
+    # pass reads on.
     seen = sum(tally.values()) if access.mode == "grants" else len(issues)
     truncated = seen >= filters.limit
     return _result(

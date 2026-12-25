@@ -1540,7 +1540,7 @@ contract an agent actually discovers.
 | `PATCH` or `GET` an unknown card key | 404 | Loud |
 | Send an invalid `status` or `tier` | 422 from validation | Loud |
 | Point a second card at an issue another card already tracks | 409 / `another card already tracks issue ...` — one issue, one card, enforced by a unique index | Loud |
-| Import from a repo with more issues than `CFACTORY_IMPORT_MAX` | `truncated: true` in the result and in the board's import summary | Loud |
+| Import from a repo with more issues than `CFACTORY_IMPORT_MAX` | `truncated: true` in the result; the board's import summary says more issues are waiting, and on GitHub and GitLab the next run reads on (with project grants, only the poll does); on Jira and Azure DevOps raise the limit | Loud |
 | Expect an issue filed a moment ago to be on the board | It appears on the next poll cycle (default 5 min), not instantly — import is **not live** (no webhook receiver) | Documented, and the board's sync line shows how long ago it last read |
 | Edit a mirrored field (title, labels, tier, assignee, milestone) on the board | The next poll overwrites it from the issue — the repository is the record of truth (RFC-0003) | **Silent — and intended.** Edit the issue. See the sync guide's mirrored-field table |
 | Edit `description` on a card whose issue body changed on the host since the last sync | The whole call is refused: `409` with reason `description_conflict` (REST) or `{"error", "reason"}` (MCP); nothing is stored and nothing is sent. The same refusal answers an edit made while the card's issue is still being created on a GitHub target. Reason `description_not_saved` means the host did not accept the write | **Loud.** Sync the card, then retry |

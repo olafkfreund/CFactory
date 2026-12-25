@@ -52,12 +52,15 @@ from .card_intake import (
     start_sequence,
     stop_stage,
 )
+from .card_scope import effective_repository_id
 from .cards import Card, CardCreate, CardList, CardStore, CardUpdate, IssueCreateTarget, IssueState
 from .config import Settings, get_settings
 from .error_ref import error_reference
 from .git_config import GitTarget
 from .git_connections import GitResourceNotFoundError
 from .github_sync import (
+    CommentRefusedError as CommentRefusedError,  # noqa: PLC0414 — explicit re-export
+    CommentUncertainError,
     DescriptionNotSavedError as DescriptionNotSavedError,  # noqa: PLC0414 — explicit re-export
     IssueRef,
     apply_issue_state,
@@ -65,6 +68,7 @@ from .github_sync import (
     issue_sync_on,
     maybe_push_description,
     maybe_sync,
+    post_issue_comment,
     sync_card,
 )
 from .grants import Role
@@ -493,6 +497,91 @@ def card_comments(
         "count": len(comments),
         "synced_at": card.comments_synced_at.isoformat() if card.comments_synced_at else None,
         "comments": [c.model_dump(mode="json") for c in comments],
+    }
+
+
+COMMENT_BODY_MAX = 2000
+
+
+def add_card_comment(  # noqa: PLR0913 — independent authorization and operation inputs
+    store: CardStore,
+    ctx: AuditContext,
+    card_key: str,
+    *,
+    repository_id: int,
+    issue_ref: str,
+    body: str,
+    transport: httpx.BaseTransport | None = None,
+    access: CardAccess = TENANT_ACCESS,
+) -> dict[str, object]:
+    """Post one comment to the card's own linked issue, at most once (#722).
+
+    Raises :class:`CommentRefusedError` when nothing was posted, and a 502
+    ``HTTPException`` when the comment may have been.
+    """
+    if not isinstance(body, str) or not body.strip() or len(body) > COMMENT_BODY_MAX:
+        raise CommentRefusedError(f"body must be 1 to {COMMENT_BODY_MAX} characters, not blank")
+    card = visible_card(store, card_key, access, "member")
+    if card.is_investigation:
+        raise InvestigationCardError(InvestigationCardError.reason)
+    if not card.issue_ref or card.issue_ref != issue_ref:
+        raise CommentRefusedError("issue_ref is not the card's linked issue")
+    if effective_repository_id(store, card) != repository_id:
+        raise CommentRefusedError("The card does not belong to this repository")
+    ref = IssueRef.parse(card.issue_ref)
+    try:
+        scoped = store.scoped(card.tenant_id)  # the card's tenant, not the caller's
+        target = _checked_git(scoped, access).git_target_for_card(
+            card, actor=ctx.actor, audit=ctx.audit
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — nothing was sent; the text stays in the log.
+        error_id = error_reference(logger, f"comment target failed for {card_key}", exc)
+        raise CommentRefusedError(
+            f"The repository could not be resolved (reference {error_id})"
+        ) from None
+    side = target.work_item_side
+    if ref is None or ref.project not in (side.project, side.import_project):
+        raise CommentRefusedError("The issue is outside the repository's projects")
+
+    def audited(status_code: int) -> None:
+        # After the POST: a failing write must not read as "not sent".
+        try:
+            ctx.audit.record(
+                actor=ctx.actor,
+                kind="add_card_comment",
+                correlation_key=card_key,
+                target_service=_SELF,
+                endpoint=f"{ctx.endpoint}/{card_key}",
+                status_code=status_code,
+                ok=status_code == HTTPStatus.CREATED,
+            )
+        except Exception as exc:  # noqa: BLE001
+            error_reference(logger, f"comment audit write failed for {card_key}", exc)
+
+    try:
+        comment_id = post_issue_comment(ref, body, target, transport)
+    except CommentRefusedError as refused:
+        if refused.status_code is not None:
+            audited(refused.status_code)
+        raise
+    except CommentUncertainError as exc:
+        audited(HTTPStatus.BAD_GATEWAY)
+        error_id = error_reference(
+            logger, f"comment outcome unclear for {card_key}", exc.__cause__ or exc
+        )
+        raise HTTPException(
+            HTTPStatus.BAD_GATEWAY,
+            "The comment may have been posted. Check the issue before trying again. "
+            f"(reference {error_id})",
+        ) from None
+    audited(HTTPStatus.CREATED)
+    return {
+        "outcome": "posted",
+        "card_key": card.card_key,
+        "issue_ref": card.issue_ref,
+        "comment_id": comment_id,
     }
 
 

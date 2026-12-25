@@ -172,6 +172,7 @@ appends an entry to the tamper-evident HMAC audit chain** — the same chain
 | `PATCH` | `/api/cards/{card_key}` | write | Partial update — also how you move and reprioritise. **404** if unknown. Runs the intake hook. |
 | `POST` | `/api/cards/import` | write | Import the connected repository's **existing** issues as cards (RFC-0020 section 3.6). Idempotent, incremental (`?full=true` re-reads everything), and imported cards are **never `ready`**. **200** with `ok: false` when the provider is unreachable. See [github-card-sync.md](github-card-sync.md#importing-a-repos-existing-issues-rfc-0020-section-36). |
 | `DELETE` | `/api/cards/{card_key}` | write | Takes the card off the board. **404** if unknown. Returns `{"card_key": ..., "deleted": true}`. A **soft** delete since RFC-0020 section 3.6: every read hides it, the issue on the host is untouched, and the next import does not resurrect it. |
+| `POST` | `/api/cards/{card_key}/comments` | write | Post one comment to the card's linked GitHub or GitLab issue. **422** if refused, **502** if it may have been posted. See [adding a comment](github-card-sync.md#adding-one). |
 
 The tenant git configuration (RFC-0020 section 3.3) lives on the same surface —
 `GET`/`PUT /api/tenants/{tenant}/git-config` and
@@ -258,6 +259,7 @@ would.
 | `cfactory_reprioritise_card` | write | `card_key`, `priority` (both required) | Reordering only. |
 | `cfactory_import_cards` | write | `project`, `full` (both optional) | Import the connected repository's **existing** issues as cards (RFC-0020 section 3.6). Idempotent; imported cards are **never `ready`**; pull requests are never imported; poll-based, not live. |
 | `cfactory_delete_card` | write | `card_key` (required) | Takes the card off the board (a soft delete — the issue on the host is untouched and the next import does not bring it back). |
+| `cfactory_add_card_comment` | write | `repository_id`, `card_key`, `issue_ref`, `body` (all required) | Posts publicly to the card's linked issue, once. Do not call again after an unclear error without checking the issue. |
 
 `update`, `move` and `reprioritise` are three tool names over **one** handler —
 they are the same partial update, differing only in which field the agent-facing
@@ -346,6 +348,26 @@ To stop an attempt from `dispatch_receipt`, pass its `stage`, `run_id` and
 
 A stale revision is refused with `revision_mismatch`. Read the attempt again
 with `cfactory_get_card_stage_run` before retrying with its current revision.
+
+### Which code the test stage verifies
+
+The `test` stage asks TFactory to verify the branch of the card's build (`ref`),
+however the test is started. TFactory reads that branch and pushes nothing to it.
+AIFactory's completion event names no branch, so CFactory derives it from the
+task id AIFactory answered: `aifactory/<spec id>`.
+
+- If no branch can be derived (AIFactory answered no task id, or the card now
+  points at another project or repository than the one it was built in), nothing
+  is sent:
+  the `test` attempt is `failed`, the card `blocked`, and the detail says why.
+  TFactory's default branch is never tested instead.
+- If the branch is not on the remote when TFactory fetches it, TFactory reports
+  that run as not run. A second send is refused while that task exists: delete it
+  in TFactory before testing again.
+- Once the pull request is merged and its branch deleted, the card's test can no
+  longer verify it: start the test in TFactory on the default branch.
+- A card with no completed build cannot be tested from the card
+  (`no_build_to_verify`).
 
 ### Stopping a running stage from the board
 
@@ -442,8 +464,9 @@ same task again:
   description or criteria changed, nothing is recovered and the new attempt is
   `failed`: delete the task in TFactory first. A run sent before this version did
   not record the card's text, so it is re-run without that check.
-- If the card's `code` stage was sent again after the earlier test, nothing is
-  recovered: start the test in TFactory.
+- If the card's `code` stage was sent again after the earlier test, or the
+  earlier test did not ask for this build's branch (any run sent before that was
+  added), nothing is recovered: start the test in TFactory.
 - A re-run that ends `failed` can be run again. If TFactory's answer to the
   re-run is lost, the attempt is `failed` although the run may be going; look in
   TFactory.
@@ -1216,6 +1239,13 @@ on the session the event names (`task_id`) instead.
   key.
 - A session no card holds is looked up by key, as before. It does not settle a
   plan attempt that sent a different session.
+- Once a card's `plan` stage is `done` or `failed`, a session other than that
+  attempt's (an unknown or unnamed one, or an earlier one of the card) still updates the
+  live work item, but no longer changes the card's status. An attempt that
+  recorded no session id ignores only unnamed and earlier sessions. To show a
+  re-run made in PFactory itself, or to correct a card such a session already
+  moved, move the card by hand. A card with no `plan` record (planned outside
+  CFactory) follows its key as before.
 
 With multi-tenancy on, the session is searched in the event's tenant only:
 `X-Tenant-Id` on `/api/events`, or the org binding of the relay socket, else

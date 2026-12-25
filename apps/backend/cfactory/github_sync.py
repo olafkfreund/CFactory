@@ -88,6 +88,7 @@ from .git_config import PROJECT_PATTERN, UNRESOLVED_PROVIDER, GitTarget
 from .git_providers import (
     HttpGitHubProvider,
     IssueProvider,
+    add_issue_comment,
     build_provider,
     run_sync,
     update_issue_body,
@@ -382,6 +383,66 @@ def maybe_push_description(  # noqa: PLR0913 — the same keyword-only seams as 
     return {"written": True, "description": issue_description(saved.body or "")}
 
 
+class CommentRefusedError(Exception):
+    """A comment that was certainly not posted (#722).
+
+    ``message`` is our own text and safe to show; it never quotes the host.
+    ``status_code`` is set only when the host answered the POST with a rejection.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+class CommentUncertainError(Exception):
+    """The POST started and its outcome is unknown: the comment may exist."""
+
+
+def post_issue_comment(
+    ref: IssueRef, body: str, target: GitTarget, transport: httpx.BaseTransport | None
+) -> int:
+    """Post *body* to the issue, at most once, and return the comment id."""
+    kind = target.work_item_side.provider
+    if kind not in ("github", "gitlab"):
+        raise CommentRefusedError(f"Issue comments are not supported for {kind}")
+    if not sync_enabled(target):
+        raise CommentRefusedError("Issue sync is not configured; nothing was posted")
+    if kind == "gitlab" and any(line.lstrip().startswith("/") for line in body.splitlines()):
+        raise CommentRefusedError(
+            "GitLab would run a line starting with / as a quick action; nothing was posted"
+        )
+    try:
+        provider = _provider(ref.project, target, transport)
+        if kind == "github":  # the issues endpoint would comment on a pull request
+            issue = run_sync(provider.fetch_issue(ref.number))
+            if "pull_request" in issue.raw_data:
+                raise CommentRefusedError("The ref is a pull request; nothing was posted")
+    except CommentRefusedError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — host error text never reaches a caller (CWE-209).
+        error_id = error_reference(logger, f"comment check failed for {ref}", exc)
+        raise CommentRefusedError(
+            f"The issue could not be checked; nothing was posted (reference {error_id})"
+        ) from None
+    try:
+        return run_sync(add_issue_comment(provider, ref.number, body))
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if (
+            HTTPStatus.BAD_REQUEST <= status < HTTPStatus.INTERNAL_SERVER_ERROR
+            and status not in _UNCERTAIN_CREATE_STATUSES
+        ):
+            error_id = error_reference(logger, f"comment rejected for {ref}", exc)
+            raise CommentRefusedError(
+                f"The host rejected the comment; nothing was posted (reference {error_id})", status
+            ) from None
+        raise CommentUncertainError from exc
+    except Exception as exc:  # anything after the send started is unclear
+        raise CommentUncertainError from exc
+
+
 def apply_issue_state(
     ref: IssueRef, wanted: IssueState, target: GitTarget, transport: httpx.BaseTransport | None
 ) -> None:
@@ -450,15 +511,17 @@ def _mirror(card: Card, ref: IssueRef, issue: IssueData) -> dict[str, Any]:
     if card.issue_intent[0] is None:
         changes["github_sync_error"] = None
 
-    if issue.title:
-        changes["title"] = issue.title  # Provider wins: the issue's title is the title.
+    # A GitLab issue that is now confidential: its text stays off the board (#724).
+    if not issue.raw_data.get("confidential"):
+        if issue.title:
+            changes["title"] = issue.title  # Provider wins: the issue's title is the title.
 
-    # Provider wins: the issue's body is the card's description (RFC-0020 §3.6
-    # classifies it mirrored, exactly like the title, so no field has two owners).
-    changes["description"] = issue_description(issue.body)
+        # Provider wins: the issue's body is the card's description (RFC-0020 §3.6
+        # classifies it mirrored, exactly like the title, so no field has two owners).
+        changes["description"] = issue_description(issue.body)
 
-    # Provider wins: labels are the issue's.
-    changes["labels"] = [name for name in issue.labels if isinstance(name, str)]
+        # Provider wins: labels are the issue's.
+        changes["labels"] = [name for name in issue.labels if isinstance(name, str)]
 
     if issue.state:
         changes["issue_state"] = issue.state

@@ -83,7 +83,10 @@ __all__ = [
     "EmptyRepository",
     "HttpGitHubProvider",
     "IssueProvider",
+    "add_issue_comment",
     "build_provider",
+    "confidential_issue_numbers",
+    "fetch_issues",
     "provider_token",
     "run_sync",
     "update_issue_body",
@@ -101,6 +104,7 @@ class EmptyRepository(Exception):  # noqa: N818 — a state, not a failure of th
 
 # GitHub's maximum page size for a list endpoint.
 _GITHUB_PAGE_SIZE = 100
+_GITLAB_PAGE_SIZE = 100
 # shortcut: decline recovery beyond 50 pages until the provider offers an exact marker lookup.
 _ISSUE_RECOVERY_MAX_PAGES = 50
 # Pages a comment read will walk before giving up (Factory#375). The cap bounds a
@@ -427,12 +431,11 @@ class HttpGitHubProvider:
     async def fetch_issues(self, filters: IssueFilters | None = None) -> list[IssueData]:
         """List the repo's issues, **paging to completion** up to ``limit``.
 
-        The one provider here that pages. GitHub's list endpoint caps a page at
-        100, so a repo with 300 open issues needs three calls, and taking only
-        the first page would silently import a third of a backlog — the exact
-        "where are my issues?" failure RFC-0020 §3.6 calls the worst outcome this
-        feature has. The canonical providers do NOT page (see
-        :func:`cfactory.issue_import.import_issues` for what that means there).
+        GitHub's list endpoint caps a page at 100, so a repo with 300 open
+        issues needs three calls, and taking only the first page would silently
+        import a third of a backlog — the exact "where are my issues?" failure
+        RFC-0020 §3.6 calls the worst outcome this feature has. GitLab is paged
+        by :func:`fetch_issues` below.
 
         ``/issues`` returns pull requests too — they carry a ``pull_request``
         key — so they are dropped unless explicitly asked for. A PR is not a
@@ -1064,6 +1067,97 @@ async def update_issue_body(
             resp.raise_for_status()
             return provider._parse_issue_data(resp.json())
     raise NotImplementedError(f"{provider.provider_type.value}: issue body update is not supported")
+
+
+async def fetch_issues(provider: IssueProvider, filters: IssueFilters) -> list[IssueData]:
+    """``provider.fetch_issues``, except that GitLab is paged here (CFactory#724).
+
+    shortcut: the vendored GitLabProvider reads one page, ignores ``since`` and
+    filters labels after that page (Factory#4062). Drop this once the hub does
+    all of that and it is re-vendored.
+
+    Confidential issues are left out: the board has no way to keep a card from
+    the tenant's other members.
+    """
+    if not isinstance(provider, GitLabProvider):
+        return await provider.fetch_issues(filters)
+    params: dict[str, Any] = {"confidential": "false"}
+    if filters.state != "all":
+        params["state"] = "opened" if filters.state == "open" else filters.state
+    if filters.labels:
+        params["labels"] = ",".join(filters.labels)
+    if filters.since is not None:
+        params["updated_after"] = filters.since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return await _gitlab_issue_pages(provider, params, filters.limit)
+
+
+async def confidential_issue_numbers(provider: IssueProvider) -> set[str]:
+    """Every GitLab issue that is confidential now, so its thread is not read.
+
+    Raises rather than answer with part of the list: a missed one would be copied.
+    """
+    if not isinstance(provider, GitLabProvider):
+        return set()
+    limit = _ISSUE_RECOVERY_MAX_PAGES * _GITLAB_PAGE_SIZE
+    issues = await _gitlab_issue_pages(provider, {"confidential": "true"}, limit)
+    if len(issues) >= limit:
+        raise RuntimeError("too many confidential issues to list")
+    return {str(issue.number) for issue in issues}
+
+
+async def _gitlab_issue_pages(
+    provider: GitLabProvider, params: dict[str, Any], limit: int
+) -> list[IssueData]:
+    # Checked here too: a proxy or host that drops the parameter must not leak (#724).
+    confidential = params["confidential"] == "true"
+    issues: list[IssueData] = []
+    async with provider._client() as client:
+        page = 1
+        while len(issues) < limit:
+            if page > max(_ISSUE_RECOVERY_MAX_PAGES, limit // _GITLAB_PAGE_SIZE):
+                raise RuntimeError("too many issue pages; does the host filter them?")
+            resp = await client.get(
+                f"/api/v4/projects/{provider._project_id}/issues",
+                params={**params, "per_page": _GITLAB_PAGE_SIZE, "page": page},
+            )
+            resp.raise_for_status()
+            batch = resp.json()
+            issues += [
+                provider._parse_issue_data(item)
+                for item in batch
+                if bool(item.get("confidential")) is confidential
+            ]
+            if len(batch) < _GITLAB_PAGE_SIZE:
+                break
+            page += 1
+    return issues[:limit]
+
+
+async def add_issue_comment(provider: IssueProvider, number: IssueRef, body: str) -> int:
+    """POST one comment to an issue and return its id (#722).
+
+    Never the vendored ``add_comment``: it tries the merge or pull request with
+    the same number first and can post twice.
+    """
+    if isinstance(provider, HttpGitHubProvider):
+        path = f"/repos/{provider.repo}/issues/{as_issue_int(number, 'GitHub')}/comments"
+        client = provider._client()
+    elif isinstance(provider, GitLabProvider):
+        iid = as_issue_int(number, "GitLab")
+        path = f"/api/v4/projects/{provider._project_id}/issues/{iid}/notes"
+        client = provider._client()
+    else:
+        raise NotImplementedError(
+            f"{provider.provider_type.value}: issue comments are not supported"
+        )
+    async with client:
+        resp = await client.post(path, json={"body": body})
+        resp.raise_for_status()
+        data = resp.json()
+    comment_id = data.get("id") if isinstance(data, dict) else None
+    if not isinstance(comment_id, int) or isinstance(comment_id, bool):
+        raise ValueError("The provider did not return a comment id")
+    return comment_id
 
 
 def build_provider(

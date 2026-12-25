@@ -34,12 +34,14 @@ Cause, in `apps/backend/cfactory/card_intake.py`:
 - `status_for`, inside `apply_status` (near line 2274), ignores a slice that
   `_stale` rejects only when the stage is `dispatched`. A `done` or `failed`
   plan reads the foreign slice.
+- `_advance`, which runs before `status_for`, writes `blocked` on every event
+  while a stage is `failed`. So a foreign event also undoes a hand move.
 
 ## Proposed outcome
 
 - **O1.** A session that is not the attempt's own does not change the status of
-  a card whose `plan` stage is `done` or `failed`. The live work item still
-  updates. An event with an empty session id counts as not its own. An attempt
+  a card whose `plan` stage is `done` or `failed`, neither by its own report
+  nor through `_advance`. The live work item still updates. An event with an empty session id counts as not its own. An attempt
   that recorded no session id rejects only empty ids and the card's earlier
   sessions.
 - **O2.** The plan's own session, and a card with no `plan` record, behave as
@@ -47,18 +49,27 @@ Cause, in `apps/backend/cfactory/card_intake.py`:
 
 ## Design
 
-In `status_for` only. For a `plan` stage that is `done` or `failed` and that
-`_stale` rejects, the `pfactory` slice of the card's view gets `status=None`.
-It then has no say in the card status. A `dispatched` stage keeps the `running`
-replacement of #700.
+One rule, `_foreign_to_finished(item, entry)`: the `plan` stage is `done` or
+`failed`, and the slice's session id is empty or `_stale` rejects it. It is
+used in two places in `apply_status`.
+
+- After `_settle`, for a PFactory event: if the event's session is foreign and
+  `_settle` changed no stage record, return. Neither `_advance` nor the status
+  write runs. The check reads the event's session id, not the slice's, because
+  a heartbeat leaves the slice's id standing.
+- In `status_for`: a foreign `pfactory` slice of the card's view gets
+  `status=None`. It then has no say in the card status. This covers later
+  events (the card's own heartbeat, a `code` or `test` event) that still find
+  the foreign session in the work item. A `dispatched` stage keeps the
+  `running` replacement of #700.
 
 `_stale` is not changed. It rejects a session other than the one the attempt
 sent, and, for an attempt with no session id, a session from its history. It
-lets an empty id through when there is no history, so `status_for` rejects an
+lets an empty id through when there is no history, so the new rule rejects an
 empty id on a finished plan itself.
 
-The rule reads the work item's slice, not the event. So a later heartbeat of
-the card's own session does not pick the foreign status up.
+In `status_for` the rule reads the work item's slice, not the event. So a later
+heartbeat of the card's own session does not pick the foreign status up.
 
 The slice gets no status rather than the record's (`_RECORD_SLICE`). The record
 status would repair a card already moved by this bug, but it would also undo a
@@ -75,7 +86,7 @@ What already protects the other paths:
 | `plan` stopping or stopped | `mutate` writes no status (#584) |
 | Poll (`settle_polled`) | touches in-flight stages only; the status comes from the records (`_polled_status`), not the work item |
 | Held session on another key (`_settle_by_session`) | current session only; status from the records |
-| Plan never sent (refused) | `_holds_refused` keeps the card `blocked` |
+| Plan never sent (refused) | `_holds_refused` keeps the card `blocked` for an empty id. An unknown session can still unblock it: #689 reads that report as a send whose answer was lost (see Out of scope) |
 | Plan sent from outside CFactory | no `plan` record, so the rule does not apply |
 
 Not changed (see Out of scope): `code` and `test` events.
@@ -86,22 +97,45 @@ No API, schema, setting or dependency change.
 
 | Outcome | Proven by (tests/test_card_pfactory_foreign_session.py) | When |
 |---|---|---|
-| O1 A foreign session leaves a finished plan's card alone | test_an_unknown_session_leaves_a_done_plan, test_an_unknown_session_does_not_unblock_a_failed_plan, test_a_heartbeat_after_a_foreign_event_keeps_the_status, test_a_hand_move_survives_an_unknown_session, test_an_unknown_session_leaves_a_done_plan_while_code_waits, test_an_earlier_sessions_late_event_leaves_a_done_plan, test_an_event_with_no_session_id_leaves_a_done_plan, test_an_attempt_with_no_session_id_ignores_an_earlier_session | pre-merge |
+| O1 A foreign session leaves a finished plan's card alone | test_an_unknown_session_leaves_a_done_plan, test_an_unknown_session_does_not_unblock_a_failed_plan, test_a_heartbeat_after_a_foreign_event_keeps_the_status, test_a_hand_move_survives_an_unknown_session, test_an_unknown_session_leaves_a_done_plan_while_code_waits, test_an_earlier_sessions_late_event_leaves_a_done_plan, test_an_event_with_no_session_id_leaves_a_done_plan, test_an_attempt_with_no_session_id_ignores_an_earlier_session (also an empty id) | pre-merge |
+| A foreign event that settles another stage still advances the card | test_an_unknown_session_still_settles_and_advances_the_rest | pre-merge |
 | O2 Own session and outside plans as before | test_the_plans_own_later_event_still_shows, test_a_plan_started_outside_cfactory_still_mirrors | pre-merge |
 
 ## Steps
 
-1. Add `tests/test_card_pfactory_foreign_session.py` (12 cases), see it fail,
-   then fix `card_intake.py`. Replace the first `if` in `status_for`'s loop:
+1. Add `tests/test_card_pfactory_foreign_session.py` (16 cases), see it fail,
+   then fix `card_intake.py`. Add above `_settle`:
+
+   ```python
+   def _foreign_to_finished(item: WorkItem, entry: dict[str, Any]) -> bool:
+       """Whether the PFactory slice is not from the session of a finished plan (#715)."""
+       if entry.get("status") not in (DONE, FAILED):
+           return False
+       # An empty id names no session.
+       return not item.pfactory.task_id or _stale(item, Stage.PLAN, entry)
+   ```
+
+   In `apply_status`, between the re-keyed check and `_advance`:
+
+   ```python
+   if event is not None and event.service is Service.PFACTORY:
+       # #715: a foreign session on a finished plan that settled nothing moves nothing,
+       # not even through ``_advance``. The event names the session: a heartbeat
+       # leaves the slice's id standing.
+       sent_by = item.pfactory.model_copy(update={"task_id": event.task_id})
+       view = item.model_copy(update={"pfactory": sent_by})
+       plan = _entry(_runs(settled), Stage.PLAN.value)
+       if _foreign_to_finished(view, plan) and _runs(settled) == _runs(card):
+           return None
+   ```
+
+   Replace the first `if` in `status_for`'s loop:
 
    ```python
    entry = _entry(runs, stage.value)
    # #715: a finished plan is not moved by a session it never sent either.
-   ended = stage is Stage.PLAN and entry.get("status") in (DONE, FAILED)
-   nameless = ended and not item.pfactory.task_id  # an empty id names no session
-   if nameless or (
-       (ended or entry.get("status") == DISPATCHED) and _stale(item, stage, entry)
-   ):
+   ended = stage is Stage.PLAN and _foreign_to_finished(item, entry)
+   if ended or (entry.get("status") == DISPATCHED and _stale(item, stage, entry)):
        # #700: an earlier run's result must not block or finish the card.
        name = STAGE_SERVICE[stage].value
        status = None if ended else "running"
@@ -110,8 +144,9 @@ No API, schema, setting or dependency change.
    ```
 
    - red: `cd apps/backend && python -m pytest ../../tests/test_card_pfactory_foreign_session.py`
-     (trial: 9 failed, 3 passed before the fix; 12 passed after. The empty-id
-     case also fails without the `nameless` line.)
+     (trial: 13 failed, 3 passed before the fix; 16 passed after. The three that
+     pass before are the two O2 tests and the settle test, which guards the
+     "settled nothing" clause: it fails when that clause is removed.)
    - Test traps. PFactory's answer and events use the key `owner/repo#7`. With a
      `pf-<session>` key each session has its own work item and the earlier
      session case passes for the wrong reason. A card with no stage record at
@@ -143,16 +178,20 @@ No API, schema, setting or dependency change.
 From `apps/backend`: `python -m pytest ../../tests/test_card_pfactory_foreign_session.py ../../tests/test_card_pfactory_event.py ../../tests/test_card_stage_actions.py ../../tests/test_card_lifecycle_model.py`,
 then `ruff check` and `ruff format --check` on the changed Python files.
 
-Trial: 58 card, event and ledger test files plus the new one
-gave 1679 passed, 4 failed. Three failures say the model ledger is stale, which
-step 3 clears. `test_run_refuses_cfactory_from_outside_the_snapshot` also fails
-without the fix in the trial copy.
+Trial: the 80 test files that mention cards, completion events or the ledger,
+the new one included, gave 2154 passed, 4 failed. Three failures say the model
+ledger is stale, which step 3 clears.
+`test_run_refuses_cfactory_from_outside_the_snapshot` also fails on `dev`.
+`ruff check` and `ruff format --check` pass.
 
 ## Out of scope
 
 - An attempt that recorded neither `upstream_id` nor `listed_id` (an older
   record, or a PFactory answer without a session id) still follows an unknown
   session. Its own session cannot be told from a foreign one.
+  This includes a refused send: an unknown session still unblocks the card when
+  `_reported_unsent` takes its report for a lost answer (#689). Tried: an empty
+  id leaves such a card `blocked`, an unknown id moves it to `in_progress`.
 - Cards already moved by a foreign session are not repaired. Move them by hand.
   No migration.
 - No test pins `code` and `test` stages as unchanged: it would assert the gap
@@ -170,3 +209,8 @@ Revert the commit. No data or schema change.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 [blocker] foreign session moves a hand-moved failed-plan card via _advance => fixed (apps/backend/cfactory/card_intake.py)
+- agy-plan r1 F2 design table overstates _holds_refused for a refused plan => fixed (plan/2026-12-25-715-foreign-session-finished-plan.md)
+- agy-plan r1 F3 ingested case passes without the fix; no empty-id case for an attempt with no session id => fixed (tests/test_card_pfactory_foreign_session.py)

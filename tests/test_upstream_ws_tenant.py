@@ -39,6 +39,12 @@ def items(tmp_path):
 
 
 @pytest.fixture
+def single(monkeypatch):
+    monkeypatch.delenv("CFACTORY_MULTI_TENANT", raising=False)
+    config.reset_settings()
+
+
+@pytest.fixture
 def multi(monkeypatch):
     monkeypatch.setenv("CFACTORY_MULTI_TENANT", "true")
     config.reset_settings()
@@ -137,6 +143,7 @@ def test_an_unbound_socket_that_reads_a_new_key_first_owns_it(cards, items):
     assert _status(items, "default") == "coding"
 
 
+@pytest.mark.usefixtures("single")
 def test_multi_tenant_off_is_unscoped(cards, items):
     _card(cards, "b")
     _own_item(items, "b")
@@ -145,7 +152,7 @@ def test_multi_tenant_off_is_unscoped(cards, items):
     assert (_code(cards, "b"), _status(items, "b")) == ("done", "done")
 
 
-@pytest.mark.usefixtures("cards")
+@pytest.mark.usefixtures("cards", "single")
 def test_multi_tenant_off_still_raises_an_integrity_error(items, monkeypatch):
     def fail(_event):
         raise IntegrityError("insert", {}, Exception("duplicate"))

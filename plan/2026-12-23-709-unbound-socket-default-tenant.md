@@ -146,3 +146,7 @@ Revert the commit. No data or schema changes.
 - agy-plan r1 F2 no test that a default client still gets its push => fixed (ee07b7c)
 - agy-plan r1 F3 how the multi-off test raises the error is not said => rejected: the test itself shows it, it replaces the store's upsert
 - agy-plan r1 F4 two line numbers are off by one => rejected: the text of each line is named too
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 the guide says too much about the refresh route and leaves out the poll => fixed (docs/guides/multi-tenant.md)
+- agy-diff r1 F2 two tests rely on the environment for multi-tenancy off => fixed (tests/test_upstream_ws_tenant.py)
+- agy-diff r1 F3 a test runs the same case twice => fixed (tests/test_tenant_live.py)

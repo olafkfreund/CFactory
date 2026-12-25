@@ -42,8 +42,10 @@ For another tenant to get live updates over a socket, give it an org binding:
 `CFACTORY_PFACTORY_ORG_TOKENS`, `CFACTORY_AIFACTORY_ORG_TOKENS` and
 `CFACTORY_TFACTORY_ORG_TOKENS` take `tenant=key` entries, comma separated, one
 socket each. A key equal to the primary key is ignored, so the primary key cannot
-be bound. Without a binding, that tenant's work items change only through
-`POST /api/events` with its `X-Tenant-Id` and through `POST /api/refresh`.
+be bound. Without a binding, that tenant's work items change through
+`POST /api/events` with its `X-Tenant-Id`. `POST /api/refresh` and the progress
+poll read the upstreams with the primary key, so they reach that tenant only if
+the primary key can see its tasks.
 
 A binding works only if the primary socket does not hear that tenant's events.
 The upstream decides what a socket hears from its key, so the primary key must be

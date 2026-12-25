@@ -120,20 +120,18 @@ def test_unbound_upstream_push(multi, items):
     assert b.keys("workitem") == ([] if multi else ["kb"])
 
 
-def test_unbound_push_reaches_the_default_tenant(items, monkeypatch):
-    monkeypatch.setenv("CFACTORY_MULTI_TENANT", "true")
-    config.reset_settings()
+def test_unbound_push_reaches_the_default_tenant(multi, items):
     mine, other = _WS(), _WS()
 
     async def connect():
-        await get_manager().connect(mine, "default")
-        await get_manager().connect(other, "a")
+        await get_manager().connect(mine, "default" if multi else None)
+        await get_manager().connect(other, "a" if multi else None)
 
     asyncio.run(connect())
     raw = json.dumps(_event("new", "e4", "approved").model_dump(mode="json"))
     asyncio.run(upstream_ws.handle_message(Service.PFACTORY, raw, items, get_manager()))
     assert mine.keys("workitem") == ["new"]
-    assert other.keys("workitem") == []
+    assert other.keys("workitem") == ([] if multi else ["new"])
 
 
 def test_poll_loop_progress_push(multi, items, monkeypatch):

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 724
 intent: intent/2026-12-25-724-gitlab-import-pages.md
 ---

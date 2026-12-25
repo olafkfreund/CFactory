@@ -1874,6 +1874,11 @@ def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
         return not _reported_since(item, stage, entry)
     if stage is not Stage.PLAN:
         return False
+    # #704: a session this attempt never sent is not about it, whatever key it came on.
+    sent = entry.get("upstream_id") or entry.get("listed_id")
+    reported = getattr(item.pfactory, "task_id", None)
+    if sent and reported:
+        return str(reported) != str(sent)
     history = entry.get("history")
     earlier = {
         _session_id(old)
@@ -2137,6 +2142,47 @@ def _card_for_event(cards: CardStore, key: str, event: CompletionEvent | None) -
     return None
 
 
+def _plan_holders(
+    cards: CardStore, event: CompletionEvent | None, settings: Settings | None
+) -> list[Card]:
+    """The cards of the event's tenant that hold its PFactory session (#704)."""
+    if event is None or event.service is not Service.PFACTORY:
+        return []
+    # The relay socket without an org binding passes an unscoped store: never search
+    # across tenants. It becomes ``default``; a scoped store is unchanged.
+    if (settings or get_settings()).multi_tenant:
+        cards = cards.scoped(cards.tenant)
+    return cards.list_by_plan_session(event.task_id)
+
+
+def _settle_by_session(  # noqa: PLR0913 — apply_status's own collaborators
+    cards: CardStore,
+    card: Card,
+    key: str,
+    event: CompletionEvent,
+    *,
+    settings: Settings | None,
+    transport: httpx.BaseTransport | None,
+    on_dispatch: Callable[[str, dict[str, Any]], None] | None,
+) -> None:
+    """Settle the plan stage of the card that sent the event's session (#704).
+
+    For a card not joined on the event's key (``pf-<session>`` or ``repo#n``).
+    """
+    if event.phase in ("worker", "worker_progress"):
+        return
+    store = cards.scoped(card.tenant_id)
+    state = ServiceState(task_id=event.task_id, status=event.status)
+    view = WorkItem(correlation_key=key).model_copy(update={"pfactory": state})
+    applied: list[str] = []
+    # ``polled``: the view holds one stage, so the status comes from the records.
+    settled = _settle(store, card, view, applied, polled=True)
+    if Stage.PLAN.value not in applied:
+        return
+    _advance(store, settled, settings=settings, transport=transport, on_dispatch=on_dispatch)
+    _write_polled_status(store, settled)
+
+
 def apply_status(  # noqa: PLR0913
     cards: CardStore,
     item: WorkItem,
@@ -2158,7 +2204,24 @@ def apply_status(  # noqa: PLR0913
     share the key (``_card_for_event``); the card is then settled against its own
     scoped view of the item, never the runs of another repository's card.
     """
-    card = _card_for_event(cards, item.correlation_key, event)
+    holders = _plan_holders(cards, event, settings)
+    if event is None or not holders:
+        card = _card_for_event(cards, item.correlation_key, event)
+    else:
+        # #704: the session alone decides, never the key. Two holders: nobody's. A
+        # deleted holder counts, and the store refuses to write it.
+        card = holders[0] if len(holders) == 1 else None
+        if card is not None and card.correlation_key != item.correlation_key:
+            _settle_by_session(
+                cards,
+                card,
+                item.correlation_key,
+                event,
+                settings=settings,
+                transport=transport,
+                on_dispatch=on_dispatch,
+            )
+            card = None  # settled from its own view; the key's item is not its
     if card is None or card.is_investigation:
         return None
     item = card_scope.scoped_item(cards, card, item)[0]  # unscoped: every claimant

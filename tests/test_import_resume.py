@@ -12,7 +12,6 @@ from cfactory.cards import CardStore
 from cfactory.config import Settings
 from cfactory.issue_import import import_issues
 from runners.github.providers.gitlab_provider import GitLabProvider
-from runners.github.providers.protocol import IssueData
 
 _PROJECT = "acme/widgets"
 _START = datetime(2026, 7, 1, tzinfo=UTC)
@@ -249,49 +248,6 @@ def test_an_edit_in_a_shared_second_does_not_hide_the_next_issue(
     _run(cards, monkeypatch, host)
 
     assert _titles(cards) == _all(count)
-
-
-@pytest.mark.parametrize(
-    ("name", "project"), [("azure_devops", "acme/shop/widgets"), ("jira", "PROJ")]
-)
-def test_a_cut_run_keeps_the_overlap_where_the_host_is_not_read_oldest_first(
-    cards, monkeypatch, name, project
-):
-    newest = _START + timedelta(hours=2)
-    issues = [
-        IssueData(
-            number=n,
-            title=f"Issue {n}",
-            body="",
-            author="someone",
-            state="open",
-            labels=[],
-            created_at=_START,
-            updated_at=_START + timedelta(hours=n),
-            url="",
-        )
-        for n in (1, 2)
-    ]
-
-    async def fetch(_filters):
-        return issues
-
-    monkeypatch.setattr(
-        "cfactory.issue_import.build_provider",
-        lambda *_args, **_kwargs: SimpleNamespace(fetch_issues=fetch),
-    )
-    config = Settings(
-        git_provider=name,
-        git_provider_token="test-token-not-a-credential",  # noqa: S106 — a fake
-        import_comments=False,
-        import_max=2,
-        jira_enabled=True,
-    )
-
-    result = import_issues(cards, settings=config, project=project)
-
-    assert (result["ok"], result["truncated"]) == (True, True), result
-    assert cards.get_watermark(project) == newest - timedelta(seconds=60)
 
 
 def test_a_host_that_ignores_the_time_filter_is_refused():

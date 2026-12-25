@@ -465,7 +465,7 @@ def add_card_comment(  # noqa: PLR0913 — FastAPI dependencies
     except InvestigationCardError:
         raise HTTPException(HTTPStatus.CONFLICT, detail={"reason": "investigation_card"}) from None
     except card_ops.CommentRefusedError as exc:
-        raise HTTPException(HTTPStatus.UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise HTTPException(HTTPStatus.UNPROCESSABLE_ENTITY, exc.message) from None
 
 
 @router.post("/api/cards/{card_key}/sync-github")

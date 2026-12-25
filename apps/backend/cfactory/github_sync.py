@@ -386,11 +386,13 @@ def maybe_push_description(  # noqa: PLR0913 — the same keyword-only seams as 
 class CommentRefusedError(Exception):
     """A comment that was certainly not posted (#722).
 
+    ``message`` is our own text and safe to show; it never quotes the host.
     ``status_code`` is set only when the host answered the POST with a rejection.
     """
 
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
+        self.message = message
         self.status_code = status_code
 
 

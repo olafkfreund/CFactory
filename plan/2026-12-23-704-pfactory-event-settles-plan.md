@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 704
 spec: spec/2026-12-23-704-pfactory-event-settles-plan.md
 tiers:
@@ -178,3 +178,11 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 5 findings
+- agy-plan r1 F1 [blocker] an event of a held session can settle another card through the key => fixed (f890c50)
+- agy-plan r1 F2 the guide would contradict itself => fixed (f890c50)
+- agy-plan r1 F3 the outcome table has a row twice => fixed (f890c50)
+- agy-plan r1 F4 no case for a late event on a stopped plan => fixed (f890c50)
+- agy-plan r1 F5 the settings are not resolved before the tenant check => fixed (f890c50)
+- agy-plan r2: 0 findings

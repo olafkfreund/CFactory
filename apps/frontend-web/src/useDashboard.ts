@@ -60,6 +60,7 @@ export interface Dashboard {
   live: boolean;
   error: string | null;
   tick: number;
+  cardsTick: number;
   progress: Record<string, LiveProgress>;
   toasts: ToastEntry[];
   copilotOpen: boolean;
@@ -117,6 +118,7 @@ export function useDashboard(): Dashboard {
   const [live, setLive] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
+  const [cardsTick, setCardsTick] = useState(0);
   const [progress, setProgress] = useState<Record<string, LiveProgress>>({});
   const [toasts, setToasts] = useState<ToastEntry[]>([]);
   const [copilotOpen, setCopilotOpen] = useState(false);
@@ -483,6 +485,19 @@ export function useDashboard(): Dashboard {
   const refetchOnReopen = useRef(onReopen(() => void loadRef.current()));
 
   useEffect(() => {
+    // #714: the feed has no card message, so a `workitem` means "read the cards
+    // again". At most once a second; not a reset-on-message debounce, which a busy
+    // feed would starve.
+    let pending: number | undefined;
+    const cardsChanged = () => {
+      pending ??= window.setTimeout(() => {
+        pending = undefined;
+        setCardsTick((t) => t + 1);
+      }, 1000);
+    };
+    // Some card writes send no message at all (a poll settles a stage 10 minutes
+    // after the work item changed; moves by others, MCP, sync, import).
+    const slow = window.setInterval(cardsChanged, 30_000);
     const ws = openFeed(
       (msg) => {
         if (msg.type === "snapshot") {
@@ -491,6 +506,7 @@ export function useDashboard(): Dashboard {
         } else if (msg.type === "progress")
           setProgress((prev) => ({ ...prev, [msg.item.correlation_key]: msg.item }));
         else {
+          cardsChanged();
           setAllItems((prev) => [
             msg.item,
             ...prev.filter((w) => w.correlation_key !== msg.item.correlation_key),
@@ -522,7 +538,11 @@ export function useDashboard(): Dashboard {
       },
       () => setLive(false),
     );
-    return () => ws.close();
+    return () => {
+      window.clearInterval(slow);
+      window.clearTimeout(pending);
+      ws.close();
+    };
   }, [ingest]);
 
   const onRefresh = useCallback(async () => {
@@ -555,6 +575,7 @@ export function useDashboard(): Dashboard {
     live,
     error,
     tick,
+    cardsTick,
     progress,
     toasts:
       routeState.projectRef === null

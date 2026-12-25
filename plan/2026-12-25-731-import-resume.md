@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 731
 tiers:
   1: "standard - local read and mark logic in two files, with regression tests; the confidential list sends the same requests as #724, pinned by its page-cap tests and by test_the_confidential_list_is_not_reordered"

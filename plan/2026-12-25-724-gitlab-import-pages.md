@@ -200,3 +200,6 @@ None yet.
 - agy-plan r1 F2 confidential checked only by query parameter => fixed (apps/backend/cfactory/git_providers.py)
 - agy-plan r1 F3 comment-sync failure answer lacked keys; 'past 5000' wording => fixed (apps/backend/cfactory/issue_import.py)
 - agy-plan r1 F4 intent lacked '## Proposed outcome' with O1-O4 => fixed (intent/2026-12-25-724-gitlab-import-pages.md)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 the page loop has no cap when a host does not filter => fixed (tests/test_gitlab_import.py)
+- agy-diff r1 F2 two used functions are missing in __all__ => fixed (apps/backend/cfactory/git_providers.py)

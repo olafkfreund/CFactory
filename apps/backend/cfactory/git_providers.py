@@ -84,6 +84,8 @@ __all__ = [
     "HttpGitHubProvider",
     "IssueProvider",
     "build_provider",
+    "confidential_issue_numbers",
+    "fetch_issues",
     "provider_token",
     "run_sync",
     "update_issue_body",

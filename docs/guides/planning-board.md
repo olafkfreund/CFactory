@@ -1159,6 +1159,15 @@ this page becoming a stale promise.
 > works, **so that** the board is the truth rather than a stale copy someone has
 > to maintain alongside the real one.
 
+**An open board re-reads the cards on its own.** The Planning board and the
+Backlog fetch the list again when the live feed carries a `workitem` message
+(at most once a second), and every 30 seconds in any case. The 30 second read
+covers changes that send no message: a result found by the progress poll (which
+runs only with `CFACTORY_LIVE_PROGRESS` on, and settles a card 10 minutes after
+it first lists the result), a move by another person, or an issue import. No
+loading text is shown, and a failed read changes nothing on screen. The Backlog
+waits while a card form is open, and reads the list when it closes.
+
 Once a card carries a `correlation_key`, the **same completion-event stream**
 that threads the work-item timeline also writes the card's status. Every
 completion-event ingress, after updating the work item, looks up the card joined

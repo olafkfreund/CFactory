@@ -84,21 +84,27 @@ function targetForProject(project: CockpitProject | undefined): CardTarget {
 
 export default function BacklogView({
   reloadSignal,
+  cardsSignal = 0,
   project,
   projects: suppliedProjects,
   defaultRepositoryId,
 }: {
   reloadSignal: number;
+  cardsSignal?: number;
   project?: CockpitProject | null | undefined;
   projects?: CockpitProject[];
   defaultRepositoryId?: number | null | undefined;
 }) {
   const [filters, setFilters] = useState<CardFilters>({});
   const [query, setQuery] = useState("");
+  // `create` = the new-card form; a card_key = that card's inline editor.
+  // An open form holds the feed's re-read (#714): with a status filter, the card
+  // being edited could leave the list and take its form with it.
+  const [editing, setEditing] = useState<string | null>(null);
   const {
     cards, loading, error, notice, mutate, runStage, stopStage, reload, setError,
     pendingIssues, confirmPendingIssue,
-  } = useCards(filters, reloadSignal);
+  } = useCards(filters, reloadSignal, cardsSignal, editing !== null);
   const [connections, setConnections] = useState<GitConnections | null>(null);
   const [catalog, setCatalog] = useState<TenantProject[] | null>(null);
   const [targetError, setTargetError] = useState<string | null>(null);
@@ -135,8 +141,6 @@ export default function BacklogView({
   const projects = suppliedProjects ?? loadedProjects ?? (project ? [project] : []);
   const defaultRepo = defaultRepositoryId ?? connections?.default_repository_id;
 
-  // `create` = the new-card form; a card_key = that card's inline editor.
-  const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   const [target, setTarget] = useState<CardTarget>({ projectId: "", repositoryId: null });
   const [explicitCreateTarget, setExplicitCreateTarget] = useState(false);

@@ -84,6 +84,7 @@ Known limits:
 
 - A change with no `workitem` message shows up to about 31 s late.
 - Each open tab reads the card list every 30 s, also when nothing changed.
+- A cancelled read whose request hangs holds feed reads back until it ends.
 - A card that changes column is remounted, so its open details close.
 - Saving a form still sends the status it was opened with, as today.
 
@@ -92,14 +93,15 @@ Known limits:
 | Outcome | Proven by (describe "cards follow the live feed") | When |
 |---|---|---|
 | O1 a finished stage appears by itself | "refetches once for a burst", "re-reads under a steady stream", "re-reads on a slow interval", "shows no loading text" | pre-merge |
-| O2 nothing the user does is lost | "keeps the cards ... read fails", "does not cancel a slow read", "drops a feed read sent before a move", "drops a feed read ... form opened", "holds the update", "keeps a feed update ... move is being saved" | pre-merge |
+| O2 nothing the user does is lost | "keeps the cards ... read fails", "does not cancel a slow read", "drops a feed read sent before a move", "drops a feed read ... form opened", "holds the update", "keeps a feed update ... stage is being started", "keeps a feed update ... move is being saved" | pre-merge |
 
 ## Steps
 
 1. Tests first, then the code. In `apps/frontend-web/src`:
    - `projectMounted.test.tsx`: add `describe("cards follow the live feed")`
-     with the ten tests named above. Several wait 1.1 s of real time for the
-     throttle. The sidebar also calls `fetchCards`, with no argument.
+     with the eleven tests named above. Several wait 1.1 s of real time for the
+     throttle. `load()` in `useDashboard.ts` also calls `fetchCards`, with no
+     argument.
    - `useDashboard.ts`: add state `cardsTick` and put it on `Dashboard`. In the
      feed effect, `cardsChanged()` starts a 1000 ms timer if none is pending,
      and the timer raises `cardsTick`. Call it on every `workitem` message and
@@ -107,6 +109,9 @@ Known limits:
    - `cards.ts`: add the `feedSignal` and `hold` arguments, refs `owed`, `busy`
      and `changes`, and the separate feed effect described above. The loud list
      effect, `mutate` and `runStage` count themselves in `busy` and `changes`.
+     Whatever ends last with `busy` at 0 and `owed` set raises a state counter,
+     which runs the feed effect again. A cancelled loud read counts until its
+     request ends, so it cannot leave `busy` raised.
    - `App.tsx`: pass `cardsSignal={cardsTick}` to `BacklogView` and
      `PlanningBoard`.
    - `PlanningBoard.tsx`: optional `cardsSignal` prop, passed to `useCards`.
@@ -141,3 +146,9 @@ Revert the commit. No data, API or setting changes.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 owed reads may never be drained and a cancelled loud read may leak the counter => fixed (plan/2026-12-25-714-board-follows-feed.md); the code did both already, the plan now says how
+- agy-plan r1 F2 interval test, reads that pass without the change, no test for a stage start => fixed (apps/frontend-web/src/projectMounted.test.tsx); the interval test already takes the 30 000 ms callback and the failure tests already assert that a read was sent
+- agy-plan r1 F3 pending issue states need their own guard => rejected: the code skips them without a tenant and keeps them when their read fails
+- agy-plan r1 F4 the read without arguments is in useDashboard, not the sidebar => fixed (plan/2026-12-25-714-board-follows-feed.md)

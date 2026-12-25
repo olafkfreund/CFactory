@@ -35,6 +35,8 @@ from __future__ import annotations
 import re
 
 import base64
+import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -48,7 +50,9 @@ from cfactory.cards import CardComment, CardCreate, CardStore
 from cfactory.config import Settings
 from cfactory.git_connections import GitConnectionCreate, GitRepositoryCreate
 from cfactory.issue_import import import_issues
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from runners.github.providers.gitlab_provider import GitLabProvider
 
 #: A client-safe failure reason: a correlation id, and nothing that names
 #: an internal host, path or library (CWE-209).
@@ -120,6 +124,13 @@ class Host:
         self.comments: dict[str, list[dict]] = {}
         self.requests: list[httpx.Request] = []
         self.fail_comments: set[str] = set()
+        # How a comment POST is answered (#722): a response, or an error to raise.
+        self.post_reply: httpx.Response | Exception = httpx.Response(201, json={"id": 555})
+        self.issue_extra: dict = {}
+
+    @property
+    def posts(self) -> list[httpx.Request]:
+        return [r for r in self.requests if r.method == "POST"]
 
     def for_project(self, project: str) -> list[dict]:
         return self.issues.setdefault(project, [])
@@ -133,7 +144,14 @@ class Host:
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if request.method == "POST":
+            if isinstance(self.post_reply, Exception):
+                raise self.post_reply
+            return self.post_reply
         project = self._project_of(request)
+        single = re.fullmatch(r"/repos/.+/issues/(\d+)", request.url.path)
+        if single:
+            return httpx.Response(200, json={**_issue(int(single[1])), **self.issue_extra})
         if int(request.url.params.get("page", "1")) > 1:
             return httpx.Response(200, json=[])
         if "/comments" in request.url.path:
@@ -688,3 +706,386 @@ def test_reading_comments_needs_only_the_read_scope(cards, host, settings):
         auth.set_keys({})
 
     assert resp.status_code == 200
+
+
+# ── adding one comment (#722) ────────────────────────────────────────────────
+
+_BODY = "Ship it.\n\nSecond <line> for @reviewer"
+
+
+def _linked(
+    store: CardStore,
+    *,
+    ref: str = f"{_PROJECT}#1",
+    provider: str = "github",
+    token: str | None = _A_TOKEN,
+    **repository,
+) -> int:
+    """One card FCT-1 pinned to one repository; returns the repository id."""
+    connection = store.create_connection(GitConnectionCreate(provider=provider))
+    if token:
+        store.set_connection_credential(connection.id, token)
+    fields = {"project": _PROJECT, **repository}
+    repo_id = store.create_repository(connection.id, GitRepositoryCreate(**fields)).id
+    store.create(CardCreate(card_key="FCT-1", title="t", issue_ref=ref, repository_id=repo_id))
+    return repo_id
+
+
+def _add(store, audit, host_, repo_id, *, ref=f"{_PROJECT}#1", body=_BODY, key="FCT-1"):  # noqa: PLR0913
+    return card_ops.add_card_comment(
+        store,
+        card_ops.AuditContext(audit, "tester"),
+        key,
+        repository_id=repo_id,
+        issue_ref=ref,
+        body=body,
+        transport=host_.transport(),
+    )
+
+
+def _sends(audit: AuditStore) -> list:
+    return [e for e in audit.list() if e.kind == "add_card_comment"]
+
+
+def test_a_comment_is_posted_once_with_the_exact_body(cards, audit, host):
+    repo_id = _linked(cards)
+
+    result = _add(cards, audit, host, repo_id)
+
+    assert result == {
+        "outcome": "posted",
+        "card_key": "FCT-1",
+        "issue_ref": f"{_PROJECT}#1",
+        "comment_id": 555,
+    }
+    assert [r.url.path for r in host.posts] == [f"/repos/{_PROJECT}/issues/1/comments"]
+    assert json.loads(host.posts[0].content) == {"body": _BODY}
+    (entry,) = _sends(audit)
+    assert (entry.actor, entry.correlation_key, entry.status_code, entry.ok) == (
+        "tester",
+        "FCT-1",
+        201,
+        True,
+    )
+    assert "Ship it" not in entry.model_dump_json()
+
+
+def test_a_comment_reaches_an_issue_in_the_import_project(cards, audit, host):
+    repo_id = _linked(cards, ref=f"{_OTHER_PROJECT}#1", intake_project=_OTHER_PROJECT)
+
+    _add(cards, audit, host, repo_id, ref=f"{_OTHER_PROJECT}#1")
+
+    assert [r.url.path for r in host.posts] == [f"/repos/{_OTHER_PROJECT}/issues/1/comments"]
+
+
+def _refused(cards, audit, host, repo_id, **kwargs):
+    with pytest.raises(github_sync.CommentRefusedError) as refused:
+        _add(cards, audit, host, repo_id, **kwargs)
+    assert host.posts == []
+    assert _sends(audit) == []
+    assert str(refused.value) != "Internal error"
+    return str(refused.value)
+
+
+@pytest.mark.parametrize("body", ["", "  \n ", "x" * 2001, 7])
+def test_a_bad_body_sends_nothing(cards, audit, host, body):
+    _refused(cards, audit, host, _linked(cards), body=body)
+
+
+def test_the_longest_body_is_accepted(cards, audit, host):
+    _add(cards, audit, host, _linked(cards), body="x" * 2000)
+
+    assert len(host.posts) == 1
+
+
+def test_another_issues_ref_sends_nothing(cards, audit, host):
+    _refused(cards, audit, host, _linked(cards), ref=f"{_PROJECT}#2")
+
+
+def test_a_card_without_an_issue_sends_nothing(cards, audit, host):
+    repo_id = _linked(cards, ref=None)
+
+    _refused(cards, audit, host, repo_id)
+
+
+def test_the_wrong_repository_sends_nothing(cards, audit, host):
+    _refused(cards, audit, host, _linked(cards) + 1)
+
+
+def test_a_pinned_card_naming_another_project_sends_nothing(cards, audit, host):
+    repo_id = _linked(cards, ref=f"{_OTHER_PROJECT}#1")
+
+    _refused(cards, audit, host, repo_id, ref=f"{_OTHER_PROJECT}#1")
+
+
+def test_an_investigation_card_sends_nothing(cards, audit, host):
+    repo_id = _linked(cards)
+    card = cards.create_investigation_card(
+        title="why",
+        description="find out",
+        repository_id=repo_id,
+        binding={"repository_id": repo_id, "repo": _PROJECT},
+    )
+
+    with pytest.raises(card_ops.InvestigationCardError):
+        _add(cards, audit, host, repo_id, key=card.card_key)
+
+    assert host.posts == []
+
+
+def test_another_tenants_card_sends_nothing(cards, audit, host):
+    theirs = cards.scoped("tenant-b")
+    repo_id = _linked(theirs, token=_B_TOKEN)
+
+    with pytest.raises(card_ops.CardNotFoundError):
+        _add(cards.scoped("tenant-a"), audit, host, repo_id)
+
+    assert host.requests == []
+
+
+@pytest.mark.parametrize("provider", ["azure_devops", "jira"])
+def test_an_unsupported_provider_sends_nothing(cards, audit, host, monkeypatch, provider):
+    repo_id = _linked(cards)
+    resolve = CardStore.git_target_for_card
+
+    def other_host(self, *args, **kwargs):
+        target = resolve(self, *args, **kwargs)
+        return replace(target, provider=provider, work_item=None)
+
+    monkeypatch.setattr(CardStore, "git_target_for_card", other_host)
+
+    assert provider in _refused(cards, audit, host, repo_id)
+    assert host.requests == []
+
+
+def test_sync_that_is_not_configured_sends_nothing(cards, audit, host, settings):
+    settings.github_token = None
+    repo_id = _linked(cards, token=None)
+
+    assert "not configured" in _refused(cards, audit, host, repo_id)
+    assert host.requests == []
+
+
+def test_a_pull_request_sends_nothing(cards, audit, host):
+    host.issue_extra = {"pull_request": {"url": "https://gh.test/pr"}}
+
+    assert "pull request" in _refused(cards, audit, host, _linked(cards))
+
+
+def test_a_target_that_cannot_be_resolved_is_a_refusal(cards, audit, host, monkeypatch):
+    repo_id = _linked(cards)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("secret-host.internal")
+
+    monkeypatch.setattr(CardStore, "git_target_for_card", broken)
+
+    reason = _refused(cards, audit, host, repo_id)
+
+    assert "secret-host" not in reason
+    assert _REFERENCE_RE.search(reason)
+    assert host.requests == []
+
+
+def test_a_github_line_starting_with_a_slash_is_posted_as_is(cards, audit, host):
+    body = "see\n/etc/hosts"
+
+    _add(cards, audit, host, _linked(cards), body=body)
+
+    assert [json.loads(r.content) for r in host.posts] == [{"body": body}]
+
+
+def test_the_credential_is_the_cards_tenants_on_an_unscoped_store(cards, audit, host):
+    repo_id = _linked(cards.scoped("tenant-a"), token=_B_TOKEN)
+    default = cards.create_connection(GitConnectionCreate(provider="github"))
+    cards.set_connection_credential(default.id, _A_TOKEN)
+    cards.create_repository(default.id, GitRepositoryCreate(project=_PROJECT))
+
+    _add(cards, audit, host, repo_id)
+
+    assert len(host.posts) == 1
+    assert all(_B_TOKEN in r.headers["Authorization"] for r in host.requests)
+
+
+def test_the_tool_runs_off_the_event_loop():
+    assert "cfactory_add_card_comment" in mcp._THREADED_NAMES
+
+
+def test_an_issue_that_cannot_be_read_sends_nothing(cards, audit, host, monkeypatch):
+    repo_id = _linked(cards)
+
+    def down(_request):
+        raise httpx.ConnectError("secret-host.internal refused")
+
+    monkeypatch.setattr(host, "_handle", down)
+
+    reason = _refused(cards, audit, host, repo_id)
+
+    assert "secret-host" not in reason
+    assert _REFERENCE_RE.search(reason)
+
+
+def test_a_clear_host_rejection_is_a_refusal(cards, audit, host):
+    repo_id = _linked(cards)
+    host.post_reply = httpx.Response(_HTTP_NOT_FOUND, json={"message": "no"})
+
+    with pytest.raises(github_sync.CommentRefusedError):
+        _add(cards, audit, host, repo_id)
+
+    assert len(host.posts) == 1
+    (entry,) = _sends(audit)
+    assert (entry.status_code, entry.ok) == (_HTTP_NOT_FOUND, False)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        httpx.Response(500, json={"message": "boom"}),
+        httpx.Response(302, headers={"location": "https://elsewhere.test"}),
+        httpx.Response(408),
+        httpx.Response(409),
+        httpx.Response(429),
+        httpx.Response(201, json={}),
+        httpx.Response(201, json={"id": True}),
+        httpx.ReadTimeout("slow"),
+    ],
+)
+def test_an_unclear_answer_says_so_and_is_not_retried(cards, audit, host, reply):
+    repo_id = _linked(cards)
+    host.post_reply = reply
+
+    with pytest.raises(HTTPException) as unclear:
+        _add(cards, audit, host, repo_id)
+
+    assert unclear.value.status_code == 502
+    assert "may have been posted" in unclear.value.detail
+    assert _REFERENCE_RE.search(unclear.value.detail)
+    assert len(host.posts) == 1
+    (entry,) = _sends(audit)
+    assert (entry.status_code, entry.ok) == (502, False)
+
+
+@pytest.mark.parametrize(
+    "reply", [httpx.Response(201, json={"id": 1}), httpx.Response(404), httpx.Response(500)]
+)
+def test_a_failing_audit_write_does_not_change_the_answer(
+    cards, audit, host, monkeypatch, reply
+):
+    repo_id = _linked(cards)
+    host.post_reply = reply
+
+    def broken(*_args, **kwargs):
+        if kwargs.get("kind") == "add_card_comment":
+            raise RuntimeError("audit store down")
+
+    monkeypatch.setattr(audit, "record", broken)
+    expected = {201: None, 404: github_sync.CommentRefusedError, 500: HTTPException}
+
+    if expected[reply.status_code] is None:
+        assert _add(cards, audit, host, repo_id)["outcome"] == "posted"
+    else:
+        with pytest.raises(expected[reply.status_code]):
+            _add(cards, audit, host, repo_id)
+    assert len(host.posts) == 1
+
+
+def test_a_gitlab_comment_goes_to_the_issue_notes(cards, audit, host, monkeypatch):
+    project = "group/sub/widgets"
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_client",
+        lambda _self: httpx.AsyncClient(base_url="https://gl.test", transport=host.transport()),
+    )
+    repo_id = _linked(cards, provider="gitlab", project=project, ref=f"{project}#1")
+    ref = f"{project}#1"
+
+    reason = _refused(cards, audit, host, repo_id, ref=ref, body="ok\n  /close")
+    assert "quick action" in reason
+
+    _add(cards, audit, host, repo_id, ref=ref, body="see a/b and /close mid-line")
+
+    assert [r.url.raw_path.decode() for r in host.requests] == [
+        "/api/v4/projects/group%2Fsub%2Fwidgets/issues/1/notes"
+    ]
+
+
+def _call(client, repo_id, **overrides):
+    arguments = {
+        "repository_id": repo_id,
+        "card_key": "FCT-1",
+        "issue_ref": f"{_PROJECT}#1",
+        "body": _BODY,
+        **overrides,
+    }
+    return client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "cfactory_add_card_comment", "arguments": arguments},
+        },
+    ).json()
+
+
+def _post(client, repo_id, key="FCT-1", **overrides):
+    body = {"repository_id": repo_id, "issue_ref": f"{_PROJECT}#1", "body": _BODY, **overrides}
+    return client.post(f"/api/cards/{key}/comments", json=body)
+
+
+def test_adding_a_comment_over_mcp_and_rest(client, cards, host):
+    repo_id = _linked(cards)
+    expected = {
+        "outcome": "posted",
+        "card_key": "FCT-1",
+        "issue_ref": f"{_PROJECT}#1",
+        "comment_id": 555,
+    }
+
+    assert json.loads(_call(client, repo_id)["result"]["content"][0]["text"]) == expected
+    rest = _post(client, repo_id)
+
+    assert (rest.status_code, rest.json()) == (200, expected)
+    assert [json.loads(r.content) for r in host.posts] == [{"body": _BODY}] * _TWO
+
+
+def test_rest_answers_for_a_refused_comment(client, cards, host):
+    repo_id = _linked(cards)
+
+    assert _post(client, repo_id, key="FCT-9").status_code == _HTTP_NOT_FOUND
+    assert _post(client, repo_id, issue_ref=f"{_PROJECT}#2").status_code == 422
+    assert _post(client, str(repo_id)).status_code == 422
+    assert host.posts == []
+
+
+def test_an_mcp_refusal_is_a_result_with_the_reason(client, cards, host):
+    repo_id = _linked(cards)
+
+    reply = _call(client, repo_id, issue_ref=f"{_PROJECT}#2")
+
+    payload = json.loads(reply["result"]["content"][0]["text"])
+    assert payload == {"error": "issue_ref is not the card's linked issue"}
+    assert host.posts == []
+
+
+def test_an_unclear_answer_is_an_error_on_both_surfaces(client, cards, host):
+    repo_id = _linked(cards)
+    host.post_reply = httpx.Response(500)
+
+    reply = _call(client, repo_id)
+    rest = _post(client, repo_id)
+
+    assert "may have been posted" in reply["error"]["message"]
+    assert reply["error"]["code"] == -32000
+    assert rest.status_code == 502
+    assert "may have been posted" in rest.json()["detail"]
+    assert len(host.posts) == _TWO
+
+
+def test_a_read_only_key_cannot_add_a_comment(client, cards, host):
+    repo_id = _linked(cards)
+    auth.set_keys({"reader": {"read"}})
+    client.headers["Authorization"] = "Bearer reader"
+
+    assert _post(client, repo_id).status_code == 403
+    assert host.requests == []

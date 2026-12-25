@@ -250,13 +250,74 @@ longer matches it. What was copied before stays; delete the card if that
 matters.
 
 GitHub and GitLab issues are read in pages of 100, up to `CFACTORY_IMPORT_MAX`,
-and `truncated` is `true` when that limit cut the run. A later run reads only
-changes, so to get the rest, raise the limit and then run
-`POST /api/cards/import?full=true` (or `cfactory_import_cards` with `full`).
+oldest update first. `truncated` is `true` when that limit cut the run, and the
+board's import summary says more issues are waiting. On GitHub and GitLab a cut
+run keeps the time
+mark at the last issue it read, so the next run or poll reads on from there.
+Catching up asks for every state, so closed issues updated since that time also
+arrive, as `done` cards. After a cut first import that time can be years back.
+Those closed issues count against `CFACTORY_IMPORT_MAX`, so open issues behind
+them arrive later, and their comments take places in
+`CFACTORY_IMPORT_COMMENT_BACKFILL_MAX` (lowest issue number first).
+
+Jira and Azure DevOps do not read on after a cut run. Raise
+`CFACTORY_IMPORT_MAX` above the size of the project and run
+`POST /api/cards/import?full=true` once.
+
+With project grants a manual import does not move the mark, so only the
+background poll reads on. Where the poll does not cover the repository
+(`CFACTORY_IMPORT_POLL=false`, import switched off for it, or another tenant),
+raise `CFACTORY_IMPORT_MAX` above what is waiting.
+
+If an import reported `truncated` before this behaviour (or after rolling back
+to an older release and forward again), the mark may already be past issues that
+were never read. Run `POST /api/cards/import?full=true` (or
+`cfactory_import_cards` with `full`) once for each such repository. With project
+grants that run does not move the mark, so set the limit above the repository's
+size for it.
 
 On GitLab each imported card costs one comment request on every poll, plus one
 list request per 100 confidential issues for each repository. Set
 `CFACTORY_IMPORT_COMMENTS=false` if that is too many for your instance.
+
+### Which repository an imported card belongs to
+
+A card belongs to the repository its issue came from. `?project=<path>` can read
+a repository you have not registered, through the default repository's
+connection; those cards are bound to no repository. Their `plan`, `code` and
+`test` stages are refused with `issue_repository_not_registered` until you
+register that project in Settings > Git integration. Letter case does not matter,
+and a repository's intake project counts as its own. With project grants, type
+the path as registered when importing. If two repositories share an
+intake project and neither is the default, pass `repository_id` when you import.
+For cards already imported from such a project, make one of the two the default.
+A card that the ready-card intake refused is left `blocked`: after registering,
+move it back to ready.
+
+Sync and write-back use the issue's own project path, but the host is not stored
+on the card. A card bound to no repository uses the connection its path resolves
+to, else the default's. Until you register its project, changing the default to
+another host or account sends its sync there, or makes it fail.
+
+If project grants are enabled after such an import, the card has no project and
+stays refused for everyone, org admins included.
+
+The card editor says when a card's issue is not in its repository. A card
+imported before this rule can still be bound to the default repository: it is
+refused the same way. A card with an issue cannot be moved, and import does not
+bring a deleted card back, so it stays refused.
+
+The same refusal appears if you change a repository's path, intake project or
+work-item project after importing its cards. Setting it back lifts the refusal.
+
+Also note:
+
+- A stage already queued in a sequence on such a card stays `queued`. Stop it by
+  hand.
+- Boards filtered by project list a card with no repository under the default
+  repository's project, even after you register its own repository.
+- With only the deployment's environment variables (no repository registered),
+  the card editor shows no warning; the refusal reason says it at dispatch.
 
 ### What you get
 
@@ -437,8 +498,9 @@ There is still no webhook receiver, so:
 - the first import backfills every open issue (up to `CFACTORY_IMPORT_MAX` —
   truncation is reported, never silent);
 - after that a `last_synced_at` watermark exists, and each run asks only for
-  issues updated since it, minus a 60-second overlap for clock skew, with the
-  state widened to `all` so closures and reopenings are caught;
+  issues updated since it, minus a 60-second overlap for clock skew (none after
+  a run cut at the limit, which stops exactly where it read to), with the state
+  widened to `all` so closures and reopenings are caught;
 - that run happens by itself, per repository, every
   `CFACTORY_IMPORT_POLL_SECONDS` — see [Automatic sync](#automatic-sync) below.
 
@@ -471,7 +533,7 @@ says which.
 | `CFACTORY_IMPORT_POLL` | `true` | The background reconciliation loop. On by default, unlike the cockpit's other background loops: a board that silently drifts is worse than no import, because it looks current. |
 | `CFACTORY_IMPORT_POLL_SECONDS` | `300` (5 min) | How often each repository is re-read. Also the width of the poll lease and the basis of the staleness threshold. |
 | `CFACTORY_IMPORT_POLL_GAP_SECONDS` | `2` | Pause between two repositories inside one cycle — the rate-limit guard. Forty repositories spread over eighty seconds instead of arriving at the host in one tick. |
-| `CFACTORY_IMPORT_MAX` | `1000` | Ceiling per run. Truncation is reported in the result and in the board's summary. |
+| `CFACTORY_IMPORT_MAX` | `1000` | Ceiling per run. Truncation is reported in the result and in the board's summary, and on GitHub and GitLab the next run reads on. Keep it well above the number of issues one bulk edit can touch; if `truncated` repeats with nothing new, raise it. |
 | `CFACTORY_IMPORT_STATE` | `open` | What the first backfill asks for. The incremental pass always uses `all`. |
 | `CFACTORY_IMPORT_LABELS` | *(empty)* | Optional label filter for the backfill. Opt-in narrowing, never a default. |
 

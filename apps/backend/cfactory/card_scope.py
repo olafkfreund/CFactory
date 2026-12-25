@@ -154,6 +154,8 @@ def _rebuilt_slice(owned: list[CompletionEvent], service: Service) -> ServiceSta
         value = getattr(event, field, None)
         if value:
             extra[field] = value.model_dump(mode="json") if hasattr(value, "model_dump") else value
+    if service is Service.TFACTORY and event.project_id:
+        extra["project_id"] = event.project_id  # #737: it tells two projects' tasks apart
     return ServiceState(
         task_id=event.task_id,
         status=event.status,

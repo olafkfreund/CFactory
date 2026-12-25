@@ -1277,6 +1277,19 @@ columns:
 completed work — the most expensive kind of wrong a planning tool can be. Only a
 verdict from further down the pipeline closes a card.
 
+**A sent stage follows only its own task.** When a stage was sent and its record
+holds the task id, a report from another task of the same factory on the same
+key does not settle it, start the next stage, end a stop, or change the card's
+status on account of that stage; neither does the same test id from another
+TFactory project. This also covers a task you started by hand: the work item
+shows it, the card does not. If such a task replaced the card's own run and
+that run will not report, stop the stage (and mark it ended if needed), then
+send it again from the card. While a stage is queued and was never sent, a report
+from its factory changes nothing and does not send it. A stage with no recorded
+task id otherwise (no dispatch record, or sent before ids were kept) still
+follows any report on the key, and a report from a factory with no record on the
+card can send a queued stage.
+
 **A refused stage keeps the card `blocked`.** When a stage's send fails, the
 card stays `blocked` until that stage is sent again, or a later stage is sent by
 hand and nothing is left queued behind it. Moving the card by hand lasts only

@@ -1987,9 +1987,65 @@ def _reported_since(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool
     )
 
 
+def _other_task(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
+    """Whether the stage's slice is about a task this attempt never sent (#737).
+    An attempt with no recorded id cannot be told apart, so it is not one."""
+    slice_ = getattr(item, STAGE_SERVICE[stage].value)
+    reported = getattr(slice_, "task_id", None)
+    sent = {entry.get("upstream_id"), entry.get("listed_id")} - {None, ""}
+    if not sent or not reported:
+        return False
+    # Only TFactory records a project; the list blanks it when two projects hold the id.
+    project = entry.get("upstream_project")
+    return reported not in sent or bool(
+        project and slice_.extra.get("project_id") not in (None, "", project)
+    )
+
+
+def _not_this_cards(item: WorkItem, runs: dict[str, Any], event: CompletionEvent) -> bool:
+    """#737: whether an AIFactory or TFactory report is from another task than a
+    finished stage's, or about a stage the card still waits to send."""
+    stage = next((s for s in SEQUENCE if STAGE_SERVICE[s] is event.service), None)
+    if stage is None:
+        return False
+    entry = _entry(runs, stage.value)
+    if entry.get("status") == QUEUED:
+        # A press or a claim may have reached the factory: that report can be ours.
+        return not (entry.get("pressed") or entry.get("claimed_at"))
+    if entry.get("status") not in (DONE, FAILED):
+        return False
+    # The event names the task: a heartbeat leaves the slice's ids standing.
+    name = event.service.value
+    sent_by = getattr(item, name).model_copy(
+        update={"task_id": event.task_id, "extra": {"project_id": event.project_id}}
+    )
+    return _other_task(item.model_copy(update={name: sent_by}), stage, entry)
+
+
+def _with_status(item: WorkItem, stage: Stage, status: str | None) -> WorkItem:
+    """``item`` with the stage's slice reading ``status``."""
+    name = STAGE_SERVICE[stage].value
+    slice_ = getattr(item, name).model_copy(update={"status": status})
+    return item.model_copy(update={name: slice_})
+
+
+def _log_ignored(card_key: str, item: WorkItem, stage: Stage, entry: dict[str, Any]) -> None:
+    """Say why a report left an attempt in flight (#737): nothing else shows it."""
+    if entry.get("status") in (DISPATCHED, STOPPING) and _other_task(item, stage, entry):
+        logger.info(
+            "card %s %s: ignored a report from task %s, sent %s",
+            sanitize_log(card_key),
+            stage.value,
+            sanitize_log(getattr(item, STAGE_SERVICE[stage].value).task_id or ""),
+            sanitize_log(str(entry.get("upstream_id") or entry.get("listed_id"))),
+        )
+
+
 def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     """Whether the stage's slice is about an earlier run, not this attempt (#700):
     a re-run keeps its task id, and a discarded plan session still reports."""
+    if _other_task(item, stage, entry):
+        return True
     if entry.get("reran"):
         return not _reported_since(item, stage, entry)
     if stage is not Stage.PLAN:
@@ -2078,6 +2134,7 @@ def _settle(  # noqa: PLR0913 — independent write options
             if entry.get("run_id") != seen.get(stage.value, {}).get("run_id") or (
                 not polled and _stale(item, stage, entry)
             ):
+                _log_ignored(card.card_key, item, stage, entry)
                 continue
             update = None
             # #696: a marked run may report after all: keep it for a person to take.
@@ -2404,14 +2461,17 @@ def apply_status(  # noqa: PLR0913
     settled = _settle(cards, card, item, correlation_key=key, late_fail=late_fail)
     if settled.correlation_key != key:
         return None  # re-keyed since it was read: the event is no longer about it (#662)
-    if event is not None and event.service is Service.PFACTORY:
-        # #715: a foreign session on a finished plan that settled nothing moves nothing,
-        # not even through ``_advance``. The event names the session: a heartbeat
-        # leaves the slice's id standing.
-        sent_by = item.pfactory.model_copy(update={"task_id": event.task_id})
-        view = item.model_copy(update={"pfactory": sent_by})
-        plan = _entry(_runs(settled), Stage.PLAN.value)
-        if _foreign_to_finished(view, plan) and _runs(settled) == _runs(card):
+    if event is not None:
+        if event.service is Service.PFACTORY:
+            # #715: a foreign session on a finished plan that settled nothing moves
+            # nothing, not even through ``_advance``. The event names the session: a
+            # heartbeat leaves the slice's id standing.
+            sent_by = item.pfactory.model_copy(update={"task_id": event.task_id})
+            view = item.model_copy(update={"pfactory": sent_by})
+            foreign = _foreign_to_finished(view, _entry(_runs(settled), Stage.PLAN.value))
+        else:
+            foreign = _not_this_cards(item, _runs(settled), event)  # #737: the same
+        if foreign and _runs(settled) == _runs(card):
             return None
     advanced = _advance(
         cards, settled, settings=settings, transport=transport, on_dispatch=on_dispatch
@@ -2427,14 +2487,13 @@ def apply_status(  # noqa: PLR0913
             ended = stage is Stage.PLAN and _foreign_to_finished(item, entry)
             if ended or (entry.get("status") == DISPATCHED and _stale(item, stage, entry)):
                 # #700: an earlier run's result must not block or finish the card.
-                name = STAGE_SERVICE[stage].value
-                status = None if ended else "running"
-                slice_ = getattr(seen, name).model_copy(update={"status": status})
-                seen = seen.model_copy(update={name: slice_})
+                seen = _with_status(seen, stage, None if ended else "running")
             elif stage is Stage.TEST and _other_tasks_test(item, entry):
                 # #716: another task on the key does not move a done test.
-                slice_ = seen.tfactory.model_copy(update={"status": _RECORD_SLICE[DONE]})
-                seen = seen.model_copy(update={"tfactory": slice_})
+                seen = _with_status(seen, stage, _RECORD_SLICE[DONE])
+            elif entry.get("status") in (DONE, FAILED) and _other_task(item, stage, entry):
+                # #737: nor does it move a finished stage; the record stands.
+                seen = _with_status(seen, stage, _RECORD_SLICE[entry["status"]])
         return card_status_for(seen, remaining=owed, refused=_holds_refused(runs, seen))
 
     status = status_for(_runs(advanced))

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 722
 spec: spec/2026-12-25-722-add-card-comment.md
 tiers:

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 722
 intent: intent/2026-12-25-722-add-card-comment.md
 ---

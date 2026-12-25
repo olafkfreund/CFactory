@@ -203,6 +203,10 @@ Do not run their stages then, or delete them first.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_import_repository.py` on dev → 7 failed, 4 passed
+- 1: `pytest tests/test_import_repository.py` → 11 passed
+- 1: `factory verify run model-cfactory-card-lifecycle` → holds
+
 ## Review triage
 
 - agy-plan r1: 4 findings

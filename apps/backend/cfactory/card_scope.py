@@ -49,8 +49,7 @@ def effective_repository_id(cards: CardStore, card: Card) -> int | None:
         return None
     repo = resolved.repository
     pinned = card.repository_id is not None or (
-        bool(project)
-        and project.casefold()
+        (project or "").casefold()
         in {p.casefold() for p in (repo.project, repo.work_item_project, repo.intake_project) if p}
     )
     return repo.id if pinned or len(cards.repositories()) == 1 else None

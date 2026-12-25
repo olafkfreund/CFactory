@@ -1434,9 +1434,9 @@ def start_sequence(  # noqa: PLR0911, PLR0913 — one return per refusal; dispat
             **({"warnings": ignored} if ignored else {}),
         }
     target = store.git_target_for_card(card, settings)
-    refusal = _repository_refusal(card, target)
-    if refusal is not None:  # before anything is queued
-        return _refused(refusal, todo[0])
+    unregistered = _repository_refusal(card, target)
+    if unregistered is not None:  # before anything is queued
+        return _refused(unregistered, todo[0])
     repository_id = target.repository_id if enforce_project else store.repository_id_for_card(card)
     queued = {
         s.value: {

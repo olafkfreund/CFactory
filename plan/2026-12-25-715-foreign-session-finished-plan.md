@@ -98,7 +98,7 @@ No API, schema, setting or dependency change.
 | Outcome | Proven by (tests/test_card_pfactory_foreign_session.py) | When |
 |---|---|---|
 | O1 A foreign session leaves a finished plan's card alone | test_an_unknown_session_leaves_a_done_plan, test_an_unknown_session_does_not_unblock_a_failed_plan, test_a_heartbeat_after_a_foreign_event_keeps_the_status, test_a_hand_move_survives_an_unknown_session, test_an_unknown_session_leaves_a_done_plan_while_code_waits, test_an_earlier_sessions_late_event_leaves_a_done_plan, test_an_event_with_no_session_id_leaves_a_done_plan, test_an_attempt_with_no_session_id_ignores_an_earlier_session (also an empty id) | pre-merge |
-| A foreign event that settles another stage still advances the card | test_an_unknown_session_still_settles_and_advances_the_rest | pre-merge |
+| O1 A foreign event that settles another stage still advances the card | test_an_unknown_session_still_settles_and_advances_the_rest | pre-merge |
 | O2 Own session and outside plans as before | test_the_plans_own_later_event_still_shows, test_a_plan_started_outside_cfactory_still_mirrors | pre-merge |
 
 ## Steps

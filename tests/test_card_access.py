@@ -464,6 +464,11 @@ _CARD_ROUTES = [
     ("GET", "/api/cards/sync-state", None),
     ("GET", "/api/cards/{card_key}", None),
     ("GET", "/api/cards/{card_key}/comments", None),
+    (
+        "POST",
+        "/api/cards/{card_key}/comments",
+        {"repository_id": 1, "issue_ref": "acme/managed#1", "body": "hello"},
+    ),
     ("PATCH", "/api/cards/{card_key}", {"title": "edited"}),
     ("DELETE", "/api/cards/{card_key}", None),
     ("POST", "/api/cards/{card_key}/sync-github", None),
@@ -572,6 +577,25 @@ def test_route_sweep_matches_invisible_and_missing(board):
     assert hidden.other_requests == missing.other_requests == []
 
 
+def test_a_comment_needs_the_role_on_the_repositorys_project(board):
+    env = board("roles")
+    env.store.create(
+        CardCreate(
+            card_key="crossed",
+            title="crossed",
+            repository_id=env.repos["visible"],
+            issue_ref="acme/visible#1",
+        ),
+        project_id="editable",
+    )
+    comment = {"repository_id": env.repos["visible"], "issue_ref": "acme/visible#1", "body": "hi"}
+
+    posted = env.client.post("/api/cards/crossed/comments", json=comment, headers=_person())
+
+    assert posted.status_code == 403
+    assert env.other_requests == []
+
+
 def test_card_roles_and_explicit_project_assignment(board):
     env = board("roles")
     for project in ("visible", "editable", "managed"):
@@ -601,6 +625,10 @@ def test_card_roles_and_explicit_project_assignment(board):
         env.client.patch("/api/cards/editable", json={"title": "yes"}, headers=headers).status_code
         == 200
     )
+    comment = {"repository_id": env.repos["visible"], "issue_ref": "a/b#1", "body": "hi"}
+    posted = env.client.post("/api/cards/visible/comments", json=comment, headers=headers)
+    assert posted.status_code == 403
+    assert env.other_requests == []
     denied = env.client.patch("/api/cards/managed", json={"project_id": None}, headers=headers)
     assert (denied.status_code, denied.json()) == (403, {"detail": "Org admin required"})
     assigned = env.client.patch(

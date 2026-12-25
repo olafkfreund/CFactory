@@ -176,6 +176,11 @@ def test_apply_status_ignores_joined_investigation(guarded):
     [
         ("patch", "/api/cards/{key}", {"status": "done"}),
         ("post", "/api/cards/{key}/sync-github", None),
+        (
+            "post",
+            "/api/cards/{key}/comments",
+            {"repository_id": 1, "issue_ref": "acme/widgets#1", "body": "hi"},
+        ),
         *[
             ("post", f"/api/cards/{{key}}/actions/{stage}", None)
             for stage in ("plan", "code", "test", "run")
@@ -199,6 +204,10 @@ def test_rest_guards_return_409(guarded, method, path, body):
         ("cfactory_move_card", {"status": "done"}),
         ("cfactory_reprioritise_card", {"priority": 1}),
         ("cfactory_sync_card_github", {}),
+        (
+            "cfactory_add_card_comment",
+            {"repository_id": 1, "issue_ref": "acme/widgets#1", "body": "hi"},
+        ),
         *[(f"cfactory_{stage}_card", {}) for stage in ("plan", "code", "test", "run")],
     ],
 )

@@ -201,9 +201,44 @@ is absent. Posted comments stay on their issues.
 
 ## Deviations
 
-None yet.
+- Tests only: the other-tenant case calls the operation with a
+  `scoped("tenant-a")` store (an unscoped store sees every tenant); the
+  unsupported-provider case rewrites the resolved target's provider instead of
+  creating such a connection.
+- Review fix: the git target and credential are resolved on the card's tenant
+  (`store.scoped(card.tenant_id)`), as the other write paths do. An added test
+  covers the unscoped store, which the scoped-store test above did not.
+- `test_card_lifecycle_model.py` was left out of the full run: the existing
+  venv has no pinned `factory-cli`. Its ledger row covers only files this change
+  does not touch.
 
 ## Evidence
+
+`pytest` is the command under "Steps"; red means before the step's code.
+
+- Step 1: red, `test_git_providers.py` fails to import `add_issue_comment`;
+  green, 70 passed.
+- Step 2: red, `test_card_comments.py` 30 failed, 20 passed (no operation or
+  error types); green, 50 passed.
+- Step 3: red, the six files of "Tests" without `test_git_providers.py`,
+  14 failed, 159 passed; green, all six, 243 passed.
+  `dump_api_contract.py --check`: up to date (diff: the one new POST).
+- Step 4: `openapi.yaml` loads with `yaml.safe_load`.
+- Full suite without the lifecycle model file: 2658 passed, 1 skipped,
+  2 failed. Both failures are in `test_ratchet_foreign_errors.py` and fail the
+  same way on an export of HEAD without this change.
+  `test_card_lifecycle_model.py` alone: 31 passed, 12 failed (`factory-cli`
+  missing or not the pinned commit).
+- `ruff check` and `ruff format --check` on `apps/backend/cfactory scripts`:
+  format clean; findings on changed files compared with HEAD: none new.
+  `mypy --strict` on the five changed package files: same output as HEAD.
+- Review fixes: red, the tenant test (1 failed, 124 passed in
+  `test_card_comments.py` and `test_card_access.py`); green, 125 passed. Each
+  of the five proof tests fails when the line it covers is removed. Full suite
+  without the lifecycle model file: 2663 passed, 1 skipped, the same 2
+  `test_ratchet_foreign_errors.py` failures. Ruff findings and `mypy --strict`
+  output on the changed files match HEAD; contract check up to date;
+  `openapi.yaml` loads (`openapi-spec-validator` is not in the venv).
 
 ## Review triage
 
@@ -215,3 +250,10 @@ None yet.
 | claude-lean r1 | medium: GitLab requests never reach the fake in step 2 | Fixed: step 2 stubs `_client`, adds a GitLab success and uses the stub for the quick-action refusal |
 | claude-lean r1 | low: `import_project` acceptance untested | Fixed: step 2 success case |
 | claude-lean r1 | low: MCP read-key refusal passes without the change | Fixed: step 3 asserts it on REST; parity covers MCP scope |
+| claude-correct r1 | medium: on an unscoped store the target and credential came from the caller's tenant, not the card's | Fixed: `add_card_comment` resolves on `store.scoped(card.tenant_id)`; test failed first |
+| claude-secure r1 | No finding reported to this fix pass | Nothing to do |
+| claude-proof r1 | medium: no test of the REST project/repository authorisation | Fixed: `test_card_access.py`, 403 and no upstream request |
+| claude-proof r1 | low: a target resolution failure as a refusal was untested | Fixed: test added |
+| claude-proof r1 | low: the pull-request reason could be swallowed unnoticed | Fixed: the test asserts "pull request" |
+| claude-proof r1 | low: nothing kept the quick-action check GitLab-only | Fixed: GitHub success case with a `/` line |
+| claude-proof r1 | low: nothing kept the tool in `_THREADED_NAMES` | Fixed: one assertion |

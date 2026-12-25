@@ -423,6 +423,51 @@ def confirm_issue_state(  # noqa: PLR0913 — FastAPI dependencies
     return IssueStateResult(ok=error is None, error=error)
 
 
+class CardCommentRequest(BaseModel):
+    repository_id: StrictInt
+    issue_ref: StrictStr
+    body: StrictStr
+
+
+@router.post(
+    "/api/cards/{card_key}/comments",
+    responses={
+        404: {"description": "No such card"},
+        409: {"description": "Investigation card"},
+        422: {"description": "Refused; nothing was posted"},
+        502: {"description": "The comment may have been posted"},
+    },
+)
+def add_card_comment(  # noqa: PLR0913 — FastAPI dependencies
+    card_key: str,
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
+    audit: Annotated[AuditStore, Depends(audit_dep)],
+    transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
+    _scope: Annotated[str | None, Depends(require_scope("write"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
+    actor: Annotated[str, Depends(identity_dep)],
+    comment: CardCommentRequest,
+) -> dict[str, object]:
+    """Post one comment to the card's linked issue, at most once (#722)."""
+    try:
+        return card_ops.add_card_comment(
+            store,
+            AuditContext(audit, actor),
+            card_key,
+            repository_id=comment.repository_id,
+            issue_ref=comment.issue_ref,
+            body=comment.body,
+            transport=transport,
+            access=access,
+        )
+    except CardNotFoundError:
+        raise _not_found(card_key) from None
+    except InvestigationCardError:
+        raise HTTPException(HTTPStatus.CONFLICT, detail={"reason": "investigation_card"}) from None
+    except card_ops.CommentRefusedError as exc:
+        raise HTTPException(HTTPStatus.UNPROCESSABLE_ENTITY, str(exc)) from None
+
+
 @router.post("/api/cards/{card_key}/sync-github")
 def sync_card_github(  # noqa: PLR0913 — FastAPI dependencies
     card_key: str,

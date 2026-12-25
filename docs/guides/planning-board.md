@@ -172,6 +172,7 @@ appends an entry to the tamper-evident HMAC audit chain** — the same chain
 | `PATCH` | `/api/cards/{card_key}` | write | Partial update — also how you move and reprioritise. **404** if unknown. Runs the intake hook. |
 | `POST` | `/api/cards/import` | write | Import the connected repository's **existing** issues as cards (RFC-0020 section 3.6). Idempotent, incremental (`?full=true` re-reads everything), and imported cards are **never `ready`**. **200** with `ok: false` when the provider is unreachable. See [github-card-sync.md](github-card-sync.md#importing-a-repos-existing-issues-rfc-0020-section-36). |
 | `DELETE` | `/api/cards/{card_key}` | write | Takes the card off the board. **404** if unknown. Returns `{"card_key": ..., "deleted": true}`. A **soft** delete since RFC-0020 section 3.6: every read hides it, the issue on the host is untouched, and the next import does not resurrect it. |
+| `POST` | `/api/cards/{card_key}/comments` | write | Post one comment to the card's linked GitHub or GitLab issue. **422** if refused, **502** if it may have been posted. See [adding a comment](github-card-sync.md#adding-one). |
 
 The tenant git configuration (RFC-0020 section 3.3) lives on the same surface —
 `GET`/`PUT /api/tenants/{tenant}/git-config` and
@@ -258,6 +259,7 @@ would.
 | `cfactory_reprioritise_card` | write | `card_key`, `priority` (both required) | Reordering only. |
 | `cfactory_import_cards` | write | `project`, `full` (both optional) | Import the connected repository's **existing** issues as cards (RFC-0020 section 3.6). Idempotent; imported cards are **never `ready`**; pull requests are never imported; poll-based, not live. |
 | `cfactory_delete_card` | write | `card_key` (required) | Takes the card off the board (a soft delete — the issue on the host is untouched and the next import does not bring it back). |
+| `cfactory_add_card_comment` | write | `repository_id`, `card_key`, `issue_ref`, `body` (all required) | Posts publicly to the card's linked issue, once. Do not call again after an unclear error without checking the issue. |
 
 `update`, `move` and `reprioritise` are three tool names over **one** handler —
 they are the same partial update, differing only in which field the agent-facing

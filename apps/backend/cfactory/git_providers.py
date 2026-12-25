@@ -51,6 +51,7 @@ from typing import Any, Protocol, TypeVar, runtime_checkable
 from urllib.parse import quote
 
 import httpx
+from runners.github.providers.azure_devops_provider import AzureDevOpsProvider, _wiql_literal
 from runners.github.providers.factory import get_provider
 from runners.github.providers.gitlab_provider import GitLabProvider
 from runners.github.providers.protocol import (
@@ -114,6 +115,9 @@ _ISSUE_RECOVERY_MAX_PAGES = 50
 _COMMENT_MAX_PAGES = 50
 
 _T = TypeVar("_T")
+
+
+_JIRA_MAX_PAGES = 1000  # runaway guard: 100,000 issues
 
 
 def _stamp(when: datetime) -> str:
@@ -1140,7 +1144,7 @@ async def update_issue_body(
 
 
 async def fetch_issues(provider: IssueProvider, filters: IssueFilters) -> list[IssueData]:
-    """``provider.fetch_issues``, except that GitLab is paged here (CFactory#724).
+    """``provider.fetch_issues``, except that GitLab, Jira and Azure DevOps are read here.
 
     shortcut: the vendored GitLabProvider reads one page, ignores ``since`` and
     filters labels after that page (Factory#4062). Drop this once the hub does
@@ -1148,7 +1152,13 @@ async def fetch_issues(provider: IssueProvider, filters: IssueFilters) -> list[I
 
     Confidential issues are left out: the board has no way to keep a card from
     the tenant's other members.
+
+    Jira and Azure DevOps are read here so that a cut run can be read on (#736).
     """
+    if isinstance(provider, AzureDevOpsProvider):
+        return await _ado_issues(provider, filters)
+    if getattr(provider, "provider_type", None) == ProviderType.JIRA:
+        return await _jira_issues(provider, filters)
     if not isinstance(provider, GitLabProvider):
         return await provider.fetch_issues(filters)
     # Oldest update first, so a run cut at ``limit`` can be read on from (#731).
@@ -1160,6 +1170,96 @@ async def fetch_issues(provider: IssueProvider, filters: IssueFilters) -> list[I
     if filters.since is not None:
         params["updated_after"] = _stamp(filters.since)
     return await _gitlab_issue_pages(provider, params, filters.limit)
+
+
+async def _jira_issues(provider: Any, filters: IssueFilters) -> list[IssueData]:
+    """Every matching Jira issue is listed; the ``limit`` updated longest ago are kept.
+
+    Listed by creation, which an edit cannot reorder, so no page slides past an
+    issue. Ordering by update on the server would cut earlier, but pages of a list
+    that reorders under the read can skip, and JQL compares times too coarsely to
+    step through it safely.
+
+    shortcut: a cut run lists the whole match (100 issues a request), and CFACTORY_IMPORT_MAX
+    or more updated within one minute may be read again and again.
+
+    shortcut: the JQL repeats the vendored ``JiraProvider.fetch_issues``, which
+    stops at 5000 issues. Drop this once the hub orders and reads on (re-vendor).
+    """
+    from runners.github.providers.jira_provider import (  # noqa: PLC0415 — as _build_jira
+        _FIELDS,
+        _jql_quote,
+        _label,
+    )
+
+    clauses = [f"project = {_jql_quote(provider.repo)}"]
+    if filters.state != "all":
+        clauses.append(f"statusCategory {'!=' if filters.state == 'open' else '='} Done")
+    clauses += [f"labels = {_jql_quote(_label(name))}" for name in filters.labels]
+    if filters.since is not None:
+        clauses.append(f"updated >= {int(filters.since.timestamp() * 1000)}")
+    params: dict[str, Any] = {
+        "jql": " AND ".join(clauses) + " ORDER BY created ASC",
+        "fields": _FIELDS,
+        "maxResults": 100,
+    }
+    issues: list[IssueData] = []
+    for _ in range(_JIRA_MAX_PAGES):
+        page = await provider._request("GET", "/search/jql", "fetch_issues", params=params)
+        issues += [provider._parse_issue(item) for item in page.get("issues") or []]
+        # Trimmed every page, so a large project is never held whole.
+        issues = sorted(issues, key=lambda issue: issue.updated_at)[: filters.limit]
+        if not page.get("nextPageToken"):
+            return issues
+        params["nextPageToken"] = page["nextPageToken"]
+    raise RuntimeError("the Jira issue list does not end")
+
+
+async def _ado_issues(provider: Any, filters: IssueFilters) -> list[IssueData]:
+    """The ``limit`` work items changed longest ago, since ``filters.since``.
+
+    WIQL answers every matching id at once, so there is nothing to page. A work
+    item changed after that answer (``asOf``) is left for the next run: kept, it
+    would take the mark past the ones the limit cut off. A work item that cannot
+    be read fails the run, for the same reason.
+
+    shortcut: CFACTORY_IMPORT_MAX or more changed in one second are read again and
+    again. The vendored ``fetch_issues`` ignores ``since``; drop this once the hub
+    does not (re-vendor).
+    """
+    where = [f"[System.TeamProject] = {_wiql_literal(provider._proj)}"]
+    # Finished states differ per work item type; the vendored reader has the rule (#4064).
+    finished = [
+        (_wiql_literal(kind), ", ".join(map(_wiql_literal, states)))
+        for kind, states in (await provider._finished_states()).items()
+        if states
+    ]
+    if filters.state == "closed":
+        if not finished:
+            return []
+        kinds = (f"([System.WorkItemType] = {k} AND [System.State] IN ({s}))" for k, s in finished)
+        where.append(f"({' OR '.join(kinds)})")
+    elif filters.state == "open":
+        where += [
+            f"([System.WorkItemType] <> {k} OR [System.State] NOT IN ({s}))" for k, s in finished
+        ]
+    if filters.since is not None:
+        where.append(f"[System.ChangedDate] >= '{_stamp(filters.since)}'")
+    query = (
+        f"SELECT [System.Id] FROM workitems WHERE {' AND '.join(where)} "  # noqa: S608 — WIQL, escaped
+        "ORDER BY [System.ChangedDate] ASC"
+    )
+    url = (
+        f"{provider._base_url}/{provider._org}/{provider._proj}"
+        f"/_apis/wit/wiql?api-version=7.1&timePrecision=true&$top={filters.limit}"
+    )
+    async with provider._client() as client:
+        response = await client.post(url, json={"query": query})
+        response.raise_for_status()
+    found = response.json()
+    as_of = datetime.fromisoformat(found["asOf"])
+    issues = [await provider.fetch_issue(ref["id"]) for ref in found["workItems"][: filters.limit]]
+    return [issue for issue in issues if issue.updated_at <= as_of]
 
 
 async def confidential_issue_numbers(provider: IssueProvider) -> set[str]:

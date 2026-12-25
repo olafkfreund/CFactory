@@ -12,6 +12,7 @@ reviewers:
   - agy (diff)   # independent check of the claim and its expiry
 files:
   - apps/backend/cfactory/card_intake.py
+  - apps/backend/cfactory/issue_import.py
   - tests/test_card_stage_claim.py
   - tests/test_card_poll_settle.py
   - tests/test_orphaned_dispatch.py
@@ -50,12 +51,17 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
   `revision: 0`. The answer's write makes the revision 1.
 - `_advance` never sends a `pressed` entry. A stage the sequence had already
   queued gets no mark, so a later event still sends it again, as before.
+- Everything that decides the card status or the next send from stage statuses
+  reads them through `_answered`, so a lost press never hides a failed or
+  stopped attempt.
 - The claim lapses after the existing 15 s. A retry keeps the `run_id`.
 - While the send is out the refusal is `stage_already_running`. After it, an old
   caller gets the existing "superseded" answer.
-- The status mappings read a `queued` `pressed` entry as the attempt before it,
-  so a lost press does not keep a card from `done` and does not hide an earlier
-  refusal.
+- Issue sync reads the same way: a lost first press does not count as a
+  dispatch, so the issue still moves the card. The run may exist upstream, as
+  before this change.
+- A `queued` `pressed` entry reads as the attempt before it, so a lost press
+  does not keep a card from `done` and does not hide an earlier refusal.
 - A lost press is sent again by a press, or by editing or re-promoting a `ready`
   card (unchanged behaviour). Never by an event. This holds for a single press,
   not for a stage that `run` had queued.
@@ -79,7 +85,7 @@ again by a later completion event once the claim lapses. The stage record never 
 | O2 A dead process does not block the stage | test_a_claim_left_by_a_dead_process_lapses | pre-merge |
 | O3 A completion event does not send a lost press | test_an_event_does_not_send_a_press_that_got_no_answer | pre-merge |
 | O4 The buttons show the running request and take no second press | cardStageSending.test.tsx, `tsc --noEmit` (boards return the promise) | pre-merge |
-| O5 A lost press does not hold the card back | test_a_press_that_got_no_answer_does_not_hold_back_the_verdict, test_a_press_with_no_answer_leaves_the_earlier_attempt_standing | pre-merge |
+| O5 A lost press does not hold the card back | test_a_press_that_got_no_answer_does_not_hold_back_the_verdict, test_a_press_with_no_answer_leaves_the_earlier_attempt_standing, test_a_lost_press_does_not_hide_a_stop_from_another_stage_s_verdict, test_a_lost_press_does_not_hide_a_stop_from_the_sequence | pre-merge |
 
 ## Steps
 
@@ -88,7 +94,17 @@ passed. #715, #716 and #717 change the same file: rebase by hand and keep these
 edits local.
 
 1. Claim every send. Add the tests first and see them fail.
-   - New `tests/test_card_stage_claim.py`: the tests named above. It imports the
+   - New `tests/test_card_stage_claim.py`: the tests named above, and
+     `test_a_stop_on_a_press_with_no_answer_says_it_may_be_running` and
+     `test_a_stalled_claim_on_a_first_send_sends_nothing`. Every test that loses
+     a press first asserts that it left a `queued`, `pressed` entry (and O2 that
+     it is refused before 15 s and keeps the `run_id`), so none passes on code
+     that writes no claim. Also
+     `test_a_lost_first_press_does_not_stop_the_issue_from_moving_the_card`,
+     `test_a_lost_press_does_not_change_what_a_settled_stage_makes_the_card`
+     (`_fields_after_stop` and `_polled_status`) and
+     `test_a_lost_earlier_press_does_not_hold_back_the_sequence` (`_claim`).
+     It imports the
      fixtures of `test_card_stage_actions.py` (file-level `noqa: F811`) and acts
      during the upstream request through a mock transport hook. PFactory's plan
      door is `/api/plan/sessions/ingest-text`.
@@ -103,12 +119,24 @@ edits local.
        `_merge_run(entry, {**claim, "status": QUEUED, "detail": None,
        "pressed": True})`, return None if that is None, and set `revision` 0.
        Set `claimed_at`, write, and always return the written card.
-     - `_advance` (line 2020): return the card when the next queued entry has
-       `pressed`.
-     - New `_answered(runs)`: a `queued` `pressed` entry reads as `history[0]`
-       (newest), or is dropped. Apply it first in `_fields_after_stop`, in the
-       record-to-status mapping of the poll settle, and in `apply_status`'s
-       `status_for`.
+     - New `_answered(runs)`: a `queued` `pressed` entry reads as
+       `{**history[0], "history": history[1:]}` (newest first; the older
+       attempts stay, `_reported_unsent` reads them), or as `{}` when there is
+       no history. Apply it in:
+       - `_fields_after_stop`, the poll settle's record-to-status mapping
+         (`_polled_status`) and `apply_status`'s `status_for`;
+       - the stop check in `apply_status`'s `mutate`;
+       - `_write_runs`: its stop and `_holds_refused` checks;
+       - `_advance`: take every stage status (in flight, stopped, failed, next
+         queued) from `_answered(_runs(card))`. It then never picks a lost
+         press;
+       - `_claim`: `_sequence_blocks(_answered(runs), stage)`.
+   - `apps/backend/cfactory/issue_import.py`, `_entered_the_factory`: replace
+     `bool(card.stage_runs)` with
+     `any(_answered(card.stage_runs or {}).values())` (`_answered` leaves `{}`
+     for a first press, so `bool` of the dict is not enough). Import `_answered`
+     from `card_intake`.
+   - `apps/backend/cfactory/card_intake.py`, continued:
      - `_reserve_stop`: for a `pressed` queued entry the detail is "stopped; the
        send got no answer, check the factory for a run".
    - `tests/test_card_poll_settle.py`, `test_a_stalled_claim_sends_nothing`: the
@@ -120,7 +148,7 @@ edits local.
 
    → verify by:
    ```bash
-   pytest -q -o pythonpath=apps/backend tests/test_card_stage_claim.py tests/test_card_stage_actions.py tests/test_orphaned_dispatch.py tests/test_card_poll_settle.py
+   pytest -q -o pythonpath=apps/backend tests/test_card_stage_claim.py tests/test_card_stage_actions.py tests/test_orphaned_dispatch.py tests/test_card_poll_settle.py tests/test_issue_import.py
    ```
    Deps: none
    Traps: temporary `HOME`; `_merge_run` returns None under a stop relay; CI runs ruff (statement and argument limits) and mypy strict on changed files.
@@ -183,3 +211,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 [blocker] lost press hides a stop from the status guards => fixed (apps/backend/cfactory/card_intake.py: apply_status's mutate and _write_runs read _answered; tests/test_card_stage_claim.py::test_a_lost_press_does_not_hide_a_stop_from_another_stage_s_verdict fails without it)
+- agy-plan r1 F2 [blocker] lost press stops or misleads _advance and _sequence_blocks => fixed (apps/backend/cfactory/card_intake.py: _advance and _claim read _answered; tests/test_card_stage_claim.py::test_a_lost_press_does_not_hide_a_stop_from_the_sequence and ::test_a_lost_earlier_press_does_not_hold_back_the_sequence)
+- agy-plan r1 F3 _answered drops older history, so _reported_unsent can lose a dispatch => fixed (plan/2026-12-25-713-claim-first-stage-send.md Step 1 says it keeps history[1:]; test_a_press_with_no_answer_leaves_the_earlier_attempt_standing asserts it)
+- agy-plan r1 F4 lost-press tests must assert the claim so they fail on old code => fixed (tests/test_card_stage_claim.py: the _lose helper asserts queued and pressed; plan Step 1 says so)

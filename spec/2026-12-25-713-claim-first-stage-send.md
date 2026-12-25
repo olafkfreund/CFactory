@@ -26,9 +26,11 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 5. The pressed stage button reads `Plan…` with `aria-busy`, and the card's stage
    buttons are disabled until the answer arrives.
 
-6. The status mappings (an event, a poll, a stop) read a `queued` `pressed`
-   entry as the attempt before it, from `history`, or as nothing. A lost press
-   then changes the card status no more than it did before this change.
+6. Everything that decides the card status or the next send (an event, a poll,
+   a stop, the stop guards on a write, the sequence and issue sync) reads a `queued`
+   `pressed` entry as the attempt before it, from `history`, or as nothing. The
+   older attempts stay in that reading. A lost press then changes the card
+   status and the sequence no more than it did before this change.
 7. A stop of a lost press records `stopped; the send got no answer, check the
    factory for a run`.
 8. `onStage` returns `Promise<void>`, so a board that drops the promise does not
@@ -73,3 +75,8 @@ while the send is out, and the existing "superseded" answer after it.
 - O4: `apps/frontend-web/src/cardStageSending.test.tsx` and `tsc --noEmit`.
 - O5: `test_a_press_that_got_no_answer_does_not_hold_back_the_verdict` and
   `test_a_press_with_no_answer_leaves_the_earlier_attempt_standing`.
+- Design 6: `test_a_lost_press_does_not_hide_a_stop_from_another_stage_s_verdict`,
+  `test_a_lost_press_does_not_hide_a_stop_from_the_sequence`,
+  `test_a_lost_first_press_does_not_stop_the_issue_from_moving_the_card`,
+  `test_a_lost_press_does_not_change_what_a_settled_stage_makes_the_card` and
+  `test_a_lost_earlier_press_does_not_hold_back_the_sequence`.

@@ -843,6 +843,20 @@ describe("sync freshness (#374)", () => {
     expect(notice).toContain("Synced 2026-07-26T11:58:00Z");
   });
 
+  it("says that more issues are waiting when the import was cut", () => {
+    const notice = importNotice(
+      CardImportSchema.parse({
+        ok: true,
+        project: "acme/widgets",
+        imported: 1000,
+        updated: 0,
+        skipped: 0,
+        truncated: true,
+      }),
+    );
+    expect(notice).toContain("more issues are waiting");
+  });
+
   it("puts the sync line and a Sync now control on the planning board", () => {
     stubFetch((url) =>
       url.includes("sync-state") ? json(STATE) : json({ count: 0, cards: [] }),

@@ -16,15 +16,20 @@ through.
 1. A code run counts as sent when the card's code entry has `dispatched_at` or
    `upstream_id`. Otherwise the payload is unchanged.
 2. Branch: `aifactory/<part of upstream_id after ':'>`. The part before the
-   ':' is AIFactory's project id.
-3. No `upstream_id`, or its project differs from the test payload's
-   `project_id` (spec ids repeat across projects), or the code entry's
-   `repository_id` differs from the test's: send nothing. The test attempt is `failed`, the card `blocked`, and
+   ':' is AIFactory's project id. An id with no ':' is the spec id itself.
+3. No `upstream_id` or an empty spec id, or a project in it that differs from
+   the test payload's `project_id` (spec ids repeat across projects), or a
+   `repository_id` on the code entry that is set and differs from the test's:
+   send nothing. The test attempt is `failed`, the card `blocked`, and
    the detail says the branch is unknown.
-4. Otherwise add `ref` to the payload and record it on the test entry. TFactory
+4. Otherwise add `ref` to the payload and record it on the test entry as
+   `build_ref` (the entry's `ref` already holds the upstream's own id). TFactory
    fetches it as it would a `source_branch`, and pushes nothing.
 5. A 409 is answered by Recover only when the earlier attempt recorded the same
-   `ref`.
+   `build_ref`; two attempts with none (no sent code stage) match, as before.
+   A code record with no sent attempt adds no `ref` (O4). The product writes no
+   such done record, and a test without a done code stage is refused
+   (`no_build_to_verify`); the rule keeps hand-written records unchanged.
 
 The branch is not checked before the send. TFactory's fetch is the check: a
 missing branch is not run or a refusal, never a default-branch verdict.

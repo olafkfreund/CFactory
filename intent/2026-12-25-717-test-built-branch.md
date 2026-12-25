@@ -41,7 +41,9 @@ Read at `origin/dev` (AIFactory d0d1580c, TFactory c683f04d):
   why.
 - **O3.** A re-run (TFactory Recover) never repeats a test that did not name
   this build's branch.
-- **O4.** A card with no sent code stage is sent as before.
+- **O4.** A code record with no sent attempt is sent as before. The product
+  writes no such done record (a card with no completed build is refused a test);
+  only hand-written records have one.
 
 ## Affected
 

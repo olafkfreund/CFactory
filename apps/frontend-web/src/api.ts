@@ -729,6 +729,8 @@ export type GitConnection = z.infer<typeof GitConnectionSchema>;
 export const GitConnectionsSchema = z.object({
   connections: z.array(GitConnectionSchema).default([]),
   default_repository_id: z.number().nullable().optional(),
+  // Project grants hide repositories from this user, so the list may be partial.
+  restricted: z.boolean().default(false),
   // Which providers the DEPLOYMENT has registered an app for — a capability of
   // the install, not of the tenant. Defaulted to nothing so a cockpit reaching an
   // older backend simply shows the paste box, which is what that backend has.

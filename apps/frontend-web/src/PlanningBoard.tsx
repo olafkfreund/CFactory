@@ -6,7 +6,7 @@
 // This is the PLANNING axis. Board.tsx is the PARR pipeline (plan → code → test
 // execution stages) and is a different view over different data.
 import { useState, type CSSProperties } from "react";
-import type { CardFilters } from "./api";
+import type { CardFilters, GitConnections } from "./api";
 import {
   byPriority,
   CARD_STATUSES,
@@ -16,18 +16,20 @@ import {
   useIssueUrl,
 } from "./cards";
 import { CardBanners, CardBody, CardFilterBar } from "./CardParts";
-import { filterCardsForProject, type CockpitProject } from "./projectRoute";
+import { filterCardsForProject, type CockpitProject, isStrayCard } from "./projectRoute";
 
 export default function PlanningBoard({
   reloadSignal,
   cardsSignal,
   project,
   defaultRepositoryId,
+  connections,
 }: {
   reloadSignal: number;
   cardsSignal?: number;
   project?: CockpitProject | null | undefined;
   defaultRepositoryId?: number | null | undefined;
+  connections?: GitConnections | null | undefined;
 }) {
   // Status is the column here, so it is never a server-side filter on this view.
   const [filters, setFilters] = useState<CardFilters>({});
@@ -38,7 +40,7 @@ export default function PlanningBoard({
   } = useCards(filters, reloadSignal, cardsSignal);
   const hrefOf = useIssueUrl();
 
-  const projectCards = filterCardsForProject(cards, project ?? null, defaultRepositoryId);
+  const projectCards = filterCardsForProject(cards, project ?? null, defaultRepositoryId, connections);
   const shown = projectCards.filter((c) => matchesQuery(c, query)).sort(byPriority);
   const scopedSync = syncState && project ? {
     ...syncState,
@@ -120,6 +122,7 @@ export default function PlanningBoard({
                       busy={false}
                       compact={col.key === "done"}
                       issueHref={hrefOf(card)}
+                      unregistered={isStrayCard(card, connections)}
                       pendingIssue={pendingIssues.get(card.card_key)}
                       onConfirmIssueState={confirmPendingIssue}
                       onMutate={(patch) => {

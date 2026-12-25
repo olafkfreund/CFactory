@@ -442,6 +442,7 @@ export function CardBody({
   busy,
   compact = false,
   issueHref,
+  unregistered,
   pendingIssue,
   onConfirmIssueState,
   onMutate,
@@ -457,6 +458,7 @@ export function CardBody({
   // hand over an explicit undefined, which exactOptionalPropertyTypes treats as
   // distinct from omitting the prop.
   issueHref?: string | null | undefined;
+  unregistered?: boolean | undefined;
   pendingIssue?: PendingIssueState | undefined;
   onConfirmIssueState?: ((pending: PendingIssueState) => Promise<void>) | undefined;
   onMutate: (patch: CardPatch) => void;
@@ -562,6 +564,11 @@ export function CardBody({
               {card.issue_ref}
             </span>
           ))}
+        {unregistered && (
+          <span className="card-chip" title="Register the issue's repository in Settings > Git integration">
+            No registered repository
+          </span>
+        )}
         {card.assignee && <span className="card-chip">@{card.assignee}</span>}
         {card.milestone && <span className="card-chip">◇ {card.milestone}</span>}
         {card.labels.map((label) => (

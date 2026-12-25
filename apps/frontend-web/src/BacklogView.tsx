@@ -23,6 +23,7 @@ import {
   CARD_TIERS,
   matchesQuery,
   useCards,
+  issueCardRepository,
   issueRepositoryUnregistered,
   issueUrlResolver,
 } from "./cards";
@@ -33,6 +34,7 @@ import {
   projectRepositories,
   repositoryReason,
   type CockpitProject,
+  isStrayCard,
 } from "./projectRoute";
 
 type Draft = {
@@ -170,7 +172,7 @@ export default function BacklogView({
   const [explicitCreateTarget, setExplicitCreateTarget] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const projectCards = filterCardsForProject(cards, project ?? null, defaultRepo);
+  const projectCards = filterCardsForProject(cards, project ?? null, defaultRepo, connections);
   const shown = projectCards.filter((c) => matchesQuery(c, query)).sort(byPriority);
   const activeProjects = projects.filter((candidate) => !candidate.archived);
   const editCard = cards.find((card) => card.card_key === editing);
@@ -236,10 +238,14 @@ export default function BacklogView({
       const repo = projects
         .flatMap(projectRepositories)
         .find((candidate) => candidate.id === card.repository_id);
+      // A partial list answers only for a pinned repository it holds (#743).
+      const unknown =
+        connections?.restricted &&
+        issueCardRepository(connections, card)?.id !== card.repository_id;
       return (
         <p>
           Repository: {repo?.path ?? card.issue_ref.split("#")[0]} · Issue: {card.issue_ref}
-          {issueRepositoryUnregistered(connections, card) && (
+          {!unknown && issueRepositoryUnregistered(connections, card) && (
             <strong>
               {" · "}
               {card.repository_id == null
@@ -393,6 +399,7 @@ export default function BacklogView({
                 card={card}
                 busy={busy}
                 issueHref={hrefOf(card)}
+                unregistered={isStrayCard(card, connections)}
                 pendingIssue={pendingIssues.get(card.card_key)}
                 onConfirmIssueState={confirmPendingIssue}
                 onMutate={(patch) => {

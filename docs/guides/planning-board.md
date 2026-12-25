@@ -983,6 +983,16 @@ used, and which AIFactory project its build lands in. So a board with one
 repository behaves exactly as it did before this phase: one default, and nothing
 to choose.
 
+On a project's board, Backlog and pipeline, a card that names no repository but
+has an issue is listed under the repository its issue is in. If that issue is in
+no registered repository, a card that was on the default project only as a
+fallback is on no project: it is listed only under **All projects**, marked **No
+registered repository** (the compact **Done** column shows no mark). Register the
+repository in **Settings > Git integration**, then reload the page: the card
+moves to that repository's project. A card with no repository and no issue stays with the
+default. If project access limits which repositories you see, the card is not
+marked and stays where it was: the repository may only be hidden from you.
+
 If a tenant has **no** repositories at all, resolution falls back to the
 deployment's environment variables, which is the same one-release bridge phase 2
 introduced.

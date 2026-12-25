@@ -331,7 +331,9 @@ Revert the merge commit. No data or schema changes.
 
 ## Deviations
 
-None yet.
+- `status_for` also leaves out the result of a stage the card has not sent yet
+  (`_never_sent`). Without it a foreign failure stayed in the shared record and the build's
+  next report blocked the card.
 
 ## Evidence
 
@@ -356,3 +358,8 @@ None yet.
 - agy-plan r1 F3 card_key logged without sanitize_log => fixed (apps/backend/cfactory/card_intake.py, _log_ignored)
 - agy-plan r1 F4 table omits failed test and marked-ended stop => fixed (plan/2026-12-25-737-foreign-task-events.md: rows added; test_another_task_does_not_end_a_marked_run)
 - agy-plan r1 F5 re-run tests now pass through _other_task, not _reported_since => fixed (tests/test_card_stage_rerun.py: _rerunning sends the old failure with task id spec)
+- agy-diff r1: 4 findings
+- agy-diff r1 F1 [blocker] a foreign failure of a test that still waits blocks the card at the build's next report => fixed (tests/test_card_foreign_task.py::test_a_foreign_failed_test_does_not_block_the_running_build_later)
+- agy-diff r1 F2 some of the new tests also pass on dev => rejected: they guard the other rule, that a card's own report still counts; the evidence says how many fail on dev
+- agy-diff r1 F3 the test of a failed test sends only a build report => fixed (tests/test_card_foreign_task.py)
+- agy-diff r1 F4 the log line does not name the project => rejected: the task ids and the card are enough to find both; nothing depends on the line

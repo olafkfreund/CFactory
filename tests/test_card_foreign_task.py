@@ -227,6 +227,21 @@ def test_another_task_does_not_start_a_queued_test(client, cards, upstream, serv
     assert _state(cards, key) == ("queued", "in_progress")
 
 
+def test_a_foreign_failed_test_does_not_block_the_running_build_later(client, cards):
+    # The failure stays in the shared slice; the build's next report reads it again.
+    key = _card(client)["card_key"]
+    act(client, key, "run")
+    complete(client, "pfactory", "ev-plan")
+    assert _state(cards, key, "code") == ("dispatched", "in_progress")
+    assert _state(cards, key) == ("queued", "in_progress")
+
+    _event(client, "tfactory")
+    _event(client, "aifactory", "coding", task_id="task-7", event_id="ev-own")
+
+    assert _state(cards, key, "code") == ("dispatched", "in_progress")
+    assert _state(cards, key) == ("queued", "in_progress")
+
+
 @pytest.mark.parametrize("task_id", ["task-7", ""])
 def test_the_builds_own_report_still_starts_the_queued_test(client, cards, upstream, task_id):
     key = _waiting(client, cards, upstream)
@@ -241,6 +256,7 @@ def test_another_task_does_not_block_a_failed_test_again(client, cards):
     _event(client, "tfactory", task_id="task-7", event_id="ev-own", project_id=TF_PROJECT)
     cards.update(key, {"status": "backlog"})  # a person moved it
 
+    _event(client, "tfactory", event_id="ev-other-test")
     _event(client, "aifactory")
 
     assert _state(cards, key) == ("failed", "backlog")

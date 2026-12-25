@@ -198,3 +198,8 @@ an ordinary time. After a revert, run `full` for any project that last reported
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 the precision of the ChangedDate clause is not stated => rejected: the patch already uses _stamp, whole seconds rounded down
+- agy-plan r1 F2 no test for a project name with an apostrophe in the new query => fixed (tests/test_import_resume_jira_ado.py)
+- agy-plan r1 F3 the check for old text misses the prose in the sync guide => rejected: the patch rewrites that prose, and the diff shows it

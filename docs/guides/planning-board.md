@@ -1207,6 +1207,13 @@ on the session the event names (`task_id`) instead.
   key.
 - A session no card holds is looked up by key, as before. It does not settle a
   plan attempt that sent a different session.
+- Once a card's `plan` stage is `done` or `failed`, a session other than that
+  attempt's (an unknown or unnamed one, or an earlier one of the card) still updates the
+  live work item, but no longer changes the card's status. An attempt that
+  recorded no session id ignores only unnamed and earlier sessions. To show a
+  re-run made in PFactory itself, or to correct a card such a session already
+  moved, move the card by hand. A card with no `plan` record (planned outside
+  CFactory) follows its key as before.
 
 With multi-tenancy on, the session is searched in the event's tenant only:
 `X-Tenant-Id` on `/api/events`, or the org binding of the relay socket, else

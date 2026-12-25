@@ -1924,6 +1924,14 @@ def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     return bool(earlier) and item.pfactory.task_id in earlier
 
 
+def _foreign_to_finished(item: WorkItem, entry: dict[str, Any]) -> bool:
+    """Whether the PFactory slice is not from the session of a finished plan (#715)."""
+    if entry.get("status") not in (DONE, FAILED):
+        return False
+    # An empty id names no session.
+    return not item.pfactory.task_id or _stale(item, Stage.PLAN, entry)
+
+
 def _settle(  # noqa: PLR0913 — independent write options
     store: CardStore,
     card: Card,
@@ -2267,6 +2275,15 @@ def apply_status(  # noqa: PLR0913
     settled = _settle(cards, card, item, correlation_key=key)
     if settled.correlation_key != key:
         return None  # re-keyed since it was read: the event is no longer about it (#662)
+    if event is not None and event.service is Service.PFACTORY:
+        # #715: a foreign session on a finished plan that settled nothing moves nothing,
+        # not even through ``_advance``. The event names the session: a heartbeat
+        # leaves the slice's id standing.
+        sent_by = item.pfactory.model_copy(update={"task_id": event.task_id})
+        view = item.model_copy(update={"pfactory": sent_by})
+        plan = _entry(_runs(settled), Stage.PLAN.value)
+        if _foreign_to_finished(view, plan) and _runs(settled) == _runs(card):
+            return None
     advanced = _advance(
         cards, settled, settings=settings, transport=transport, on_dispatch=on_dispatch
     )
@@ -2276,10 +2293,13 @@ def apply_status(  # noqa: PLR0913
         seen = item
         for stage in SEQUENCE:
             entry = _entry(runs, stage.value)
-            if entry.get("status") == DISPATCHED and _stale(item, stage, entry):
+            # #715: a finished plan is not moved by a session it never sent either.
+            ended = stage is Stage.PLAN and _foreign_to_finished(item, entry)
+            if ended or (entry.get("status") == DISPATCHED and _stale(item, stage, entry)):
                 # #700: an earlier run's result must not block or finish the card.
                 name = STAGE_SERVICE[stage].value
-                slice_ = getattr(seen, name).model_copy(update={"status": "running"})
+                status = None if ended else "running"
+                slice_ = getattr(seen, name).model_copy(update={"status": status})
                 seen = seen.model_copy(update={name: slice_})
         return card_status_for(seen, remaining=owed, refused=_holds_refused(runs, seen))
 

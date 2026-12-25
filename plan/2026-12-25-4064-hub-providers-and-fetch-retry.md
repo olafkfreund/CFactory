@@ -114,3 +114,5 @@ None yet.
 - agy-plan r1 F2 the board's GitLab import has its own paging and does not use this list => fixed (plan/2026-12-25-4064-hub-providers-and-fetch-retry.md, Design)
 - agy-plan r1 F3 no test fails without the provider change => fixed (tests/test_hub_provider_lists.py)
 - agy-plan r1 F4 the pin's place on the hub's main is not checked before CI => fixed (plan/2026-12-25-4064-hub-providers-and-fetch-retry.md, Done when)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 the GitLab test does not read a second page => rejected: the hub tests paging; this test only shows that the copy has the fix

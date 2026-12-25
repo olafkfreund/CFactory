@@ -55,6 +55,7 @@ class Host:
         if not self.confidential and params.get("confidential") == "true":
             return httpx.Response(200, json=[])
         since = params.get("since") or params.get("updated_after")
+        assert not since or datetime.fromisoformat(since).microsecond == 0, since
         numbers = [
             n for n in self.stamps if not since or self.stamps[n] >= datetime.fromisoformat(since)
         ]

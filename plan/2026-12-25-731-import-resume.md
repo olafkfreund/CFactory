@@ -284,3 +284,6 @@ that last reported `truncated`.
 - agy-plan r1 F4 step 1 touches the confidential-list helper but is graded standard => fixed (plan/2026-12-25-731-import-resume.md tiers: states why; the confidential list sends the same requests as #724, with no order, no repeat check and the same page cap, and the new skip keeps all of it because it has no updated_after)
 - agy-plan r1 F5 no O2 test fails on the old code => fixed (plan/2026-12-25-731-import-resume.md: O2 is worded as a guard on the new read order, and Done when says these tests pass on the old code and fail on 'sort only')
 - agy-plan r1 F6 dependencies: [] contradicts #724 and #725 merging first => fixed (plan/2026-12-25-731-import-resume.md frontmatter lists both)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 the millisecond test does not show that whole seconds are sent => fixed (tests/test_import_resume.py, the stand-in host refuses anything else)
+- agy-diff r1 F2 an issue closed between two full pages of one second delays the next ones by a run => rejected: nothing is lost, the mark stays before them and the next run reads them

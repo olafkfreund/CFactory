@@ -3,7 +3,7 @@ status: draft
 issue: 737
 tiers:
   1: "standard - local new logic in the card status write-back, with regression tests"
-  2: "light - existing tests send the id their intake answered"
+  2: "standard - four existing test files send the id their intake answered"
   3: "light - one guide paragraph"
   4: "light - rerun the existing card model check and record it"
 reviewers:
@@ -16,6 +16,7 @@ files:
   - tests/test_card_stage_actions.py
   - tests/test_card_stage_build_branch.py
   - tests/test_card_poll_settle.py
+  - tests/test_card_stage_rerun.py
   - docs/guides/planning-board.md
   - verify/ledger.tsv
   - verify/history.tsv
@@ -26,7 +27,7 @@ dependencies: []
 # Plan: a report from another task does not move a card
 
 CFactory, branch `fix/737-unknown-task-failure` off `dev`. The PR says `Closes #737`, and
-states next to it that a stage the card has not sent still follows any report on the key (see Limits).
+states next to it that a factory with no dispatch record on the card still follows any report on the key (see Limits).
 
 All decisions: Decided by the manager on the owner's pre-approval of 2026-12-23.
 
@@ -35,7 +36,7 @@ All decisions: Decided by the manager on the owner's pre-approval of 2026-12-23.
 A card stage records the task id the factory answered (`upstream_id`, `listed_id`). Events are
 joined to a card by correlation key, not by that id. So another task on the same key moves the card.
 
-Confirmed on `dev` with #716 merged (3180322) by the new tests (13 of 16 fail on `dev` at 35d1f3d):
+Confirmed on `dev` with #716 merged (3180322) by the new tests (21 of 28 fail on the code before the change):
 
 | Stage and record | Another task's report does today | Guard today |
 | --- | --- | --- |
@@ -47,6 +48,9 @@ Confirmed on `dev` with #716 merged (3180322) by the new tests (13 of 16 fail on
 | Test, done | nothing | #716 |
 | Build, done | card `blocked` (failure) or `in_progress` (running) | none |
 | Build, failed | a foreign success lifts the card out of `blocked` | none |
+| Test, failed | the same lift; any foreign event writes `blocked` again over a person's move | none |
+| Build or test, stopped and marked ended | a foreign end is written as `ended` | none |
+| Test queued behind a finished build | any foreign AIFactory or TFactory event sends the test | none |
 
 Ids were checked against the factories: AIFactory answers and reports `<project>:<spec>`
 (`routes/from_issue.py`); TFactory answers `spec_id` and reports its task id, which is the spec id;
@@ -56,8 +60,11 @@ PFactory answers and reports the session id.
 
 - **O1.** A report from a task the card did not send does not settle a sent build or test, start the next stage or end a stop.
 - **O2.** It does not change the card status on account of a finished (done or failed) build or test.
-- **O3.** A stage with no recorded task id behaves as before.
+- **O3.** A stage that was sent with no recorded task id, or has no record, behaves as before.
 - **O4.** A task that reported before its id was recorded still settles the card at a later event.
+- **O5.** A report that is not the card's does not send a queued test, when it comes from a factory with
+  a dispatch record on the card. The build's own report, with a blank id or project too, is never
+  ignored (one TFactory case excepted, see Limits).
 
 ## Design
 
@@ -74,11 +81,20 @@ lets #716's done-test check read the project in that view).
 the ratchet's statement limit. `_log_ignored` writes one info line when a sent or stopping record
 ignores a report, as nothing else shows why.
 
-It is used in two places:
+`_other_task` is used in two places:
 
 1. `_stale` returns true for it. `_settle` then skips the record (sent or stopping), and
    `status_for` in `apply_status` reads a sent stage as `running`.
 2. `status_for` shows the record's own result for a `done` or `failed` record.
+
+`_advance` runs on any event, so the two places above do not cover it. `_not_this_cards` decides, for
+an AIFactory or TFactory event that settled nothing, that `apply_status` returns before `_advance`
+(as #715 does for PFactory), when the event's stage is:
+
+- done or failed, and `_other_task` is true of the event's own ids (a heartbeat leaves the slice's);
+- queued, with no `pressed` and no `claimed_at`: the card has sent nothing there, so the report is
+  not its own and must not send the stage. With either mark a send may have reached the factory, and
+  the report is read as before.
 
 All reports are ignored, not only failures: the issue asks that another task does not move the card,
 and a foreign success settles a build and starts its test, which is worse than a foreign failure.
@@ -87,14 +103,22 @@ Rejected:
 
 - Filtering events at ingress: the work item must still show every task, and later events re-read the slice.
 - Matching only failures: leaves the foreign success above, and needs an extra condition.
-- Guarding stages never sent (queued, or no record): there is no id to compare with. See Limits.
+- Ignoring a factory with no dispatch record: the card must still follow a verdict from further down
+  the pipeline. See Limits.
 
 Not changed: polling (it already matches by listed id), PFactory session lookup, the work item view.
 
 Limits:
 
-- A stage not sent yet, or a service the card never sent to, still follows any report on the key.
-  So a foreign failure can still block a card whose test is queued, or has no record.
+- A service with no dispatch record on the card still follows any report on the key. So a foreign
+  TFactory failure can still block a card that never asked for a test. Such a report can
+  also send a queued stage: a foreign PFactory report on a card with no `plan` record sends the queued
+  test of a finished build. The PR says this.
+- The store gives a TFactory report with no `project_id` the project of the last report with the same
+  task id. So if a same-id task of another project reported first, the card's own report with no
+  project is ignored: the two cannot be told apart there. Whether TFactory omits it in practice was
+  not checked against a live service. The PR says this.
+- A test that one factory started by itself while the card's test is queued does not move the card.
 - The work item holds one task per service. A foreign report that lands after the card's own report
   and before the card settled it hides it. Polling then settles it, but `CFACTORY_LIVE_PROGRESS` is
   off by default: the stage then stays `dispatched` until it is stopped or marked ended.
@@ -113,6 +137,7 @@ in the factories' source; no live service was asked. The log line names a mismat
 | O2 finished stages do not move the status | same file: finished build, failed build, failed test | pre-merge |
 | O3 no recorded id, as before | same file: `test_an_attempt_without_a_task_id_behaves_as_before` | pre-merge |
 | O4 early finish still settles | same file: `test_a_task_that_finished_before_it_was_recorded_still_settles` | pre-merge |
+| O5 queued test, own report | same file: queued test, own report (blank id), blank project, lapsed claim, foreign worker event | pre-merge |
 
 ## Steps
 
@@ -136,8 +161,45 @@ Merge order: #716 (on `dev` as 3180322), then #713, then this. Before step 1, br
        # Only TFactory records a project; the list blanks it when two projects hold the id.
        project = entry.get("upstream_project")
        return reported not in sent or bool(
-           project and slice_.extra.get("project_id") not in (None, project)
+           project and slice_.extra.get("project_id") not in (None, "", project)
        )
+   ```
+
+   Below `_other_task`:
+
+   ```python
+   def _not_this_cards(item: WorkItem, runs: dict[str, Any], event: CompletionEvent) -> bool:
+       """#737: whether an AIFactory or TFactory report is from another task than a
+       finished stage's, or about a stage the card still waits to send."""
+       stage = next((s for s in SEQUENCE if STAGE_SERVICE[s] is event.service), None)
+       if stage is None:
+           return False
+       entry = _entry(runs, stage.value)
+       if entry.get("status") == QUEUED:
+           # A press or a claim may have reached the factory: that report can be ours.
+           return not (entry.get("pressed") or entry.get("claimed_at"))
+       if entry.get("status") not in (DONE, FAILED):
+           return False
+       # The event names the task: a heartbeat leaves the slice's ids standing.
+       name = event.service.value
+       sent_by = getattr(item, name).model_copy(
+           update={"task_id": event.task_id, "extra": {"project_id": event.project_id}}
+       )
+       return _other_task(item.model_copy(update={name: sent_by}), stage, entry)
+   ```
+
+   In `apply_status`, fold #715's PFactory block and the new check into one return (the function is at
+   the return limit):
+
+   ```python
+       if event is not None:
+           if event.service is Service.PFACTORY:
+               # (#715 comment and body as today)
+               foreign = _foreign_to_finished(view, _entry(_runs(settled), Stage.PLAN.value))
+           else:
+               foreign = _not_this_cards(item, _runs(settled), event)  # #737: the same
+           if foreign and _runs(settled) == _runs(card):
+               return None
    ```
 
    First lines of `_stale`, before the `reran` branch (a re-run that has reported must not then take
@@ -163,7 +225,7 @@ Merge order: #716 (on `dev` as 3180322), then #713, then this. Before step 1, br
        if entry.get("status") in (DISPATCHED, STOPPING) and _other_task(item, stage, entry):
            logger.info(
                "card %s %s: ignored a report from task %s, sent %s",
-               card_key,
+               sanitize_log(card_key),
                stage.value,
                sanitize_log(getattr(item, STAGE_SERVICE[stage].value).task_id or ""),
                sanitize_log(str(entry.get("upstream_id") or entry.get("listed_id"))),
@@ -189,14 +251,18 @@ Merge order: #716 (on `dev` as 3180322), then #713, then this. Before step 1, br
            extra["project_id"] = event.project_id  # #737: it tells two projects' tasks apart
    ```
 
-   The test file (16 cases) reuses the fixtures of `test_card_stage_actions.py` and
+   The test file (28 cases) reuses the fixtures of `test_card_stage_actions.py` and
    `test_card_poll_settle.py`: a foreign `task-8` report against a sent build (`failed`, `stuck`,
    `completed`), a sent test (other id, other `project_id`), a plan, a done build (`failed`,
    `coding`), a failed build, a stopping build (set in the record), a record with both ids cleared,
    and an own-task report posted while the send is in flight (hook `upstream.calls.append`). Also: a
    re-run that has reported, then a `task-8` failure; a failed test, then a `task-8` `completed`; a
    record with only `listed_id`; a sent test on a key a second card claims, reported by another
-   project.
+   project. And: a queued test behind a result a person took (four foreign reports leave it queued; the
+   build's own, with its id or a blank one, sends it); a failed test on a card a person moved; a
+   stopped, marked-ended build; an own test report with a blank project. And: a claimed queued test
+   whose claim lapsed is still sent by a TFactory report; a foreign `phase: worker` event neither sends
+   a queued test nor blocks a failed build's moved card again.
    → verify by the tests below.
    Deps: none
    Traps: `tests` needs `-o "pythonpath=apps/backend tests"`; test events use `project_id`.
@@ -210,6 +276,9 @@ Merge order: #716 (on `dev` as 3180322), then #713, then this. Before step 1, br
      `task_id=upstream.overrides[CODE][1].get("task_id", "task-7")`.
    - `test_card_poll_settle.py`, `test_a_polled_status_is_the_one_an_event_leaves`: each event slice
      carries its own record's id, `task if s is settled else f"{task}-{s.value}"`.
+   - `test_card_stage_rerun.py`, `_rerunning`: the old run's late failure carries TFactory's id `spec`
+     (`_report(client, "ev-late", "failed")`). With `task-7` it would now be ignored as foreign, and
+     the re-run tests would pass without reaching `_reported_since`.
    → verify by `pytest tests/test_card_stage_actions.py tests/test_card_stage_build_branch.py tests/test_card_stage_rerun.py tests/test_card_poll_settle.py`
    Deps: 1
    Traps: #713 also edits tests; keep its changes.
@@ -223,8 +292,10 @@ Merge order: #716 (on `dev` as 3180322), then #713, then this. Before step 1, br
    > next stage, end a stop, or change the card's status on account of that stage; neither does the
    > same test id from another TFactory project. This also covers a task you started by hand: the
    > work item shows it, the card does not. If such a task replaced the card's own run and that run will
-> not report, stop the stage (and mark it ended if needed), then send it again from the card. A stage with no recorded task id (not sent yet, or sent
-   > before ids were kept) still follows any report on the key.
+> not report, stop the stage (and mark it ended if needed), then send it again from the card. While a stage is queued and was never sent, a report
+   > from its factory changes nothing and does not send it. A stage with no recorded task id
+   > otherwise (no dispatch record, or sent before ids were kept) still follows any report on the key, and a report from a factory with no record on the card can
+   > send a queued stage.
 
    The repository keeps no changelog and no API shape changes, so nothing else is updated.
    → verify by reading the section.
@@ -264,25 +335,11 @@ None yet.
 
 ## Evidence
 
-Trial, 2026-12-25 (not committed). On a copy of `dev` eec7163 with the diff: 2824 passed, 1 skipped,
-5 failed. The five are the three "stale" gate tests of step 4 and two that need a git checkout
-(`test_run_refuses_cfactory_from_outside_the_snapshot`,
-`test_the_prompts_this_service_actually_ships_would_trigger_a_deploy`). Without the fix, 13 of the
-16 new tests fail. With the guard moved below the `reran` branch, the re-run test fails.
-
-Recheck on `dev` 35d1f3d with the diff, `tests/test_card_*.py`: 627 passed, 4 failed (the three
-"stale" gate tests and `test_run_refuses_cfactory_from_outside_the_snapshot`). Without the fix, 13
-of the 16 new tests fail.
-
 ## Review triage
 
-| Finding | Result |
-|---|---|
-| Project guard did nothing in a scoped view | held; fixed in `card_scope`, with a test |
-| `apply_status` over the ratchet's statement limit | held on current `dev`; fixed with `_with_status` |
-| No test for the guard before `reran`, failed test, `listed_id` | held; three tests added |
-| Limits overstated polling | held; wording fixed |
-| Ignored report left no trace | held; one info line |
-| Guide lacked the way out for a replaced run | held; one sentence |
-| Test file has 16 cases, not 17 | held; counts fixed |
-| A card with an unsent test is still blocked by a foreign failure | held; kept (no id to compare), stated in the PR body |
+- agy-plan r1: 5 findings
+- agy-plan r1 F1 foreign AIFactory/TFactory events still reach _advance => fixed (apps/backend/cfactory/card_intake.py: _not_this_cards returns before _advance for a finished stage and for a queued stage never sent; tests/test_card_foreign_task.py, now with the foreign worker heartbeat and lapsed-claim cases)
+- agy-plan r1 F2 step 2 tiered light but edits three test files => fixed (plan/2026-12-25-737-foreign-task-events.md: step 2 is standard, now four test files)
+- agy-plan r1 F3 card_key logged without sanitize_log => fixed (apps/backend/cfactory/card_intake.py, _log_ignored)
+- agy-plan r1 F4 table omits failed test and marked-ended stop => fixed (plan/2026-12-25-737-foreign-task-events.md: rows added; test_another_task_does_not_end_a_marked_run)
+- agy-plan r1 F5 re-run tests now pass through _other_task, not _reported_since => fixed (tests/test_card_stage_rerun.py: _rerunning sends the old failure with task id spec)

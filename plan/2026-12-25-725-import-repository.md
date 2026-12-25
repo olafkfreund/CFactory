@@ -3,7 +3,7 @@ status: draft
 issue: 725
 tiers:
   1: "standard - local guard on stage dispatch and import binding, with regression tests"
-  2: "light - one line in the card editor, one helper and its test"
+  2: "standard - resolution rule mirrored in the frontend, four files, with tests"
   3: "light - one guide section"
   4: "light - reruns the recorded model, no code"
 reviewers:
@@ -68,9 +68,13 @@ that connection for unbound cards; see Known limits.
   case, then `intake_project` when one repository (or the default) names it.
   `card_scope.effective_repository_id` treats those paths as naming the
   repository too. Exact matches resolve as before.
+  An import of such a path (another letter case, or a non-default repository's
+  intake project) therefore now reads through that repository's connection, not
+  the default's, and with project grants needs `member` on its project.
 - `git_config.owns_project(target, project)`: true when `project`, in any letter
   case, is the target's repository path, or its issue side's work-item or intake
-  path. A target that names no path owns everything, so an unconfigured tenant
+  path. Spaces around `project` are ignored, as `resolve_repository` ignores
+  them. A target that names no path owns everything, so an unconfigured tenant
   behaves as before.
 - `issue_import.import_issues`: when the resolved repository does not own the
   imported project, pass `repository_id=None` and `project_id=None` to
@@ -89,7 +93,10 @@ that connection for unbound cards; see Known limits.
   this from a wrong binding. Setting the value back lifts it; the message and
   the guide say so.
 - Frontend: `issueRepositoryUnregistered` in `cards.ts` mirrors the rule from the
-  git connections the Backlog already loads. The card editor adds one line.
+  git connections the Backlog already loads (same trimming and letter case). The
+  card editor adds one line: "Not this issue’s repository" for a bound card, and
+  "No registered repository for this issue" for a card with none, whose
+  "Repository:" field shows the issue's own path.
 - #713, #715, #716 and #717 also change `card_intake.py`. The change there is
   one helper and three call sites; rebase keeps both.
 
@@ -143,12 +150,12 @@ names, at most a count. The list covers only the tenant of the MCP key.
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 Import binds nothing for an unregistered project | `test_unregistered_import_is_not_bound_and_every_stage_is_refused`, `test_repository_id_with_another_project_is_not_bound` | pre-merge |
-| O2 Stages refused, legitimate cards not | the other tests in `tests/test_import_repository.py` | pre-merge |
-| O3 The editor says so | `issueRepositoryUnregistered (#725)` in `cards.test.tsx`; `says when a card's issue is not in its repository` in `projectMounted.test.tsx` | pre-merge |
+| O2 `plan`, `code` and `test` refused, legitimate cards not | the other tests in `tests/test_import_repository.py`; `test` in `test_a_card_already_bound_to_the_default_is_refused` | pre-merge |
+| O3 The editor says so | `issueRepositoryUnregistered (#725)` in `cards.test.tsx`; `says when a card's issue is not in its repository` (bound and unbound) in `projectMounted.test.tsx` | pre-merge |
 
 ## Steps
 
-1. Backend. Add `tests/test_import_repository.py` and see seven of its ten tests
+1. Backend. Add `tests/test_import_repository.py` and see seven of its eleven tests
    fail. Then change the matching in `cards.py` and `card_scope.py`, add `owns_project` to `git_config.py`, use it in
    `issue_import.py`, and add `_repository_refusal` and its three call sites to
    `card_intake.py`. `start_sequence` needs `PLR0911` in its `noqa`.
@@ -156,10 +163,10 @@ names, at most a count. The list covers only the tenant of the MCP key.
    `test_card_stage_actions.py`, `ruff check`.
    Deps: none
    Traps: `intake_project` and a mixed connection's `work_item_project` are the
-   repository's own; the tests keep them so. The three that pass before the fix guard
+   repository's own; the tests keep them so. The four that pass before the fix guard
    against refusing too much.
    Skills: none
-2. Frontend. The helper, the editor line and four tests.
+2. Frontend. The helper, the editor line and five tests.
    Verify: `npx vitest run src/cards.test.tsx src/projectMounted.test.tsx`,
    `npx tsc --noEmit`.
    Deps: none
@@ -176,7 +183,9 @@ names, at most a count. The list covers only the tenant of the MCP key.
    Verify: `pytest tests/test_card_lifecycle_model.py`.
    Deps: 1
    Traps: three `test_gate_*` tests fail as "stale" until this step. Rerun it
-   again after any rebase that changes `card_intake.py`.
+   again after any rebase that changes a file in the
+   ledger row (`card_intake.py`, `cards.py`, `models.py`, `status_taxonomy.py`
+   among them).
    Skills: none
 
 ## Tests
@@ -195,3 +204,9 @@ Do not run their stages then, or delete them first.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 `test` stage refusal never tested => fixed (tests/test_import_repository.py, test_a_card_already_bound_to_the_default_is_refused now asserts TEST is refused on a card with a finished code stage; plan O2 row names it)
+- agy-plan r1 F2 step 2 tiered light but is standard => fixed (plan/2026-12-25-725-import-repository.md, tiers 2)
+- agy-plan r1 F3 editor warning contradicts itself on an unbound card => fixed (apps/frontend-web/src/BacklogView.tsx says 'No registered repository for this issue' when repository_id is null; both cases in projectMounted.test.tsx; plan Design)
+- agy-plan r1 F4 refusal does not strip the issue path as resolve_repository does => fixed (apps/backend/cfactory/git_config.py owns_project strips; the frontend mirror in cards.ts trims; test_spaces_around_the_issue_path_do_not_refuse_the_card and a line in cards.test.tsx; plan Design)

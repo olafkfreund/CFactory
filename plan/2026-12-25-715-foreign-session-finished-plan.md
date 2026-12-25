@@ -208,6 +208,15 @@ Revert the commit. No data or schema change.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_card_pfactory_foreign_session.py` on dev → 13 failed, 3 passed
+- 1: `pytest tests/test_card_pfactory_foreign_session.py` → 16 passed
+- 1: `pytest tests` in four parts, before step 3 → 2732 passed, 1 skipped, 4 failed; three are the stale model evidence that step 3 refreshes, the fourth (test_run_refuses_cfactory_from_outside_the_snapshot) fails on dev here too
+- 2: docs/guides/planning-board.md
+- 3: `factory verify run model-cfactory-card-lifecycle` → holds
+- 3: `pytest tests/test_card_lifecycle_model.py` → 42 passed, 1 failed (the known local failure)
+- O1: `pytest tests/test_card_pfactory_foreign_session.py` → 16 passed
+- O2: `pytest tests/test_card_pfactory_foreign_session.py` → 16 passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings

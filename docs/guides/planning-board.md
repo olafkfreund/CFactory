@@ -349,6 +349,26 @@ To stop an attempt from `dispatch_receipt`, pass its `stage`, `run_id` and
 A stale revision is refused with `revision_mismatch`. Read the attempt again
 with `cfactory_get_card_stage_run` before retrying with its current revision.
 
+### Which code the test stage verifies
+
+The `test` stage asks TFactory to verify the branch of the card's build (`ref`),
+however the test is started. TFactory reads that branch and pushes nothing to it.
+AIFactory's completion event names no branch, so CFactory derives it from the
+task id AIFactory answered: `aifactory/<spec id>`.
+
+- If no branch can be derived (AIFactory answered no task id, or the card now
+  points at another project or repository than the one it was built in), nothing
+  is sent:
+  the `test` attempt is `failed`, the card `blocked`, and the detail says why.
+  TFactory's default branch is never tested instead.
+- If the branch is not on the remote when TFactory fetches it, TFactory reports
+  that run as not run. A second send is refused while that task exists: delete it
+  in TFactory before testing again.
+- Once the pull request is merged and its branch deleted, the card's test can no
+  longer verify it: start the test in TFactory on the default branch.
+- A card with no completed build cannot be tested from the card
+  (`no_build_to_verify`).
+
 ### Stopping a running stage from the board
 
 A card whose `plan`, `code` or `test` stage is `dispatched` or `stopping` shows
@@ -444,8 +464,9 @@ same task again:
   description or criteria changed, nothing is recovered and the new attempt is
   `failed`: delete the task in TFactory first. A run sent before this version did
   not record the card's text, so it is re-run without that check.
-- If the card's `code` stage was sent again after the earlier test, nothing is
-  recovered: start the test in TFactory.
+- If the card's `code` stage was sent again after the earlier test, or the
+  earlier test did not ask for this build's branch (any run sent before that was
+  added), nothing is recovered: start the test in TFactory.
 - A re-run that ends `failed` can be run again. If TFactory's answer to the
   re-run is lost, the attempt is `failed` although the run may be going; look in
   TFactory.

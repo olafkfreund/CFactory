@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 736
 tiers:
   1: "standard - local read and mark logic in two files, with regression tests on mock hosts"

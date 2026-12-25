@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 716
 tiers:
   1: "standard - new mapping rule used by the event and poll paths, with regression tests"

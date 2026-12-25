@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 715
 tiers:
   1: "standard — a narrower status write-back rule, with a regression check"

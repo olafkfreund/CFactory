@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 709
 spec: spec/2026-12-23-709-unbound-socket-default-tenant.md
 tiers:
@@ -129,3 +129,9 @@ Revert the commit. No data or schema changes.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 the note on the socket fixture names the wrong caller => fixed (ee07b7c)
+- agy-plan r1 F2 no test that a default client still gets its push => fixed (ee07b7c)
+- agy-plan r1 F3 how the multi-off test raises the error is not said => rejected: the test itself shows it, it replaces the store's upsert
+- agy-plan r1 F4 two line numbers are off by one => rejected: the text of each line is named too

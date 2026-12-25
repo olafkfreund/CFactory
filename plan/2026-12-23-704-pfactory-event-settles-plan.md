@@ -177,6 +177,17 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_card_pfactory_event.py` with the code of dev → 23 failed, 14 passed
+- 1: 71397dd
+- 1: `pytest` over the whole of tests/ in four parts, before step 3 → 2612 passed, 1 skipped, 4 failed (three stale gates that step 3 clears; test_run_refuses_cfactory_from_outside_the_snapshot, which fails on dev on this machine too)
+- 2: docs/guides/planning-board.md
+- 3: 0fba6ab
+- 3: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest tests/test_card_pfactory_event.py` → 37 passed
+- O2: `pytest tests/test_card_pfactory_event.py` → 37 passed
+- O3: `pytest tests/test_card_pfactory_event.py` → 37 passed
+- O4: `pytest tests/test_card_pfactory_event.py` → 37 passed
+
 ## Review triage
 
 - agy-plan r1: 5 findings

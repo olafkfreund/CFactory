@@ -1924,6 +1924,31 @@ def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     return bool(earlier) and item.pfactory.task_id in earlier
 
 
+def _late_failure(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
+    """#716: TFactory's failure event about this attempt, after a poll settled it."""
+    return (
+        event is not None
+        and entry.get("status") == DONE
+        and event.task_id in (entry.get("upstream_id"), entry.get("listed_id"))
+        and event.project_id in (None, entry.get("upstream_project"))
+    )
+
+
+def _other_tasks_test(item: WorkItem, entry: dict[str, Any]) -> bool:
+    """#716: the TFactory slice is not about the finished test's task."""
+    reported = item.tfactory.task_id
+    sent = entry.get("upstream_id") or entry.get("listed_id")
+    if entry.get("status") != DONE or not sent or not item.tfactory.status:
+        return False
+    # No project on the slice is not the record's: the list blanks it when two
+    # projects hold the id.
+    return (
+        not reported
+        or reported not in (entry.get("upstream_id"), entry.get("listed_id"))
+        or item.tfactory.extra.get("project_id") != entry.get("upstream_project")
+    )
+
+
 def _settle(  # noqa: PLR0913 — independent write options
     store: CardStore,
     card: Card,
@@ -1932,6 +1957,7 @@ def _settle(  # noqa: PLR0913 — independent write options
     *,
     polled: bool = False,
     correlation_key: str | None = None,
+    late_fail: CompletionEvent | None = None,
 ) -> Card:
     """Move every in-flight stage record to its terminal state from the timeline.
 
@@ -1971,10 +1997,14 @@ def _settle(  # noqa: PLR0913 — independent write options
                     detail = f"upstream ended: {status}"
                     update = {"status": STOPPED, "detail": detail, "ended": status}
                     card_fields = {"status": "blocked"}
-            elif entry.get("status") != DISPATCHED:
+            elif entry.get("status") != DISPATCHED and not (
+                stage is Stage.TEST and _late_failure(late_fail, entry)
+            ):
                 continue
             elif is_failure_or_stuck(status):
-                update = {"status": FAILED, "detail": status}
+                extra = getattr(item, STAGE_SERVICE[stage].value).extra
+                reason = extra.get("halt_reason") if extra.get("outcome") else None
+                update = {"status": FAILED, "detail": f"{status}: {reason}" if reason else status}
             elif is_done(status):
                 update = {"status": DONE, "detail": status}
             if update:
@@ -2264,7 +2294,14 @@ def apply_status(  # noqa: PLR0913
     # #684: card keys repeat across tenants. Every read and write below is the card's tenant's.
     cards = cards.scoped(card.tenant_id)
     key = item.correlation_key
-    settled = _settle(cards, card, item, correlation_key=key)
+    late_fail = (
+        event
+        if event is not None
+        and event.service == Service.TFACTORY
+        and event.status.startswith("verify_failed")
+        else None
+    )
+    settled = _settle(cards, card, item, correlation_key=key, late_fail=late_fail)
     if settled.correlation_key != key:
         return None  # re-keyed since it was read: the event is no longer about it (#662)
     advanced = _advance(
@@ -2281,6 +2318,10 @@ def apply_status(  # noqa: PLR0913
                 name = STAGE_SERVICE[stage].value
                 slice_ = getattr(seen, name).model_copy(update={"status": "running"})
                 seen = seen.model_copy(update={name: slice_})
+            elif stage is Stage.TEST and _other_tasks_test(item, entry):
+                # #716: another task on the key does not move a done test.
+                slice_ = seen.tfactory.model_copy(update={"status": _RECORD_SLICE[DONE]})
+                seen = seen.model_copy(update={"tfactory": slice_})
         return card_status_for(seen, remaining=owed, refused=_holds_refused(runs, seen))
 
     status = status_for(_runs(advanced))

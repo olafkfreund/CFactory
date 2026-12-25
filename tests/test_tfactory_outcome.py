@@ -1,0 +1,261 @@
+"""#716: TFactory's ``outcome`` decides whether a finished verify counts as done."""
+
+# ruff: noqa: F811 — pytest fixtures imported from the card tests
+
+from __future__ import annotations
+
+import pytest
+from cfactory.adapters.tfactory import TFactoryAdapter
+from cfactory.models import CompletionEvent, Service, ServiceState
+from test_card_poll_settle import (  # noqa: F401 — fixtures
+    TF_PROJECT,
+    _listing,
+    _no_grace,
+    _state,
+    _testing,
+    poll,
+    upstream,
+)
+from test_card_stage_actions import (  # noqa: F401 — fixtures
+    _entry,
+    _restore_keystore,
+    audit,
+    cards,
+    client,
+    items,
+)
+
+REASON = "product_failed: 7 generated tests failed against the product"
+
+
+def _send(client, status="triaged", event_id="ev-test", **extra):
+    body = {
+        "id": event_id,
+        "correlation_key": "task-7",
+        "service": "tfactory",
+        "task_id": "task-7",
+        "status": status,
+        **extra,
+    }
+    resp = client.post("/api/events", json=body)
+    assert resp.status_code == 200, resp.text
+
+
+def _row(outcome=None, status="triaged", at="2030-01-01T00:00:00+00:00"):
+    extra = {} if outcome is None else {"outcome": outcome}
+    return _listing(
+        TFactoryAdapter,
+        spec_id="task-7",
+        project_id=TF_PROJECT,
+        status=status,
+        updated_at=at,
+        **extra,
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome", "expected"),
+    [
+        ("triaged", None, "triaged"),
+        ("triaged", "success", "triaged"),
+        ("triaged", "failure", "verify_failed"),
+        ("triaged", "something_new", "verify_failed"),
+        ("triaged", 7, "verify_failed"),
+        ("triaged", "human_review", "verify_failed_attention"),
+        ("triaged_empty", "empty", "verify_failed_empty"),
+        ("generated_empty", "failure", "verify_failed"),
+        ("triager_failed", "failure", "triager_failed"),
+        ("stuck", "failure", "stuck"),
+        ("generating", "failure", "generating"),
+    ],
+)
+def test_the_event_status_follows_the_outcome(status, outcome, expected):
+    event = CompletionEvent(
+        correlation_key="1", service=Service.TFACTORY, task_id="t", status=status, outcome=outcome
+    )
+    assert event.status == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"),
+    [("triaged", "failure"), ("triaged_empty", "empty"), ("triaged", "human_review")],
+)
+def test_a_failed_verify_blocks_the_card_and_says_why(client, cards, status, outcome):
+    key = _testing(client, cards)
+
+    _send(client, status, outcome=outcome, halt_reason=REASON)
+
+    assert _state(cards, key) == ("failed", "blocked")
+    assert REASON in _entry(cards, key, "test")["detail"]
+
+
+def test_an_event_without_outcome_behaves_as_before(client, cards):
+    key = _testing(client, cards)
+
+    _send(client)
+
+    assert _state(cards, key) == ("done", "done")
+    assert _entry(cards, key, "test")["detail"] == "triaged"
+
+
+def test_a_polled_failure_blocks_the_card(client, cards, poll):
+    key = _testing(client, cards)
+
+    poll(_row("failure"))
+
+    assert _state(cards, key) == ("failed", "blocked")
+
+
+@pytest.mark.parametrize("outcome", [None, "success"])
+def test_a_poll_does_not_undo_a_failed_verify(client, cards, items, outcome):
+    """TFactory's list leaves out the gates the event applies (ceiling, review)."""
+    _testing(client, cards)
+    _send(client, outcome="failure", halt_reason=REASON, phase="triager_complete")
+    row = _row(outcome).list_items()[0]
+
+    items.upsert_snapshot(
+        "task-7",
+        Service.TFACTORY,
+        ServiceState(task_id="task-7", status=row.status, phase="triager_complete"),
+    )
+
+    slice_ = items.get("task-7").tfactory
+    assert slice_.status == "verify_failed"
+    assert slice_.extra["halt_reason"] == REASON
+
+
+def test_a_poll_does_not_undo_a_failed_generated_empty(client, cards, items):
+    """The list sends no outcome for ``generated_empty``."""
+    _testing(client, cards)
+    _send(client, "generated_empty", outcome="failure", halt_reason=REASON)
+
+    items.upsert_snapshot(
+        "task-7", Service.TFACTORY, ServiceState(task_id="task-7", status="generated_empty")
+    )
+
+    slice_ = items.get("task-7").tfactory
+    assert slice_.status == "verify_failed"
+    assert slice_.extra["halt_reason"] == REASON
+
+
+def test_a_rerun_replaces_a_failed_verify(client, cards, items):
+    _testing(client, cards)
+    _send(client, outcome="failure")
+    for status in ("generating", "triaged"):
+        items.upsert_snapshot(
+            "task-7", Service.TFACTORY, ServiceState(task_id="task-7", status=status)
+        )
+
+    assert items.get("task-7").tfactory.status == "triaged"
+
+
+def test_a_late_failure_event_fails_a_polled_done_test(client, cards, poll):
+    """A poll can settle the stage before the event that names the gate arrives."""
+    key = _testing(client, cards)
+    poll(_row("success"))
+    assert _state(cards, key) == ("done", "done")
+
+    _send(client, outcome="human_review", halt_reason=REASON)
+
+    assert _state(cards, key) == ("failed", "blocked")
+    assert REASON in _entry(cards, key, "test")["detail"]
+
+
+@pytest.mark.parametrize("other", [{"task_id": "task-8"}, {"project_id": "other-project"}])
+def test_a_late_failure_of_another_task_leaves_a_done_test(client, cards, poll, other):
+    key = _testing(client, cards)
+    poll(_row("success"))
+
+    _send(client, outcome="failure", **other)
+
+    assert _state(cards, key) == ("done", "done")
+    # Nor does a later event of another stage, which reads the same slice.
+    _send(client, "completed", "ev-late", service="aifactory", task_id="code-1")
+    assert _state(cards, key) == ("done", "done")
+
+
+def test_a_listed_failure_without_a_phase_keeps_the_reason(client, cards, items):
+    _testing(client, cards)
+    _send(client, outcome="failure", halt_reason=REASON, phase="triager_complete")
+
+    items.upsert_snapshot(
+        "task-7", Service.TFACTORY, ServiceState(task_id="task-7", status="verify_failed")
+    )
+
+    slice_ = items.get("task-7").tfactory
+    assert slice_.phase == "triager_complete"
+    assert slice_.extra["halt_reason"] == REASON
+
+
+@pytest.mark.parametrize("service", [Service.PFACTORY, Service.AIFACTORY])
+def test_only_tfactory_outcome_rewrites_a_status(service):
+    event = CompletionEvent(
+        correlation_key="1", service=service, task_id="t", status="completed", outcome="failure"
+    )
+    assert event.status == "completed"
+
+
+def test_another_tasks_poll_replaces_a_failed_verify(client, cards, items):
+    _testing(client, cards)
+    _send(client, outcome="failure")
+
+    items.upsert_snapshot(
+        "task-7", Service.TFACTORY, ServiceState(task_id="task-8", status="triaged")
+    )
+
+    assert items.get("task-7").tfactory.status == "triaged"
+
+
+def test_a_held_verify_keeps_its_phase(client, cards, items):
+    _testing(client, cards)
+    _send(client, outcome="failure", halt_reason=REASON, phase="triager_complete")
+
+    items.upsert_snapshot(
+        "task-7",
+        Service.TFACTORY,
+        ServiceState(task_id="task-7", status="triaged", phase="other"),
+    )
+
+    slice_ = items.get("task-7").tfactory
+    assert (slice_.status, slice_.phase) == ("verify_failed", "triager_complete")
+    assert slice_.extra["halt_reason"] == REASON
+
+
+def test_the_halt_reason_is_bounded():
+    event = CompletionEvent(
+        correlation_key="1",
+        service=Service.TFACTORY,
+        task_id="t",
+        status="triaged",
+        halt_reason="x" * 600,
+    )
+    assert len(event.halt_reason) == 500
+
+
+@pytest.mark.parametrize("project", [{"project_id": "other-project"}, {}])
+def test_another_projects_polled_failure_leaves_a_done_test(client, cards, items, poll, project):
+    key = _testing(client, cards)
+    poll(_row("success"))
+    # No project at all is what the adapter sends when two projects hold the id.
+    items.upsert_snapshot(
+        "task-7",
+        Service.TFACTORY,
+        ServiceState(task_id="task-7", status="verify_failed", extra=project),
+    )
+
+    _send(client, "completed", "ev-late", service="aifactory", task_id="code-1")
+
+    assert _state(cards, key) == ("done", "done")
+
+
+def test_another_projects_failed_verify_is_not_held(client, cards, items):
+    _testing(client, cards)
+    _send(client, outcome="failure", project_id="other-project")
+
+    items.upsert_snapshot(
+        "task-7",
+        Service.TFACTORY,
+        ServiceState(task_id="task-7", status="triaged", extra={"project_id": TF_PROJECT}),
+    )
+
+    assert items.get("task-7").tfactory.status == "triaged"

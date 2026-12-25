@@ -517,6 +517,8 @@
               "project_id": null,
               "status": "planned",
               "phase": "plan",
+              "outcome": null,
+              "halt_reason": null,
               "time": "2026-06-04T12:00:00Z",
               "updated_at": "1970-01-01T00:00:00Z",
               "usage": {
@@ -595,6 +597,8 @@
               "project_id": null,
               "status": "coding",
               "phase": "code",
+              "outcome": null,
+              "halt_reason": null,
               "time": "2026-06-04T12:00:00Z",
               "updated_at": "1970-01-01T00:00:00Z",
               "usage": {
@@ -656,6 +660,8 @@
               "project_id": null,
               "status": "triaged",
               "phase": "test",
+              "outcome": null,
+              "halt_reason": null,
               "time": "2026-06-04T12:00:00Z",
               "updated_at": "1970-01-01T00:00:00Z",
               "usage": {
@@ -979,6 +985,8 @@
           "project_id": null,
           "status": "planned",
           "phase": "plan",
+          "outcome": null,
+          "halt_reason": null,
           "time": "2026-06-04T12:00:00Z",
           "updated_at": "1970-01-01T00:00:00Z",
           "usage": {
@@ -1057,6 +1065,8 @@
           "project_id": null,
           "status": "coding",
           "phase": "code",
+          "outcome": null,
+          "halt_reason": null,
           "time": "2026-06-04T12:00:00Z",
           "updated_at": "1970-01-01T00:00:00Z",
           "usage": {
@@ -1118,6 +1128,8 @@
           "project_id": null,
           "status": "triaged",
           "phase": "test",
+          "outcome": null,
+          "halt_reason": null,
           "time": "2026-06-04T12:00:00Z",
           "updated_at": "1970-01-01T00:00:00Z",
           "usage": {

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 710
 intent: intent/2026-12-23-710-work-item-key-per-tenant.md
 ---

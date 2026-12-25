@@ -122,6 +122,10 @@ discard without the field.
 - 2: docs/guides/planning-board.md
 - 3: db4566d
 - 3: `factory verify run model-cfactory-card-lifecycle` → holds
+- O1: `pytest tests/test_card_stage_discard_status.py` → 8 passed
+- O2: `pytest tests/test_card_stage_discard_status.py` → 8 passed
+- O3: `pytest tests/test_card_stage_discard_status.py` → 8 passed
+- O4: `pytest tests/test_card_stage_discard_status.py` → 8 passed
 
 ## Review triage
 
@@ -129,3 +133,4 @@ discard without the field.
 - agy-plan r1 F1 a mismatch answer without a status gives an odd sentence => rejected: PFactory always sends the status with this code, and the plan is kept either way
 - agy-plan r1 F2 the check of step 1 omits the type check => fixed (7e06ccd)
 - agy-plan r1 F3 the intent speaks of tests that do not exist yet => fixed (7e06ccd)
+- agy-diff r1: 0 findings

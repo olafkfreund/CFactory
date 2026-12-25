@@ -27,6 +27,12 @@ def _settings(monkeypatch):
     monkeypatch.setattr(card_intake, "get_settings", lambda: Settings(intake_project_id="proj-1"))
 
 
+@pytest.fixture(autouse=True)
+def _claims_lapse_at_once(monkeypatch):
+    """Two sends of one stage reach upstream only after a claim lapsed (#713)."""
+    monkeypatch.setattr(card_intake, "_STOP_RELAY_GRACE_S", 0)
+
+
 def _run(cards, audit, key, during, ids=None, body=None, stage="code"):  # noqa: PLR0913
     """Run one stage; ``during`` happens while its request is upstream."""
     ids = ids or count(1)
@@ -53,13 +59,12 @@ def _orphans(audit):
 
 
 @pytest.mark.parametrize("queued", [False, True])
-def test_the_losing_send_leaves_its_upstream_id(cards, audit, monkeypatch, queued):
+def test_the_losing_send_leaves_its_upstream_id(cards, audit, queued):
     key = cards.create(CardCreate(title="Two senders", tier="low")).card_key
     if queued:  # the second sender arrives after the first one's claim lapsed
         card_intake._write_runs(
             cards, cards.get(key), {"code": {"run_id": "q1", "status": "queued"}}
         )
-        monkeypatch.setattr(card_intake, "_STOP_RELAY_GRACE_S", 0)
     calls = []
     call = _run(cards, audit, key, lambda: calls.append(call()))
 

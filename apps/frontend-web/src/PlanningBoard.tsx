@@ -126,7 +126,7 @@ export default function PlanningBoard({
                         void mutate(card.card_key, patch);
                       }}
                       onStage={(action) => {
-                        void runStage(card.card_key, action);
+                        return runStage(card.card_key, action);
                       }}
                       onStop={(stage, markEnded) => stopStage(card, stage, markEnded)}
                     />

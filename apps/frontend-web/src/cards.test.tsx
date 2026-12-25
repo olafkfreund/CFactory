@@ -293,7 +293,7 @@ describe("card components", () => {
       updated_at: "2026-07-26T10:00:00Z",
     };
     const html = renderToStaticMarkup(
-      <CardBody card={doneCard} busy={false} compact onMutate={noop} onStage={noop} />,
+      <CardBody card={doneCard} busy={false} compact onMutate={noop} onStage={async () => {}} />,
     );
     expect(html).toContain("FCT-42");
     expect(html).toContain("Ship the planning board");
@@ -308,7 +308,7 @@ describe("card components", () => {
 
     // Full card (or Backlog done card without compact) keeps priority arrows and stage buttons.
     const fullDone = renderToStaticMarkup(
-      <CardBody card={doneCard} busy={false} onMutate={noop} onStage={noop} />,
+      <CardBody card={doneCard} busy={false} onMutate={noop} onStage={async () => {}} />,
     );
     expect(fullDone).toContain("Raise priority of FCT-42");
     expect(fullDone).toContain("Plan FCT-42");
@@ -446,7 +446,7 @@ describe("stage action buttons", () => {
     const bare = renderToStaticMarkup(<CardBody card={CARD} busy={false} onMutate={noop} />);
     expect(bare).not.toContain("Plan FCT-42");
     const staged = renderToStaticMarkup(
-      <CardBody card={CARD} busy={false} onMutate={noop} onStage={noop} />,
+      <CardBody card={CARD} busy={false} onMutate={noop} onStage={async () => {}} />,
     );
     for (const label of ["Plan FCT-42", "Code FCT-42", "Test FCT-42", "Run all FCT-42"]) {
       expect(staged).toContain(label);
@@ -455,7 +455,7 @@ describe("stage action buttons", () => {
 
   it("disables a blocked action and puts the reason on it", () => {
     const html = renderToStaticMarkup(
-      <CardBody card={CARD} busy={false} onMutate={noop} onStage={noop} />,
+      <CardBody card={CARD} busy={false} onMutate={noop} onStage={async () => {}} />,
     );
     // No build yet, so Test must be unpressable with the reason visible.
     expect(html).toMatch(/nothing built to verify yet[^>]*disabled|disabled[^>]*nothing built/);
@@ -463,7 +463,7 @@ describe("stage action buttons", () => {
 
   it("shows each stage's dispatch record so the state is readable", () => {
     const html = renderToStaticMarkup(
-      <CardBody card={BUILT} busy={false} onMutate={noop} onStage={noop} />,
+      <CardBody card={BUILT} busy={false} onMutate={noop} onStage={async () => {}} />,
     );
     expect(html).toContain("code · done");
   });

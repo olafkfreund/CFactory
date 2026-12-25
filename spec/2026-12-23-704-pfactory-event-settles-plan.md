@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 704
 intent: intent/2026-12-23-704-pfactory-event-settles-plan.md
 ---

@@ -519,7 +519,7 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "card's stage_runs). A stale identity stops nothing: the answer is outcome "
             "'refused' with a reason (run_not_found, revision_mismatch, already_terminal, "
             "stop_in_progress, not_stoppable, or upstream_refused when the factory "
-            "answered 409, with its sentence in 'detail'). Otherwise outcome is 'stopped', or "
+            "refused, with why in 'detail'). Otherwise outcome is 'stopped', or "
             "'stop_accepted' when the upstream has not confirmed the stop (see reason). "
             "mark_ended=true says a person checked that the run is over: the stop is sent "
             "again first; a test run is then marked stopped after a 404, or when it got no "

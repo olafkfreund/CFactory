@@ -60,6 +60,8 @@ class Upstream:
             self.calls.append((path, json.loads(request.content or b"{}")))
             pfactory = self.canned and path.startswith("/api/plan/sessions")
             answer = PF_SESSION_ANSWER if pfactory else self.body
+            if pfactory and path.endswith("/discard"):  # the discarded session
+                answer = {**PF_SESSION_ANSWER, "status": "discarded"}
             code, body = self.overrides.get(path, (self.status_code, answer))
             return httpx.Response(code, json=body)
 

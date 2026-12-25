@@ -1576,6 +1576,44 @@ def _relay_stop(
 # #700: PFactory lets a session be discarded from any status, and that would
 # rewrite the record of a plan a person already accepted.
 _PLAN_ACCEPTED = frozenset({"approved", "emitted"})
+_PLAN_KEPT = "the plan is already {}; PFactory keeps it"
+
+
+def _discard_refused(
+    relay: dict[str, Any], found: str
+) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """What a discard PFactory did not do means for the stop (#706)."""
+    body = relay.get("body")
+    said = body.get("detail") if isinstance(body, dict) else None
+    code = relay.get("status_code")
+    # A PFactory without #1271 names ``expected_status`` as an unknown field.
+    if (
+        code == 422  # noqa: PLR2004 — the HTTP status itself
+        and isinstance(said, list)
+        and any(
+            isinstance(err, dict)
+            and err.get("type") == "extra_forbidden"
+            and err.get("loc") == ["body", "expected_status"]
+            for err in said
+        )
+    ):
+        detail = (
+            "this PFactory is too old to discard a plan only in the status just read, "
+            "so nothing was discarded; update PFactory, then stop again"
+        )
+    elif code != 409:  # noqa: PLR2004 — the HTTP status itself
+        return False, "upstream_unconfirmed", relay
+    elif not (isinstance(said, dict) and said.get("code") == "status_mismatch"):
+        return False, "upstream_refused", relay
+    else:
+        now = str(said.get("status"))
+        if now == "discarded":
+            return True, None, relay
+        if now in _PLAN_ACCEPTED:
+            detail = _PLAN_KEPT.format(now)
+        else:
+            detail = f"the plan is now {now}, not {found}; nothing was discarded, stop again"
+    return False, "upstream_refused", {**relay, "body": {"detail": detail}}
 
 
 def _discard_plan(
@@ -1586,7 +1624,8 @@ def _discard_plan(
     transport: httpx.BaseTransport | None,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     """Stop a plan by discarding its PFactory session (#700). Answers like
-    :func:`_relay_stop`. PFactory refuses with 409 while a run holds the session."""
+    :func:`_relay_stop`. PFactory refuses with 409 while a run holds the session,
+    or when it no longer has the status that was read (#706)."""
     sid = quote(str(_session_id(entry)), safe="")
     key = card.correlation_key or card.card_key
 
@@ -1602,8 +1641,6 @@ def _discard_plan(
         )
         return execute_action(action, settings=settings, transport=transport)
 
-    # shortcut: read, then discard. A session approved in between is discarded
-    # too, until PFactory's discard takes an expected status.
     probe = send("GET", PF_SESSION, {})
     body = probe.get("body")
     found = body.get("status") if probe.get("ok") and isinstance(body, dict) else None
@@ -1612,15 +1649,14 @@ def _discard_plan(
         # is not an attempted stop (no ``steps``).
         return False, "upstream_unconfirmed", {"status_code": probe.get("status_code", 0)}
     if found in _PLAN_ACCEPTED:
-        detail = f"the plan is already {found}; PFactory keeps it"
+        detail = _PLAN_KEPT.format(found)
         return False, "upstream_refused", {"status_code": 409, "body": {"detail": detail}}
     reason = f"Stopped from CFactory: run {entry.get('run_id')} of {card.card_key}"
-    relay = send("POST", PF_SESSION_DISCARD, {"actor": "cfactory", "reason": reason})
+    payload = {"actor": "cfactory", "reason": reason, "expected_status": found}
+    relay = send("POST", PF_SESSION_DISCARD, payload)
     if relay.get("ok"):
         return True, None, relay
-    if relay.get("status_code") == 409:  # noqa: PLR2004 — the HTTP status itself
-        return False, "upstream_refused", relay
-    return False, "upstream_unconfirmed", relay
+    return _discard_refused(relay, found)
 
 
 def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport settings
@@ -1647,8 +1683,8 @@ def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport 
     callers cannot both relay it and a caller holding an old revision stops
     nothing. Returns ``{outcome, reason, detail, revision, service, relay}``. A
     refusal (``outcome == "refused"``) wrote nothing and called nothing, except
-    ``upstream_refused``: the upstream answered 409, the reservation is taken back
-    and ``detail`` carries its sentence.
+    ``upstream_refused``: the upstream refused (409, or a PFactory too old for
+    ``expected_status``), the reservation is taken back and ``detail`` says why.
     """
     verdict: tuple[str, dict[str, Any] | None] = ("run_not_found", None)
     before: dict[str, Any] = {}

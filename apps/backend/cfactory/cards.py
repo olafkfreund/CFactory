@@ -929,6 +929,23 @@ class CardStore:
         with self._session() as session:
             return [self._card(row) for row in session.scalars(stmt)]
 
+    def list_by_plan_session(self, session_id: str) -> list[Card]:
+        """Cards whose current plan attempt is PFactory session ``session_id`` (#704).
+
+        Soft-deleted cards too: their attempts still claim ids, as for the poll.
+        """
+        plan = CardRow.stage_runs["plan"]
+        # ``listed_id``, then ``ref``: all that older attempts hold.
+        stmt = self._select(include_deleted=True).where(
+            or_(
+                plan["upstream_id"].as_string() == session_id,
+                plan["listed_id"].as_string() == session_id,
+                plan["ref"].as_string() == session_id,
+            )
+        )
+        with self._session() as session:
+            return [self._card(row) for row in session.scalars(stmt)]
+
     def joined_for_repository(self, repository_id: int, *, include_unassigned: bool) -> list[Card]:
         """Cards joined to a work item that name ``repository_id``, oldest first (#583).
 

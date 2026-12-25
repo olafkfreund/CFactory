@@ -390,9 +390,10 @@ session.
   also works for a `plan` stage left `stopping` by an earlier version. When no
   session id is stored at all, the answer says to discard the plan in PFactory
   and make a new card.
-- PFactory's completion events do not reach a card's `plan` stage. CFactory takes
-  the result from PFactory's session list instead, about 10 minutes after the
-  list first shows it.
+- PFactory's completion event finds the card by the plan session it names (see
+  "How a PFactory event finds its card"). If the event is lost, CFactory takes the
+  result from PFactory's session list, about 10 minutes after the list first shows
+  it.
 
 #### Marking a run ended
 
@@ -1185,6 +1186,26 @@ The card must still hold the event's `correlation_key` when it is written. If
 you re-key a card while an event for its old key is being handled, that event
 leaves it alone. A stage that is already being sent is still recorded, and the
 card keeps the new key.
+
+### How a PFactory event finds its card
+
+PFactory's events do not carry the card's correlation key (they say
+`pf-<session>`, or `repo#n` once an epic is emitted). The `plan` stage is matched
+on the session the event names (`task_id`) instead.
+
+- When a card holds that session as its current plan attempt, the session alone
+  decides. It settles that card, and may dispatch the next stage of a run. The
+  event's key picks no other card.
+- Two cards that hold one session settle nothing. A deleted card counts as a
+  holder and is never written.
+- A worker heartbeat settles nothing on a card that is not joined on the event's
+  key.
+- A session no card holds is looked up by key, as before. It does not settle a
+  plan attempt that sent a different session.
+
+With multi-tenancy on, the session is searched in the event's tenant only:
+`X-Tenant-Id` on `/api/events`, or the org binding of the relay socket, else
+`default`. Other tenants' plan stages are finished by the poll below.
 
 ### When the completion event is lost
 

@@ -73,6 +73,13 @@ BOARD_OPERATIONS: tuple[BoardOperation, ...] = (
         "/api/cards/{card_key}/comments",
         "cfactory_card_comments",
     ),
+    # Adding to that discussion (#722): one comment on the card's own issue.
+    BoardOperation(
+        "add_card_comment",
+        "POST",
+        "/api/cards/{card_key}/comments",
+        "cfactory_add_card_comment",
+    ),
     BoardOperation("create", "POST", "/api/cards", "cfactory_create_card"),
     BoardOperation("update", "PATCH", "/api/cards/{card_key}", "cfactory_update_card"),
     BoardOperation("move", "PATCH", "/api/cards/{card_key}", "cfactory_move_card"),

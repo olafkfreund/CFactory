@@ -43,6 +43,7 @@ from cfactory.git_providers import (
     GitHubNotesError,
     HttpGitHubProvider,
     IssueProvider,
+    add_issue_comment,
     build_provider,
     run_sync,
     update_issue_body,
@@ -965,3 +966,75 @@ def test_notes_provider_refuses_unverified_publication(notes_provider, malformed
                 _NOTES_DIGEST,
             )
         )
+
+
+# ── posting one issue comment (#722) ─────────────────────────────────────────
+
+_COMMENT = "first line\nsecond <x> @someone"
+
+
+def _commenter(kind, monkeypatch, response):
+    """A real provider of *kind* whose socket records every request."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return response
+
+    mock = httpx.MockTransport(handler)
+    provider = build_provider(
+        _target(Settings(git_provider=kind, git_provider_token=_TEST_TOKEN)),
+        _PROJECT,
+        transport=mock,
+    )
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_client",
+        lambda _self: httpx.AsyncClient(base_url="https://gitlab.test", transport=mock),
+    )
+    return provider, seen
+
+
+_COMMENT_PATHS = [
+    ("github", "/repos/acme/widgets/issues/7/comments"),
+    ("gitlab", "/api/v4/projects/acme%2Fwidgets/issues/7/notes"),
+]
+
+
+@pytest.mark.parametrize(("kind", "path"), _COMMENT_PATHS)
+def test_an_issue_comment_is_one_post_of_the_exact_body(kind, path, monkeypatch):
+    provider, seen = _commenter(kind, monkeypatch, httpx.Response(201, json={"id": 55}))
+
+    assert run_sync(add_issue_comment(provider, "7", _COMMENT)) == 55
+
+    assert [(r.method, r.url.raw_path.decode()) for r in seen] == [("POST", path)]
+    assert json.loads(seen[0].content) == {"body": _COMMENT}
+
+
+@pytest.mark.parametrize("kind", ["github", "gitlab"])
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(500, json={"message": "boom"}),
+        httpx.Response(201, json={}),
+        httpx.Response(201, json=[]),
+        httpx.Response(201, text="not json"),
+    ],
+)
+def test_a_comment_without_a_clear_id_raises_after_one_post(kind, response, monkeypatch):
+    provider, seen = _commenter(kind, monkeypatch, response)
+
+    with pytest.raises((httpx.HTTPStatusError, ValueError)):
+        run_sync(add_issue_comment(provider, "7", _COMMENT))
+
+    assert len(seen) == 1
+
+
+def test_azure_devops_cannot_be_sent_a_comment():
+    provider = build_provider(
+        _target(Settings(git_provider="azure_devops", git_provider_token=_TEST_TOKEN)),
+        "contoso/payments/widgets",
+    )
+
+    with pytest.raises(NotImplementedError):
+        run_sync(add_issue_comment(provider, "7", _COMMENT))

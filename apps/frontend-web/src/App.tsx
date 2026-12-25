@@ -59,6 +59,7 @@ export default function App() {
     live,
     error,
     tick,
+    cardsTick,
     progress,
     toasts,
     copilotOpen,
@@ -318,6 +319,7 @@ export default function App() {
                 {view === "backlog" && (
                   <BacklogView
                     reloadSignal={tick}
+                    cardsSignal={cardsTick}
                     project={activeProject}
                     defaultRepositoryId={defaultRepositoryId}
                   />
@@ -325,6 +327,7 @@ export default function App() {
                 {view === "planning" && (
                   <PlanningBoard
                     reloadSignal={tick}
+                    cardsSignal={cardsTick}
                     project={activeProject}
                     defaultRepositoryId={defaultRepositoryId}
                   />

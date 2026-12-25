@@ -1227,6 +1227,40 @@ paths:
                         created_at: { type: string, format: date-time }
                         updated_at: { type: string, format: date-time }
         "404": { description: No card for the key (in this tenant). }
+    post:
+      tags: [Cards]
+      summary: Add one comment to the card's linked issue
+      description: >-
+        Posts `body` exactly as given to the card's own linked GitHub or GitLab
+        issue, once; it is never retried. Requires the `write` scope. The card
+        shows the comment after the next issue import.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [repository_id, issue_ref, body]
+              properties:
+                repository_id: { type: integer }
+                issue_ref: { type: string, description: "The card's own issue_ref." }
+                body: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        "200":
+          description: Posted.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  outcome: { type: string, enum: [posted] }
+                  card_key: { type: string }
+                  issue_ref: { type: string }
+                  comment_id: { type: integer }
+        "404": { description: No card for the key (in this tenant). }
+        "409": { description: Investigation card. }
+        "422": { description: Refused; nothing was posted. }
+        "502": { description: The comment may have been posted. Check the issue before trying again. }
 
   /api/audit:
     get:
@@ -1683,8 +1717,22 @@ components:
         service: { type: string, enum: [pfactory, aifactory, tfactory] }
         task_id: { type: string }
         project_id: { type: string, nullable: true }
-        status: { type: string }
+        status:
+          type: string
+          description: >-
+            As sent, except a finished status whose outcome is not "success" (#716):
+            verify_failed, verify_failed_empty or verify_failed_attention.
         phase: { type: string, nullable: true }
+        outcome:
+          type: string
+          nullable: true
+          description: >-
+            TFactory's verdict: success, failure, empty or human_review. Absent
+            changes nothing; any other value is not success.
+        halt_reason:
+          type: string
+          nullable: true
+          description: Why the run did not succeed, as sent by the producer. Cut to 500 characters.
         updated_at: { type: string, format: date-time }
         usage:
           allOf: [{ $ref: "#/components/schemas/TokenUsage" }]

@@ -83,6 +83,8 @@ def items(multi, tmp_path, monkeypatch):
     for tenant in ("a", "b"):
         key = f"k{tenant}"
         store.scoped(tenant).upsert_from_event(_event(key, f"e-{key}"))
+        ran = {"service": Service.AIFACTORY, "task_id": f"spec-{key}"}  # #710: whose agent
+        store.scoped(tenant).upsert_from_event(_event(key, f"a-{key}").model_copy(update=ran))
     for module in (api_deps, mcp, progress):
         monkeypatch.setattr(module, "get_store", lambda: store)
     cards = CardStore(f"sqlite:///{tmp_path / 'cards.db'}")
@@ -208,6 +210,23 @@ def test_untrusted_event_push_cannot_claim_a_key(multi, items, sent):
         assert post("kb", "b", sent) == 200  # the tenant's own row still updates
         assert post("made", "b", "factory") == 200
         assert items.scoped("b" if multi else "default").get("made") is not None
+    finally:
+        get_keystore.cache_clear()
+
+
+def test_an_event_with_no_tenant_header_cannot_move_default_onto_anothers_key(multi, items):
+    set_keys({"factory": {"read", "write"}})
+    client = TestClient(create_app())
+
+    def post(event_id, headers):
+        body = _event("kb", event_id).model_dump(mode="json")
+        return client.post("/api/events", json=body, headers={"X-API-Key": "factory"} | headers)
+
+    try:
+        assert post("no-header", {}).status_code == (409 if multi else 200)
+        if multi:
+            assert items.scoped("default").get("kb") is None
+        assert post("claimed", {"X-Tenant-Id": "default"}).status_code == 200  # said so
     finally:
         get_keystore.cache_clear()
 

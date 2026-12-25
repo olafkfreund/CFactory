@@ -28,6 +28,7 @@ from .api_deps import (
 from .audit import AuditStore
 from .auth import COCKPIT, KeyStore, extract_key, keystore_dep
 from .card_intake import apply_status
+from .card_scope import foreign_to_default
 from .cards import CardStore
 from .config import get_settings, resolve_tenant
 from .error_ref import error_reference
@@ -85,6 +86,15 @@ async def ingest_event(  # noqa: PLR0913 — FastAPI dependency and header decla
         and await run_in_threadpool(store.version, event.correlation_key) is None
     ):
         raise HTTPException(status_code=403, detail="Factory key required")
+    # #710: no X-Tenant-Id is ``default`` by fallback, not by claim.
+    if (
+        settings.multi_tenant
+        and not (request.headers.get("x-tenant-id") or "").strip()
+        and await run_in_threadpool(foreign_to_default, store.unscoped(), cards, event)
+    ):
+        raise HTTPException(
+            status_code=409, detail="Another tenant has this correlation key; send X-Tenant-Id"
+        )
     upsert = partial(
         store.upsert_from_event,
         event,

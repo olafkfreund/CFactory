@@ -17,7 +17,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 
 from factory_common.logsafe import sanitize_log
-from sqlalchemy import DateTime, Integer, Select, String, inspect, select, text
+from sqlalchemy import DateTime, Index, Integer, Select, String, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
@@ -463,14 +463,17 @@ def _version_of(row: WorkItemRow) -> RowVersion:
 
 class WorkItemRow(Base):
     __tablename__ = "work_items"
+    # #710: a key is unique per tenant, not across tenants.
+    __table_args__ = (
+        Index(
+            "ix_work_items_tenant_id_correlation_key", "tenant_id", "correlation_key", unique=True
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    correlation_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    correlation_key: Mapped[str] = mapped_column(String(128), index=True)
     # Tenant partition (#172). Always "default" in single-tenant mode; stamped
     # from the resolved request tenant when CFACTORY_MULTI_TENANT is on.
-    # ponytail: correlation_key stays globally unique — a cross-tenant key
-    # collision on write raises IntegrityError; move to a (tenant_id,
-    # correlation_key) composite unique if tenants ever share key spaces.
     tenant_id: Mapped[str] = mapped_column(
         String(64), default=DEFAULT_TENANT, server_default=DEFAULT_TENANT, index=True
     )
@@ -534,6 +537,43 @@ def _ensure_reports_column(engine: Engine) -> None:
         conn.execute(text(f"ALTER TABLE work_items ADD COLUMN {ddl}"))
 
 
+def _ensure_tenant_key_index(engine: Engine) -> None:
+    """The same live-DB guard for the #710 per-tenant unique key: an adopted
+    database is stamped at head, so no revision ever runs against it. Safe to
+    repeat, and to resume after stopping half way."""
+    indexes = {i["name"]: i for i in inspect(engine).get_indexes("work_items")}
+    plain = indexes.get("ix_work_items_correlation_key")
+    if "ix_work_items_tenant_id_correlation_key" in indexes and plain and not plain["unique"]:
+        return
+    with engine.begin() as conn:
+        # The new unique index goes first, so uniqueness never lapses.
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_work_items_tenant_id_correlation_key"
+                " ON work_items (tenant_id, correlation_key)"
+            )
+        )
+        conn.execute(text("DROP INDEX IF EXISTS ix_work_items_correlation_key"))
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_work_items_correlation_key"
+                " ON work_items (correlation_key)"
+            )
+        )
+
+
+def _upstream_row(
+    rows: list[WorkItemRow], service: Service, task_id: str | None
+) -> WorkItemRow | None:
+    """Which of one key's rows an upstream task is (#710): the one already showing
+    ``task_id`` (``default``'s first), else ``default``'s, else none."""
+    ordered = sorted(rows, key=lambda r: (r.tenant_id != DEFAULT_TENANT, r.id))
+    for row in ordered:
+        if task_id is not None and (getattr(row, service.value) or {}).get("task_id") == task_id:
+            return row
+    return ordered[0] if ordered and ordered[0].tenant_id == DEFAULT_TENANT else None
+
+
 class WorkItemStore:
     """Thin repository over the work_items table.
 
@@ -556,6 +596,12 @@ class WorkItemStore:
             Base.metadata.create_all(self._engine)
             _ensure_tenant_column(self._engine)
             _ensure_reports_column(self._engine)
+            _ensure_tenant_key_index(self._engine)
+
+    @property
+    def tenant(self) -> str | None:
+        """The tenant this view is scoped to, None when unscoped."""
+        return self._tenant
 
     def scoped(self, tenant: str) -> WorkItemStore:
         """A tenant-scoped view sharing this store's engine/session factory."""
@@ -737,7 +783,9 @@ class WorkItemStore:
         for attempt in range(2):
             try:
                 with self._writing() as session:
-                    row = self._get_row(session, correlation_key, for_update=True)
+                    row = self._upstream_target(
+                        session, correlation_key, service, state.task_id, for_update=True
+                    )
                     new_slice = state.model_dump()
                     existing = (getattr(row, service.value) if row is not None else None) or {}
                     # A polled snapshot is built from the upstream's LIST row: it
@@ -949,26 +997,72 @@ class WorkItemStore:
 
     def reports(self, keys: Iterable[str]) -> dict[str, Reports]:
         """Who wrote each of ``keys``; absent and hidden rows are left out."""
-        stmt = self._select().where(WorkItemRow.correlation_key.in_(list(keys)))
+        return {k: _reports_of(r) for k, r in self._picked(keys).items() if self._sees(r)}
+
+    def listed(self, tasks: Iterable[tuple[str, Service, str]]) -> set[tuple[str, Service, str]]:
+        """Those ``(key, service, task_id)`` upstream tasks that are this view's (#710)."""
+        tasks = list(tasks)
+        stmt = select(WorkItemRow).where(WorkItemRow.correlation_key.in_([k for k, _, _ in tasks]))
         with self._session() as session:
             rows = cast("list[WorkItemRow]", session.scalars(stmt).all())
-            return {r.correlation_key: _reports_of(r) for r in rows if self._sees(r)}
+        mine = set()
+        for key, service, task_id in tasks:
+            of_key = [r for r in rows if r.correlation_key == key]
+            row = _upstream_row(of_key, service, task_id)
+            if row is not None and self._tenant in (None, row.tenant_id):
+                mine.add((key, service, task_id))
+        return mine
 
-    def record_writers(self, items: Iterable[AdapterItem]) -> dict[str, datetime]:
+    def current_task(self, key: str, service: Service, task_id: str) -> str | None:
+        """The task id on the row a poll of ``task_id`` would write (#710)."""
+        with self._session() as session:
+            row = self._upstream_target(session, key, service, task_id)
+            return (getattr(row, service.value) or {}).get("task_id") if row else None
+
+    def default_takes(self, key: str, service: Service, task_id: str | None) -> bool:
+        """Whether an event that names no tenant may still be written for ``default``
+        (#710). The tenant whose row already shows the task has it; for a task no
+        row shows, whoever held the key first."""
+        stmt = select(WorkItemRow).where(WorkItemRow.correlation_key == key)
+        with self._session() as session:
+            rows = cast("list[WorkItemRow]", session.scalars(stmt.order_by(WorkItemRow.id)).all())
+        showing = {
+            r.tenant_id
+            for r in rows
+            if task_id is not None and (getattr(r, service.value) or {}).get("task_id") == task_id
+        }
+        if showing:
+            return DEFAULT_TENANT in showing
+        return not rows or rows[0].tenant_id == DEFAULT_TENANT
+
+    def _picked(self, keys: Iterable[str]) -> dict[str, WorkItemRow]:
+        """One row per key, the one :meth:`_get_row` returns (unscoped: the oldest)."""
+        stmt = self._select().where(WorkItemRow.correlation_key.in_(list(keys)))
+        with self._session() as session:
+            rows = cast("list[WorkItemRow]", session.scalars(stmt.order_by(WorkItemRow.id)).all())
+        picked: dict[str, WorkItemRow] = {}
+        for row in rows:
+            picked.setdefault(row.correlation_key, row)
+        return picked
+
+    def record_writers(self, items: Iterable[AdapterItem]) -> dict[tuple[str, str], datetime]:
         """Record every listed task on its existing row, owner or not: one locked
-        transaction per key, so the ``created_at`` returned for it is of the row
-        that took all of that key's writers."""
+        transaction per key. Returns, per ``(key, writer)``, the ``created_at`` of
+        the row that took it (#710: the task's own tenant's)."""
         by_key: dict[str, list[AdapterItem]] = {}
         for item in items:
             by_key.setdefault(item.correlation_key, []).append(item)
-        created: dict[str, datetime] = {}
+        created: dict[tuple[str, str], datetime] = {}
         for key, group in by_key.items():
             with self._writing() as session:
-                row = self._get_row(session, key, for_update=True)
-                if row is not None:
-                    for item in group:
-                        _record(row, writer_id(item.service.value, item.task_id), item.repo)
-                    created[key] = row.created_at
+                for item in group:
+                    row = self._upstream_target(
+                        session, key, item.service, item.task_id, for_update=True
+                    )
+                    if row is not None:
+                        writer = writer_id(item.service.value, item.task_id)
+                        _record(row, writer, item.repo)
+                        created[key, writer] = row.created_at
         return created
 
     def distrust_all(self, writer: str) -> int:
@@ -990,16 +1084,17 @@ class WorkItemStore:
     ) -> int:
         """Move rows owned by ``from_tenant`` to ``tenant`` (#521); others are skipped.
 
-        Unscoped store only. Run before binding an org key to a tenant, so the
-        scoped upsert does not collide on the global correlation key.
+        Unscoped store only. Run before binding an org key to a tenant, so its
+        existing items follow it. A key ``tenant`` already has is skipped.
         """
         if self._tenant is not None:
             raise ValueError("retenant needs the unscoped store")
         moved = 0
         with self._writing() as session:
             for key in keys:
-                row = self._get_row(session, key, for_update=True)
-                if row is not None and row.tenant_id == from_tenant:
+                row = self.scoped(from_tenant)._get_row(session, key, for_update=True)
+                taken = tenant != from_tenant and self.scoped(tenant)._get_row(session, key)
+                if row is not None and not taken:
                     if not dry_run:
                         row.tenant_id = tenant
                         # Its reports were never matched against this tenant's repositories.
@@ -1026,10 +1121,30 @@ class WorkItemStore:
             session.delete(row)
             return True
 
+    def _upstream_target(
+        self,
+        session: Session,
+        key: str,
+        service: Service,
+        task_id: str | None,
+        *,
+        for_update: bool = False,
+    ) -> WorkItemRow | None:
+        """The row an upstream list result belongs to. With multi-tenant on, the
+        poll and refresh (unscoped) never fall through to whichever row is oldest."""
+        if self._tenant is not None or not get_settings().multi_tenant:
+            return self._get_row(session, key, for_update=for_update)
+        query = self._select().where(WorkItemRow.correlation_key == key)
+        if for_update:
+            query = query.with_for_update()
+        rows = cast("list[WorkItemRow]", session.scalars(query).all())
+        return _upstream_row(rows, service, task_id)
+
     def _get_row(
         self, session: Session, correlation_key: str, *, for_update: bool = False
     ) -> WorkItemRow | None:
         query = self._select().where(WorkItemRow.correlation_key == correlation_key)
+        query = query.order_by(WorkItemRow.id)  # unscoped: the oldest (#710)
         if for_update:
             query = query.with_for_update()
         return session.scalars(query).first()

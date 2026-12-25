@@ -16,13 +16,13 @@ from typing import Any
 
 import websockets
 from factory_common.logsafe import sanitize_log
-from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
 from . import card_ops
 from .adapters.base import first
 from .audit import get_audit_store
 from .card_intake import apply_status
+from .card_scope import foreign_to_default
 from .cards import get_cards_store
 from .config import DEFAULT_TENANT, Settings, get_settings
 from .models import CompletionEvent, Service
@@ -131,24 +131,18 @@ async def handle_message(
     event = parse_upstream_message(service, raw)
     if event is None:
         return None
-    tenant = (tenant or DEFAULT_TENANT) if get_settings().multi_tenant else None
     cards = get_cards_store()
-    if tenant:
-        store, cards = store.scoped(tenant), cards.scoped(tenant)
-    try:
-        work_item, applied = await run_in_threadpool(store.upsert_from_event, event)
-    except IntegrityError:
-        if not tenant:
-            raise
-        # Keys are unique across tenants: another tenant owns this one. Raising
-        # would drop the socket and lose the messages behind this one.
+    unbound = get_settings().multi_tenant and not tenant
+    if unbound and await run_in_threadpool(foreign_to_default, store, cards, event):
         log.warning(
-            "dropped %s event: work item %r belongs to another tenant than %r",
-            service.value,
+            "dropped an event with no org binding for another tenant's key %s",
             sanitize_log(event.correlation_key),
-            tenant,
         )
         return event
+    tenant = (tenant or DEFAULT_TENANT) if get_settings().multi_tenant else None
+    if tenant:
+        store, cards = store.scoped(tenant), cards.scoped(tenant)
+    work_item, applied = await run_in_threadpool(store.upsert_from_event, event)
     # Idempotent: a duplicate upstream message is not re-broadcast.
     if applied:
         # Same card write-back as the REST ingress (RFC-0019 §3.2) — a card must

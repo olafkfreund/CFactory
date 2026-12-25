@@ -48,15 +48,20 @@ ConnectFn = Callable[..., Any]
 Permitted = Callable[[], Awaitable[float | None]]
 
 
-def resolve_task(adapter: AIFactoryAdapter, correlation_key: str) -> AdapterItem | None:
+def resolve_task(
+    adapter: AIFactoryAdapter,
+    correlation_key: str,
+    owned: Callable[[str], bool] | None = None,
+) -> AdapterItem | None:
     """The AIFactory task list row for a cockpit correlation key.
 
     The cockpit keys agents by correlation key (often a GitHub issue number); the
     upstream console is addressed by ``spec_id`` (the task id). We look it up in
     the same ``/api/tasks`` list discovery uses. Returns ``None`` if not found.
+    ``owned(spec_id)`` skips tasks of another tenant that has the same key (#710).
     """
     for item in adapter.list_items():
-        if item.correlation_key == correlation_key:
+        if item.correlation_key == correlation_key and (owned is None or owned(item.task_id)):
             return item
     return None
 
@@ -152,12 +157,14 @@ async def proxy_agent_console(  # noqa: PLR0913 — flat params for the one prox
     connect: ConnectFn = websockets.connect,
     allowed: Callable[[str, str | None], float | None] | None = None,
     expires: float | None = None,
+    owned: Callable[[str], bool] | None = None,
 ) -> None:
     """Accept the cockpit socket and bridge it to the upstream rmux console.
 
     ``allowed(spec_id, repo)`` gates a grants viewer (#636): asked before connecting
     and before each frame. A refusal looks like no agent at all. ``expires`` (epoch
     seconds) is the viewer's token deadline, for setup and delivery alike.
+    ``owned(spec_id)`` says whether the task is the caller's tenant's (#710).
     """
     await cockpit.accept()
 
@@ -165,7 +172,7 @@ async def proxy_agent_console(  # noqa: PLR0913 — flat params for the one prox
         await _close(cockpit, WS_NO_AGENT, "live agents disabled upstream")
         return
     try:
-        item = await run_in_threadpool(resolve_task, adapter, correlation_key)
+        item = await run_in_threadpool(resolve_task, adapter, correlation_key, owned)
     except AdapterError:
         item = None
     permitted: Permitted | None = None

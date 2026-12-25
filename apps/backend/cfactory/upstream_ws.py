@@ -15,6 +15,8 @@ from functools import partial
 from typing import Any
 
 import websockets
+from factory_common.logsafe import sanitize_log
+from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
 from . import card_ops
@@ -22,7 +24,7 @@ from .adapters.base import first
 from .audit import get_audit_store
 from .card_intake import apply_status
 from .cards import get_cards_store
-from .config import Settings, get_settings
+from .config import DEFAULT_TENANT, Settings, get_settings
 from .models import CompletionEvent, Service
 from .store import WorkItemStore
 from .ws import ConnectionManager
@@ -124,24 +126,37 @@ async def handle_message(
     """Parse one upstream message, persist it, and rebroadcast to cockpits.
 
     ``tenant`` is the org binding of the socket (#517): with multi-tenant on, the
-    event is stored and pushed for that tenant only."""
+    event is stored and pushed for that tenant only. A socket without one is the
+    default tenant's (#709), never every tenant's."""
     event = parse_upstream_message(service, raw)
     if event is None:
         return None
-    tenant = tenant if get_settings().multi_tenant else None
+    tenant = (tenant or DEFAULT_TENANT) if get_settings().multi_tenant else None
     cards = get_cards_store()
     if tenant:
         store, cards = store.scoped(tenant), cards.scoped(tenant)
-    work_item, applied = await run_in_threadpool(store.upsert_from_event, event)
+    try:
+        work_item, applied = await run_in_threadpool(store.upsert_from_event, event)
+    except IntegrityError:
+        if not tenant:
+            raise
+        # Keys are unique across tenants: another tenant owns this one. Raising
+        # would drop the socket and lose the messages behind this one.
+        log.warning(
+            "dropped %s event: work item %r belongs to another tenant than %r",
+            service.value,
+            sanitize_log(event.correlation_key),
+            tenant,
+        )
+        return event
     # Idempotent: a duplicate upstream message is not re-broadcast.
     if applied:
         # Same card write-back as the REST ingress (RFC-0019 §3.2) — a card must
         # not go stale just because its progress arrived over the WS relay
         # instead of /api/events. Includes advancing an explicitly-driven stage
         # sequence (RFC-0020 §3.7), for the same reason: which ingress the event
-        # arrived on must not decide whether the next stage runs. Unscoped store
-        # and default transport: a relayed upstream message carries no tenant
-        # header to scope by and no test seam to inject.
+        # arrived on must not decide whether the next stage runs. Default
+        # transport: a relayed upstream message has no test seam to inject.
         ctx = card_ops.AuditContext(
             get_audit_store(), card_ops.SEQUENCE_ACTOR, endpoint="/ws/upstream"
         )
@@ -152,7 +167,7 @@ async def handle_message(
             on_dispatch=card_ops.dispatch_recorder(ctx),
         )
         work_item = await run_in_threadpool(store.apply_latest, work_item, write_card)
-        # #661: the row's owner, also for the socket with no org binding.
+        # #661: push to the row's owner only.
         await manager.broadcast_item(
             store,
             work_item.correlation_key,

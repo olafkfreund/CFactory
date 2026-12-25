@@ -253,28 +253,47 @@ export function issueUrl(
 export type IssueHost = { provider: string; baseUrl: string };
 
 /**
- * True when the card's issue is in none of the paths of the repository the card
- * resolves to, so the backend refuses its stages (#725). Mirrors that rule.
+ * The repository the backend resolves for a card with an issue, the tenant
+ * default included. Undefined with no issue or no registered repository.
  */
-export function issueRepositoryUnregistered(
-  connections: GitConnections | null,
-  card: Card,
-): boolean {
+export function issueCardRepository(connections: GitConnections | null | undefined, card: Card) {
   const at = card.issue_ref?.lastIndexOf("#") ?? -1;
-  if (!connections || !card.issue_ref || at < 1) return false;
-  const project = card.issue_ref.slice(0, at).trim().toLowerCase();
+  if (!connections || !card.issue_ref || at < 1) return undefined;
+  const path = card.issue_ref.slice(0, at).trim();
+  const project = path.toLowerCase();
   const all = connections.connections.flatMap((connection) => connection.repositories);
   const names = (paths: (string | null | undefined)[]) =>
     paths.some((path) => path?.toLowerCase() === project);
   // Two repositories may share a tracker; then only the default settles it.
   const intake = all.filter((r) => names([r.intake_project]));
-  const repository =
+  // An exact path match beats one that differs in letter case only.
+  const exact = all.filter((r) => r.project === path || r.work_item_project === path);
+  const owners = exact.length ? exact : all.filter((r) => names([r.project, r.work_item_project]));
+  return (
     all.find((r) => r.id === card.repository_id) ??
-    all.find((r) => names([r.project, r.work_item_project])) ??
+    // The default wins when two connections hold the same path.
+    owners.find((r) => r.id === connections.default_repository_id) ??
+    owners[0] ??
     (intake.length === 1 ? intake[0] : undefined) ??
-    all.find((r) => r.id === connections.default_repository_id);
+    all.find((r) => r.id === connections.default_repository_id)
+  );
+}
+
+/**
+ * True when the card's issue is in none of the paths of the repository the card
+ * resolves to, so the backend refuses its stages (#725). Mirrors that rule.
+ */
+export function issueRepositoryUnregistered(
+  connections: GitConnections | null | undefined,
+  card: Card,
+): boolean {
+  const repository = issueCardRepository(connections, card);
   if (!repository) return false;
-  return !names([repository.project, repository.intake_project, repository.work_item_project]);
+  const ref = card.issue_ref ?? "";
+  const project = ref.slice(0, ref.lastIndexOf("#")).trim().toLowerCase();
+  return ![repository.project, repository.intake_project, repository.work_item_project].some(
+    (path) => path?.toLowerCase() === project,
+  );
 }
 
 /**

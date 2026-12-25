@@ -983,6 +983,16 @@ used, and which AIFactory project its build lands in. So a board with one
 repository behaves exactly as it did before this phase: one default, and nothing
 to choose.
 
+On a project's board, Backlog and pipeline, a card that names no repository but
+has an issue is listed under the repository its issue is in. If that issue is in
+no registered repository, a card that was on the default project only as a
+fallback is on no project: it is listed only under **All projects**, marked **No
+registered repository** (the compact **Done** column shows no mark). Register the
+repository in **Settings > Git integration**, then reload the page: the card
+moves to that repository's project. A card with no repository and no issue stays with the
+default. If project access limits which repositories you see, the card is not
+marked and stays where it was: the repository may only be hidden from you.
+
 If a tenant has **no** repositories at all, resolution falls back to the
 deployment's environment variables, which is the same one-release bridge phase 2
 introduced.
@@ -1540,7 +1550,7 @@ contract an agent actually discovers.
 | `PATCH` or `GET` an unknown card key | 404 | Loud |
 | Send an invalid `status` or `tier` | 422 from validation | Loud |
 | Point a second card at an issue another card already tracks | 409 / `another card already tracks issue ...` — one issue, one card, enforced by a unique index | Loud |
-| Import from a repo with more issues than `CFACTORY_IMPORT_MAX` | `truncated: true` in the result; the board's import summary says more issues are waiting, and on GitHub and GitLab the next run reads on (with project grants, only the poll does); on Jira and Azure DevOps raise the limit | Loud |
+| Import from a repo with more issues than `CFACTORY_IMPORT_MAX` | `truncated: true` in the result; the board's import summary says more issues are waiting, and the next run reads on (with project grants, only the poll does) | Loud |
 | Expect an issue filed a moment ago to be on the board | It appears on the next poll cycle (default 5 min), not instantly — import is **not live** (no webhook receiver) | Documented, and the board's sync line shows how long ago it last read |
 | Edit a mirrored field (title, labels, tier, assignee, milestone) on the board | The next poll overwrites it from the issue — the repository is the record of truth (RFC-0003) | **Silent — and intended.** Edit the issue. See the sync guide's mirrored-field table |
 | Edit `description` on a card whose issue body changed on the host since the last sync | The whole call is refused: `409` with reason `description_conflict` (REST) or `{"error", "reason"}` (MCP); nothing is stored and nothing is sent. The same refusal answers an edit made while the card's issue is still being created on a GitHub target. Reason `description_not_saved` means the host did not accept the write | **Loud.** Sync the card, then retry |

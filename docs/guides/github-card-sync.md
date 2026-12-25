@@ -249,29 +249,42 @@ sync still does). Saving the card's description is refused if the issue body no
 longer matches it. What was copied before stays; delete the card if that
 matters.
 
-GitHub and GitLab issues are read in pages of 100, up to `CFACTORY_IMPORT_MAX`,
-oldest update first. `truncated` is `true` when that limit cut the run, and the
-board's import summary says more issues are waiting. On GitHub and GitLab a cut
-run keeps the time
-mark at the last issue it read, so the next run or poll reads on from there.
+Issues are read up to `CFACTORY_IMPORT_MAX`, oldest update first. `truncated` is
+`true` when that limit cut the run, and the board's import summary says more
+issues are waiting. A cut run keeps the time mark at the last issue it read, but
+never later than one minute before the run started, so the next run or poll reads
+on from there.
 Catching up asks for every state, so closed issues updated since that time also
 arrive, as `done` cards. After a cut first import that time can be years back.
 Those closed issues count against `CFACTORY_IMPORT_MAX`, so open issues behind
 them arrive later, and their comments take places in
 `CFACTORY_IMPORT_COMMENT_BACKFILL_MAX` (lowest issue number first).
 
-Jira and Azure DevOps do not read on after a cut run. Raise
-`CFACTORY_IMPORT_MAX` above the size of the project and run
-`POST /api/cards/import?full=true` once.
+GitHub and GitLab are read in pages of 100. On Jira a run lists every matching
+issue (100 a request) and keeps the ones updated longest ago, so a cut run on a
+large project makes many requests. Jira may compare times only to the minute: if
+`truncated` repeats with nothing new, raise `CFACTORY_IMPORT_MAX` above the
+number of issues updated in one minute (a bulk change). On Azure DevOps one
+query lists the work items changed since the mark, then each is read; one that
+cannot be read fails the run and leaves the mark where it was. If that repeats,
+look up the failure reference in the CFactory log, which names the work item's
+URL, and repair or remove that item or its read permission; until then no card
+from that project is imported.
+
+A rate limit or timeout part way through a Jira listing fails the whole run too,
+and the next one starts again.
 
 With project grants a manual import does not move the mark, so only the
 background poll reads on. Where the poll does not cover the repository
 (`CFACTORY_IMPORT_POLL=false`, import switched off for it, or another tenant),
-raise `CFACTORY_IMPORT_MAX` above what is waiting.
+every run reads the same oldest issues, so new ones never arrive once more match
+than the limit: raise `CFACTORY_IMPORT_MAX` above the number of matching issues.
 
-If an import reported `truncated` before this behaviour (or after rolling back
+If an import on any host reported `truncated` before this behaviour (or after rolling back
 to an older release and forward again), the mark may already be past issues that
-were never read. Run `POST /api/cards/import?full=true` (or
+were never read. The same holds on Azure DevOps where the log shows `Error
+fetching full ADO workitem details`: older releases left that work item out
+without reporting `truncated`. Run `POST /api/cards/import?full=true` (or
 `cfactory_import_cards` with `full`) once for each such repository. With project
 grants that run does not move the mark, so set the limit above the repository's
 size for it.
@@ -533,7 +546,7 @@ says which.
 | `CFACTORY_IMPORT_POLL` | `true` | The background reconciliation loop. On by default, unlike the cockpit's other background loops: a board that silently drifts is worse than no import, because it looks current. |
 | `CFACTORY_IMPORT_POLL_SECONDS` | `300` (5 min) | How often each repository is re-read. Also the width of the poll lease and the basis of the staleness threshold. |
 | `CFACTORY_IMPORT_POLL_GAP_SECONDS` | `2` | Pause between two repositories inside one cycle — the rate-limit guard. Forty repositories spread over eighty seconds instead of arriving at the host in one tick. |
-| `CFACTORY_IMPORT_MAX` | `1000` | Ceiling per run. Truncation is reported in the result and in the board's summary, and on GitHub and GitLab the next run reads on. Keep it well above the number of issues one bulk edit can touch; if `truncated` repeats with nothing new, raise it. |
+| `CFACTORY_IMPORT_MAX` | `1000` | Ceiling per run. Truncation is reported in the result and in the board's summary, and the next run reads on. Keep it well above the number of issues one bulk edit can touch; if `truncated` repeats with nothing new, raise it. |
 | `CFACTORY_IMPORT_STATE` | `open` | What the first backfill asks for. The incremental pass always uses `all`. |
 | `CFACTORY_IMPORT_LABELS` | *(empty)* | Optional label filter for the backfill. Opt-in narrowing, never a default. |
 

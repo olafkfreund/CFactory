@@ -358,6 +358,44 @@ describe("mounted project routes", () => {
     expect(host.querySelector('[data-testid="alarm"]')?.textContent).toBe("none");
   });
 
+  it("sends no notification for a stray card's live failure on the default project (#743)", async () => {
+    // The page hides a stray item's pin by itself; only the OS notification relies on the feed filter.
+    const sent: string[] = [];
+    Object.assign(globalThis, {
+      // A plain function, so `new Notification(title)` works.
+      Notification: Object.assign(
+        function (title: string) {
+          sent.push(title);
+        },
+        { permission: "granted" },
+      ),
+    });
+    api.fetchCards.mockResolvedValue([
+      card("alpha-task", 1),
+      CardSchema.parse({
+        ...card("stray", 1),
+        issue_ref: "acme/website#1",
+        repository_id: null,
+        project_id: "alpha",
+      }),
+    ]);
+    // Seeded as running, so the failures below are news.
+    api.fetchWorkItems.mockResolvedValue([
+      work("alpha-task", "acme/alpha", "running"),
+      work("stray", "acme/website", "running"),
+    ]);
+    dom.window.history.replaceState({}, "", "/p/alpha");
+    await mount(<RouteProbe />);
+    await act(async () => {
+      feed?.({ type: "workitem", item: work("stray", "acme/website", "failed") });
+      feed?.({ type: "workitem", item: work("alpha-task", "acme/alpha", "failed") });
+      await Promise.resolve();
+    });
+    Reflect.deleteProperty(globalThis, "Notification");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("#alpha-task");
+  });
+
   it("keeps card ownership when a stage reports a different repository", async () => {
     api.fetchWorkItems.mockResolvedValueOnce([
       work("alpha-task", "acme/alpha"),
@@ -1239,6 +1277,95 @@ describe("mounted project controls", () => {
     await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Add repository")));
     const registry = must(host.querySelector<HTMLSelectElement>("select#add-1-aifactory"));
     expect([...registry.options].map((option) => option.textContent)).toContain("Registry Only");
+  });
+
+  it("hands the connections to the app's planning and pipeline views (#743)", async () => {
+    api.fetchCards.mockResolvedValue([
+      card("alpha-task", 1),
+      CardSchema.parse({
+        ...card("stray", 1),
+        issue_ref: "acme/website#1",
+        repository_id: null,
+        project_id: "alpha",
+      }),
+    ]);
+    api.fetchWorkItems.mockResolvedValue([
+      work("alpha-task", "acme/alpha", "running"),
+      work("stray", "acme/website", "running"),
+    ]);
+    dom.window.history.replaceState({}, "", "/p/alpha/planning");
+    await mount(<App />);
+    expect(host.textContent).toContain("alpha-task");
+    expect(host.textContent).not.toContain("stray");
+    dom.window.history.pushState({}, "", "/p/alpha/pipeline");
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("alpha-task");
+    expect(host.textContent).not.toContain("stray");
+  });
+
+  it("keeps a card with an unregistered issue off the project board (#743)", async () => {
+    api.fetchCards.mockResolvedValue([
+      card("alpha-task", 1),
+      CardSchema.parse({
+        ...card("stray", 1),
+        issue_ref: "acme/website#1",
+        repository_id: null,
+        project_id: "alpha",
+      }),
+    ]);
+    const alpha = catalogProjects(projects, connections)[0];
+    await mount(<PlanningBoard reloadSignal={0} project={alpha} connections={connections} />);
+    expect(host.textContent).toContain("alpha-task");
+    expect(host.textContent).not.toContain("stray");
+    await mount(<BacklogView reloadSignal={0} project={alpha} />);
+    expect(host.textContent).toContain("alpha-task"); // hand-made, no issue: stays
+    expect(host.textContent).not.toContain("stray");
+    await mount(<PlanningBoard reloadSignal={0} connections={connections} />);
+    expect(host.textContent).toContain("stray");
+    expect(host.textContent).toContain("No registered repository");
+    await mount(<BacklogView reloadSignal={0} />);
+    expect(host.textContent).toContain("stray");
+    // One mark: the stray card's, none on the hand-made card.
+    expect(host.textContent.split("No registered repository")).toHaveLength(2);
+  });
+
+  it("gives a user with limited access no 'No registered repository' mark (#743)", async () => {
+    const limited = { ...connections, restricted: true };
+    api.fetchGitConnections.mockResolvedValue(limited);
+    api.fetchCards.mockResolvedValue([
+      CardSchema.parse({
+        ...card("hidden", 1),
+        issue_ref: "acme/secret#1",
+        repository_id: null,
+        project_id: "alpha",
+      }),
+    ]);
+    const alpha = catalogProjects(projects, connections)[0];
+    await mount(<PlanningBoard reloadSignal={0} project={alpha} connections={limited} />);
+    expect(host.textContent).toContain("hidden");
+    expect(host.textContent).not.toContain("No registered repository");
+    await mount(<BacklogView reloadSignal={0} project={alpha} />);
+    expect(host.textContent).toContain("hidden");
+    expect(host.textContent).not.toContain("No registered repository");
+    // Nor in the edit form, for an unpinned card or one pinned to a hidden repository.
+    for (const repository_id of [null, 999]) {
+      api.fetchCards.mockResolvedValue([
+        CardSchema.parse({
+          ...card("hidden", 1),
+          issue_ref: "acme/secret#1",
+          repository_id,
+          project_id: "alpha",
+        }),
+      ]);
+      await mount(<BacklogView reloadSignal={repository_id ?? 0} project={alpha} />);
+      await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+      expect(host.textContent).toContain("Issue: acme/secret#1");
+      expect(host.textContent).not.toContain("plan, code and test are refused");
+      await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Cancel")));
+    }
   });
 
   it("shows only the selected project's sync health", async () => {

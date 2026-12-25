@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from cfactory.models import Service
+from cfactory.status_taxonomy import is_terminal
 
 from .base import AdapterError, AdapterItem, BaseHTTPAdapter, created_at_of, first
 
@@ -114,15 +115,33 @@ class TFactoryAdapter(BaseHTTPAdapter):
             return None
         return resp.content, resp.headers.get("content-type", "application/octet-stream")
 
+    def list_items(self) -> list[AdapterItem]:
+        """Two projects on one work item's task name neither: it would be a guess (#672)."""
+        items = super().list_items()
+        projects: dict[tuple[str, str], set[str | None]] = {}
+        for item in items:
+            projects.setdefault((item.correlation_key, item.task_id), set()).add(item.project_id)
+        for item in items:
+            if len(projects[item.correlation_key, item.task_id]) > 1:
+                item.project_id = None
+        return items
+
     def _normalize(self, row: dict[str, Any]) -> AdapterItem | None:
         task_id = first(row, "spec_id", "id", "task_id")
         if task_id is None:
             return None
+        project_id = first(row, "project_id", "projectId")
+        project_id = project_id if isinstance(project_id, str) and project_id else None
+        status = first(row, "status")
         return AdapterItem(
+            result=status if status and is_terminal(status) else None,
+            result_at=first(row, "updated_at"),
+            project_id=project_id,
+            listed_project=project_id,
             correlation_key=str(first(row, "correlation_key", "correlationKey") or task_id),
             service=self.service,
             task_id=str(task_id),
-            status=first(row, "status"),
+            status=status,
             phase=first(row, "phase"),
             title=first(row, "title", "name"),
             repo=first(row, "repo"),  # W5 (#218): target repo owner/name

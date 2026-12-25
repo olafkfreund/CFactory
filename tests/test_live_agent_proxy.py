@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from math import inf
 
 import httpx
 import pytest
@@ -198,7 +199,25 @@ class _QuietUpstream(_FakeUpstream):
 
 
 def test_each_frame_asks_again_and_a_refusal_looks_like_no_agent():
-    answers = iter([True, False])
+    answers = iter([inf, None])
+
+    async def permitted():
+        return next(answers)
+
+    async def run():
+        cockpit = _Cockpit()
+        await _bridge(cockpit, _FakeUpstream([PANE, PANE, PANE]).__aiter__(), permitted)
+        return cockpit
+
+    cockpit = asyncio.run(run())
+    assert cockpit.sent == [PANE]
+    assert cockpit.closed == (4404, "no live agent for key")
+
+
+def test_a_frame_is_never_sent_on_an_answer_that_has_run_out():
+    past = time.monotonic() - 1
+    # frame 1: run out, asked again, sent; frame 2: run out twice, closed
+    answers = iter([past, inf, past, past])
 
     async def permitted():
         return next(answers)

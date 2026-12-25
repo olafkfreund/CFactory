@@ -1637,6 +1637,15 @@ export const StageRunSchema = z
     dispatched_at: z.string().nullable().optional(),
     ref: z.string().nullable().optional(),
     detail: z.string().nullable().optional(),
+    // How the factory said a stopped run ended (#696).
+    ended: z.string().nullable().optional(),
+    // A person ended it (#696); no factory answer confirmed the stop.
+    marked_ended: z.boolean().optional(),
+    // #700: TFactory's Recover re-ran an earlier task: that spec and source.
+    reran: z.boolean().optional(),
+    run_id: z.string().optional(),
+    revision: z.number().optional(),
+    repository_id: z.number().nullable().optional(),
   })
   .loose();
 export type StageRun = z.infer<typeof StageRunSchema>;
@@ -1938,6 +1947,37 @@ export async function runCardStage(
     `/api/cards/${encodeURIComponent(cardKey)}/actions/${action}`,
     {},
     StageActionResultSchema,
+  );
+}
+
+export const StageStopResultSchema = z
+  .object({
+    outcome: z.enum(["stopped", "stop_accepted", "refused", "ended"]),
+    reason: z.string().nullable(),
+    detail: z.string().optional(),
+  })
+  .loose();
+export type StageStopResult = z.infer<typeof StageStopResultSchema>;
+
+/**
+ * Stop exactly one attempt of one stage (#584). A refusal is a 200 with
+ * `outcome: "refused"`, so the caller must read the answer, not just the status.
+ */
+export async function stopCardStage(
+  cardKey: string,
+  attempt: {
+    stage: CardStage;
+    run_id: string;
+    expected_revision: number;
+    repository_id: number | null;
+    mark_ended?: boolean;
+  },
+): Promise<StageStopResult> {
+  return sendJson(
+    "POST",
+    `/api/cards/${encodeURIComponent(cardKey)}/actions/stop`,
+    attempt,
+    StageStopResultSchema,
   );
 }
 

@@ -17,10 +17,18 @@ from starlette.concurrency import run_in_threadpool
 from . import card_ops
 from .access import CardAccess, grants_on
 from .adapters import AdapterError, BaseHTTPAdapter, hydrate, live_ids_all_orgs
-from .api_deps import action_transport_dep, adapters_dep, audit_dep, cards_store_dep, store_dep
+from .api_deps import (
+    action_transport_dep,
+    adapters_dep,
+    audit_dep,
+    cards_store_dep,
+    deployment_admin_dep,
+    store_dep,
+)
 from .audit import AuditStore
 from .auth import COCKPIT, KeyStore, extract_key, keystore_dep
 from .card_intake import apply_status
+from .card_scope import foreign_to_default
 from .cards import CardStore
 from .config import get_settings, resolve_tenant
 from .error_ref import error_reference
@@ -51,6 +59,11 @@ async def ingest_event(  # noqa: PLR0913 — FastAPI dependency and header decla
     carries a new ``id`` and is recorded. Both ``/api/events`` and the
     RFC-documented ``/api/events/completion`` resolve here.
 
+    A TFactory result older (by event time) than one already recorded for the
+    same task is kept in the timeline, changes nothing else and also answers
+    ``duplicate`` (TFactory#1718). An event sent without a time is never late and
+    never makes another one late.
+
     An applied event is also written back onto the planning card joined to this
     correlation, if there is one (RFC-0019 §3.2) — the board is the live view of
     the same stream, not a second copy of it. That write-back is also where an
@@ -66,6 +79,22 @@ async def ingest_event(  # noqa: PLR0913 — FastAPI dependency and header decla
         raise HTTPException(status_code=403, detail="Factory key required")
     # #636: only a factory key's report says which project the work is in.
     unauthenticated = getattr(request.state, "unauthenticated_event", False)
+    # #661: a new row decides who owns the key, so only a factory key may create one.
+    if (
+        settings.multi_tenant
+        and (browser_key or unauthenticated)
+        and await run_in_threadpool(store.version, event.correlation_key) is None
+    ):
+        raise HTTPException(status_code=403, detail="Factory key required")
+    # #710: no X-Tenant-Id is ``default`` by fallback, not by claim.
+    if (
+        settings.multi_tenant
+        and not (request.headers.get("x-tenant-id") or "").strip()
+        and await run_in_threadpool(foreign_to_default, store.unscoped(), cards, event)
+    ):
+        raise HTTPException(
+            status_code=409, detail="Another tenant has this correlation key; send X-Tenant-Id"
+        )
     upsert = partial(
         store.upsert_from_event,
         event,
@@ -74,18 +103,21 @@ async def ingest_event(  # noqa: PLR0913 — FastAPI dependency and header decla
     work_item, applied = await run_in_threadpool(upsert)
     if applied:
         ctx = card_ops.AuditContext(audit, card_ops.SEQUENCE_ACTOR, endpoint="/api/events")
-        await run_in_threadpool(
-            partial(
-                apply_status,
-                cards,
-                work_item,
-                event=event,
-                transport=transport,
-                on_dispatch=card_ops.dispatch_recorder(ctx),
-            )
+        write_card = partial(
+            apply_status,
+            cards,
+            event=event,
+            transport=transport,
+            on_dispatch=card_ops.dispatch_recorder(ctx),
         )
+        work_item = await run_in_threadpool(store.apply_latest, work_item, write_card)
         manager = get_manager()
-        await manager.broadcast({"type": "workitem", "item": work_item.model_dump(mode="json")})
+        await manager.broadcast_item(
+            store,
+            work_item.correlation_key,
+            {"type": "workitem", "item": work_item.model_dump(mode="json")},
+            settings.multi_tenant,
+        )
     return {
         "status": "accepted" if applied else "duplicate",
         "correlation_key": event.correlation_key,
@@ -97,6 +129,7 @@ async def refresh(
     store: Annotated[WorkItemStore, Depends(store_dep)],
     access: Annotated[CardAccess, Depends(visible_access_dep)],
     adapters: Annotated[list[BaseHTTPAdapter], Depends(adapters_dep)],
+    deployment_admin: Annotated[bool, Depends(deployment_admin_dep)],
 ) -> dict[str, object]:
     """Poll every upstream service and hydrate the store. Best-effort:
     an unreachable service is reported, not fatal."""
@@ -135,5 +168,6 @@ async def refresh(
         finally:
             adapter.close()
     await get_manager().broadcast_snapshot(store, get_settings().multi_tenant)
-    # The per-service counts describe items a restricted caller may not see (#636).
-    return {"refreshed": {} if access.restricted else result}
+    # The per-service counts describe items a restricted caller may not see (#636),
+    # and they cover every tenant (#679).
+    return {"refreshed": {} if access.restricted or not deployment_admin else result}

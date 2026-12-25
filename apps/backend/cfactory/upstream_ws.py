@@ -15,14 +15,16 @@ from functools import partial
 from typing import Any
 
 import websockets
+from factory_common.logsafe import sanitize_log
 from starlette.concurrency import run_in_threadpool
 
 from . import card_ops
 from .adapters.base import first
 from .audit import get_audit_store
 from .card_intake import apply_status
+from .card_scope import foreign_to_default
 from .cards import get_cards_store
-from .config import Settings, get_settings
+from .config import DEFAULT_TENANT, Settings, get_settings
 from .models import CompletionEvent, Service
 from .store import WorkItemStore
 from .ws import ConnectionManager
@@ -103,6 +105,9 @@ def parse_upstream_message(service: Service, raw: str | bytes) -> CompletionEven
         correlation_key=str(key),
         service=service,
         task_id=str(task_id),
+        project_id=first(
+            data, "project_id", "projectId", "payload.project_id", "payload.projectId"
+        ),
         status=str(status),
         phase=first(data, "phase", "payload.phase"),
         updated_at=ts,
@@ -121,12 +126,20 @@ async def handle_message(
     """Parse one upstream message, persist it, and rebroadcast to cockpits.
 
     ``tenant`` is the org binding of the socket (#517): with multi-tenant on, the
-    event is stored and pushed for that tenant only."""
+    event is stored and pushed for that tenant only. A socket without one is the
+    default tenant's (#709), never every tenant's."""
     event = parse_upstream_message(service, raw)
     if event is None:
         return None
-    tenant = tenant if get_settings().multi_tenant else None
     cards = get_cards_store()
+    unbound = get_settings().multi_tenant and not tenant
+    if unbound and await run_in_threadpool(foreign_to_default, store, cards, event):
+        log.warning(
+            "dropped an event with no org binding for another tenant's key %s",
+            sanitize_log(event.correlation_key),
+        )
+        return event
+    tenant = (tenant or DEFAULT_TENANT) if get_settings().multi_tenant else None
     if tenant:
         store, cards = store.scoped(tenant), cards.scoped(tenant)
     work_item, applied = await run_in_threadpool(store.upsert_from_event, event)
@@ -136,23 +149,24 @@ async def handle_message(
         # not go stale just because its progress arrived over the WS relay
         # instead of /api/events. Includes advancing an explicitly-driven stage
         # sequence (RFC-0020 §3.7), for the same reason: which ingress the event
-        # arrived on must not decide whether the next stage runs. Unscoped store
-        # and default transport: a relayed upstream message carries no tenant
-        # header to scope by and no test seam to inject.
+        # arrived on must not decide whether the next stage runs. Default
+        # transport: a relayed upstream message has no test seam to inject.
         ctx = card_ops.AuditContext(
             get_audit_store(), card_ops.SEQUENCE_ACTOR, endpoint="/ws/upstream"
         )
-        await run_in_threadpool(
-            partial(
-                apply_status,
-                cards,
-                work_item,
-                event=event,
-                on_dispatch=card_ops.dispatch_recorder(ctx),
-            )
+        write_card = partial(
+            apply_status,
+            cards,
+            event=event,
+            on_dispatch=card_ops.dispatch_recorder(ctx),
         )
-        await manager.broadcast(
-            {"type": "workitem", "item": work_item.model_dump(mode="json")}, tenant=tenant
+        work_item = await run_in_threadpool(store.apply_latest, work_item, write_card)
+        # #661: push to the row's owner only.
+        await manager.broadcast_item(
+            store,
+            work_item.correlation_key,
+            {"type": "workitem", "item": work_item.model_dump(mode="json")},
+            get_settings().multi_tenant,
         )
     return event
 

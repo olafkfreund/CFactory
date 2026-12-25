@@ -67,7 +67,7 @@ from . import git_config_ops
 from .api_deps import action_transport_dep, audit_dep, cards_store_dep
 from .audit import AuditStore
 from .cards import CardStore
-from .config import get_settings
+from .config import DEFAULT_TENANT, get_settings
 from .error_ref import error_reference
 from .git_install import CALLBACK_PATH, CallbackClaim, InstallError
 
@@ -182,7 +182,8 @@ def git_install_callback(
         # Same rule for the unexpected half. Not even the exception's class name:
         # it names the library that failed, which is a free version probe.
         error_id = error_reference(logger, "install callback failed unexpectedly", exc)
-        _audit(audit, store, ok=False)
+        # #679: nothing verified a tenant here, and the request header is a claim.
+        _audit(audit, None, ok=False)
         return _page(
             "Install not completed",
             "Something went wrong completing the install and nothing was stored. "
@@ -191,7 +192,7 @@ def git_install_callback(
             status=int(HTTPStatus.BAD_REQUEST),
         )
 
-    _audit(audit, store.scoped(completed.tenant), ok=True)
+    _audit(audit, completed.tenant, ok=True)
     where = f" on {completed.account}" if completed.account else ""
     return _page(
         "Connected",
@@ -202,17 +203,18 @@ def git_install_callback(
     )
 
 
-def _audit(audit: AuditStore, store: CardStore, *, ok: bool) -> None:
+def _audit(audit: AuditStore, tenant: str | None, *, ok: bool) -> None:
     """Chain the completion into the same tamper-evident trail as every mutation.
 
     The actor is the PROVIDER rather than a person: nobody authenticated to
     CFactory to reach this endpoint, and recording a human's name here would put a
     claim in the audit chain that nothing verified.
     """
-    audit.record(
+    # ``tenant`` comes from the verified state row; None stamps no owner (#679).
+    audit.scoped(tenant).record(
         actor="git-provider-callback",
         kind="complete_git_install",
-        correlation_key=f"tenant:{store.tenant}",
+        correlation_key=f"tenant:{tenant or DEFAULT_TENANT}",
         target_service="git_provider",
         endpoint=CALLBACK_PATH,
         status_code=int(HTTPStatus.OK) if ok else 0,

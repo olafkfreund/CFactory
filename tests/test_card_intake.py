@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import pytest
 from cards_harness import Upstream, build_client
-from cfactory import card_intake
+from cfactory import card_intake, routes_events
 from cfactory.audit import AuditStore
 from cfactory.auth import reset_keystore
 from cfactory.card_intake import card_status_for
@@ -197,6 +197,45 @@ def test_inbound_failure_event_blocks_the_joined_card(client, cards):
     )
 
     assert cards.get(card["card_key"]).status == "blocked"
+
+
+def test_a_late_older_tfactory_result_does_not_move_the_card(client, cards):
+    """TFactory#1718 O5."""
+    card = _card(client)
+    _promote(client, card["card_key"])
+
+    def post(event_id, status, time):
+        event = {"id": event_id, "correlation_key": "task-7", "service": "tfactory"}
+        event |= {"task_id": "spec-1", "status": status, "time": time}
+        assert client.post("/api/events", json=event).status_code == 200
+        return cards.get(card["card_key"]).status
+
+    newer = post("attempt-2", "triaged", "2026-06-04T16:00:00Z")
+    assert post("attempt-1", "triage_failed", "2026-06-04T15:00:00Z") == newer
+
+
+def test_an_older_card_write_that_lands_last_is_redone(client, cards, monkeypatch):
+    """TFactory#1718: two ordinary deliveries, the second handled inside the first."""
+    card = _card(client)
+    _promote(client, card["card_key"])
+    real, raced = routes_events.apply_status, []
+
+    def post(event_id, status, time):
+        event = {"id": event_id, "correlation_key": "task-7", "service": "tfactory"}
+        event |= {"task_id": "spec-1", "status": status, "time": time}
+        assert client.post("/api/events", json=event).status_code == 200
+
+    def overtaken(*args, **kwargs):
+        if not raced:
+            raced.append(True)
+            post("attempt-2", "triaged", "2026-06-04T16:00:00Z")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(routes_events, "apply_status", overtaken)
+    post("attempt-1", "triage_failed", "2026-06-04T15:00:00Z")
+
+    # "triaged" with the code stage still owed; the older verdict would be "blocked".
+    assert cards.get(card["card_key"]).status == "in_progress"
 
 
 def test_event_for_an_unjoined_correlation_touches_no_card(client, cards):

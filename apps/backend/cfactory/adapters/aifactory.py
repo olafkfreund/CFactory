@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from cfactory.models import Service
+from cfactory.status_taxonomy import is_terminal
 
 from .base import AdapterError, AdapterItem, BaseHTTPAdapter, created_at_of, first
 
@@ -76,11 +77,18 @@ class AIFactoryAdapter(BaseHTTPAdapter):
         # AIFactory's Task carries project_id only; its /p/<ref> route matches a
         # project id before any slug (slugs there are browser-local).
         slug = first(row, "project_slug", "projectSlug", "project.slug", "project_id", "projectId")
+        status = first(row, "status")
+        result = status if status and is_terminal(status) else None
+        if status == "human_review":
+            # A finished build is listed for review; the reason has the outcome.
+            result = {"completed": "completed", "errors": "failed"}.get(str(reason))
         return AdapterItem(
+            result=result,
+            result_at=first(row, "updated_at", "updatedAt"),
             correlation_key=str(first(row, "correlation_key", "correlationKey") or task_id),
             service=self.service,
             task_id=str(task_id),
-            status=first(row, "status"),
+            status=status,
             phase=first(row, "phase", "current_phase"),
             title=first(row, "title", "name", "description"),
             repo=first(row, "repo"),  # W5 (#218): target repo owner/name

@@ -66,6 +66,13 @@ pfactory.session_id → github issue # → aifactory.task_id → branch / PR # �
 This is what lets the cockpit — and the copilot — answer "where is feature X"
 with history, not just a live snapshot.
 
+A rerun of a TFactory verify reports under the same task id. CFactory orders
+those results by event time: a late result from an older attempt is kept in the
+timeline but does not replace the newer verdict or move the card. A result sent
+without a time takes no part in this ordering. After each card write CFactory
+reads the item again, so two deliveries at once leave the card on the stored
+status.
+
 ## The agentic copilot
 
 An LLM layer (Claude Agent SDK) whose tools are CFactory's *own* functions:

@@ -30,6 +30,7 @@ in real deployments).
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 from collections.abc import Iterable
@@ -39,12 +40,23 @@ from functools import cache
 from typing import Any
 
 from pydantic import BaseModel
-from sqlalchemy import JSON, Boolean, DateTime, Integer, String, event, inspect, select, text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Integer,
+    String,
+    event,
+    inspect,
+    or_,
+    select,
+    text,
+)
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 
 from .auth import KEY_SHAPED, get_keystore, key_actor
-from .config import get_settings
+from .config import DEFAULT_TENANT, get_settings
 from .db import Base, add_column_ddl, make_engine
 from .models import as_utc
 
@@ -131,6 +143,9 @@ def _canonical(values: dict[str, object]) -> str:
         elif isinstance(value, bool):
             value = "1" if value else "0"
         parts.append(str(value))
+    # #679: signed only when set, so rows written before the column keep their hash.
+    if values.get("tenant_id") is not None:
+        parts.append(str(values["tenant_id"]))
     return "\x1f".join(parts)
 
 
@@ -215,6 +230,8 @@ class AuditEntry(Base):
     endpoint: Mapped[str] = mapped_column(String(512))
     status_code: Mapped[int] = mapped_column(Integer)
     ok: Mapped[bool] = mapped_column(Boolean)
+    # #679: whose entry this is. NULL belongs to the whole deployment.
+    tenant_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     # Tamper-evidence chain (#21). prev_hash is None for the genesis entry.
     prev_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     entry_hash: Mapped[str] = mapped_column(String(64))
@@ -230,7 +247,7 @@ class AuditEntry(Base):
         and braces rather than a live constraint — but the read path (#258)
         must never be able to reach the hash input.
         """
-        return {name: getattr(self, name) for name in _CANONICAL_FIELDS}
+        return {name: getattr(self, name) for name in (*_CANONICAL_FIELDS, "tenant_id")}
 
     def _verified_relay(self, secret: str) -> tuple[int, bool] | None:
         result = self.relay_result
@@ -426,7 +443,9 @@ class AuditStore:
             if acknowledged_forks is not None
             else parse_acknowledged_forks(get_settings().audit_acknowledged_forks)
         )
-        self._report: ChainReport | None = None
+        self._tenant: str | None = None
+        # A list, so tenant views share the cached report (and its rate limit).
+        self._reports: list[ChainReport] = []
         if create:
             Base.metadata.create_all(self._engine)
             # Older databases adopted at head never ran the column migration.
@@ -435,6 +454,36 @@ class AuditStore:
                 if not any(column["name"] == "relay_result" for column in columns):
                     ddl = add_column_ddl(AuditEntry, "relay_result", "", conn.dialect)
                     conn.execute(text(f"ALTER TABLE audit_entries ADD COLUMN {ddl}"))
+                if not any(column["name"] == "tenant_id" for column in columns):
+                    ddl = add_column_ddl(AuditEntry, "tenant_id", "", conn.dialect)
+                    conn.execute(text(f"ALTER TABLE audit_entries ADD COLUMN {ddl}"))
+                    conn.execute(
+                        text(
+                            "CREATE INDEX IF NOT EXISTS ix_audit_entries_tenant_id"
+                            " ON audit_entries (tenant_id)"
+                        )
+                    )
+
+    def scoped(self, tenant: str | None) -> AuditStore:
+        """A view that writes and lists as ``tenant`` (#679); ``self`` when single-tenant.
+
+        The default tenant also lists the rows no tenant owns. The chain, and so
+        :meth:`check` and :meth:`report`, always covers every row. ``None`` stamps
+        no owner, whatever the view it is taken from.
+        """
+        if not get_settings().multi_tenant:
+            return self
+        view = copy.copy(self)
+        view._tenant = tenant
+        return view
+
+    def _own(self) -> tuple[Any, ...]:
+        if self._tenant is None:
+            return ()
+        own = AuditEntry.tenant_id == self._tenant
+        if self._tenant == DEFAULT_TENANT:
+            return (or_(own, AuditEntry.tenant_id.is_(None)),)
+        return (own,)
 
     def record(  # noqa: PLR0913 — one keyword-only argument per audit-row column
         self,
@@ -469,6 +518,7 @@ class AuditStore:
                 status_code=status_code,
                 ok=ok,
                 prev_hash=prev_hash,
+                tenant_id=self._tenant,
             )
             row.entry_hash = compute_entry_hash(self._secret, row._hashed_values(), prev_hash)
             active.add(row)
@@ -494,12 +544,14 @@ class AuditStore:
             if after_id is not None:
                 rows = session.scalars(
                     select(AuditEntry)
-                    .where(AuditEntry.id > after_id)
+                    .where(AuditEntry.id > after_id, *self._own())
                     .order_by(AuditEntry.id.asc())
                     .limit(limit)
                 )
                 return [r.to_model(self._secret) for r in rows]
-            rows = session.scalars(select(AuditEntry).order_by(AuditEntry.id.desc()).limit(limit))
+            rows = session.scalars(
+                select(AuditEntry).where(*self._own()).order_by(AuditEntry.id.desc()).limit(limit)
+            )
             return [r.to_model(self._secret) for r in rows]
 
     def check(self) -> ChainBreaks:
@@ -596,7 +648,7 @@ class AuditStore:
         No HMAC secret, and no field of any entry, appears in the result: it
         carries counts, ids, kinds, and hash PREFIXES for the human reading it.
         """
-        cached = self._report
+        cached = self._reports[0] if self._reports else None
         # ponytail: recompute at most every 30s. The scan is O(rows) and takes no
         # lock, and this is a READ-scoped endpoint the Audit view polls — a cache
         # is the whole rate limit. If the trail outgrows a sub-second scan, move
@@ -621,7 +673,7 @@ class AuditStore:
             findings=findings,
             acknowledged_forks=acknowledged,
         )
-        self._report = report
+        self._reports[:] = [report]
         return report
 
     def verify(self) -> EntryIds:

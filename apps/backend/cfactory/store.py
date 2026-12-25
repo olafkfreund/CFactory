@@ -12,12 +12,12 @@ import logging
 import os
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import cache
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from factory_common.logsafe import sanitize_log
-from sqlalchemy import DateTime, Integer, Select, String, inspect, select, text
+from sqlalchemy import DateTime, Index, Integer, Select, String, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
@@ -234,6 +234,59 @@ def _already_recorded(timeline: list | None, event: CompletionEvent) -> bool:
     return False
 
 
+# Clock drift allowed between TFactory pods before a stored time is not believed.
+_CLOCK_SKEW = timedelta(minutes=5)
+# Timeline key for an event that came without a time (kept by the JSON column).
+_UNTIMED = "untimed"
+
+# Card write-backs one delivery makes before it leaves a moving item to the next.
+_APPLY_ROUNDS = 3
+
+
+def _card_input(item: WorkItem) -> tuple[list[str | None], list[CompletionEvent]]:
+    """What a card write reads. Cards that share an item use its timeline."""
+    return [getattr(item, service.value).status for service in Service], item.timeline
+
+
+def _event_time(event: CompletionEvent) -> datetime:
+    """``updated_at``, which the model fills in for every event."""
+    return event.updated_at or _now()
+
+
+def _entry(event: CompletionEvent) -> dict[str, Any]:
+    """``event`` as stored in the timeline, marked if its time is only arrival time."""
+    entry = event.model_dump(mode="json")
+    return {**entry, _UNTIMED: True} if event.untimed else entry
+
+
+def _is_older_attempt(timeline: list[dict[str, Any]] | None, event: CompletionEvent) -> bool:
+    """True if a newer TFactory result for this task is already recorded (TFactory#1718).
+
+    A rerun reuses the task id and its envelope has no attempt number, so the
+    event time is the order: reruns never overlap (TFactory#1853). Events with no
+    ``id`` (the live-feed bridge) or no time of their own (stamped on arrival)
+    take no part, and a stored time in the future is ignored, so one bad value
+    cannot freeze a task.
+    """
+    if event.service != Service.TFACTORY or not event.id or event.untimed:
+        return False
+    if _is_worker_event(event) or _is_worker_progress_event(event):
+        return False
+    latest = _now() + _CLOCK_SKEW
+    for entry in timeline or []:
+        past = CompletionEvent(**entry)
+        if (
+            past.id
+            and not entry.get(_UNTIMED)
+            and not _is_worker_event(past)
+            and (past.service, past.task_id, past.project_id)
+            == (event.service, event.task_id, event.project_id)
+            and _event_time(event) < _event_time(past) <= latest
+        ):
+            return True
+    return False
+
+
 def _apply_worker_progress(prev: dict, event: CompletionEvent) -> dict:
     """Build the slice for a Tier-1.5 heartbeat (``phase:"worker_progress"``).
 
@@ -410,14 +463,17 @@ def _version_of(row: WorkItemRow) -> RowVersion:
 
 class WorkItemRow(Base):
     __tablename__ = "work_items"
+    # #710: a key is unique per tenant, not across tenants.
+    __table_args__ = (
+        Index(
+            "ix_work_items_tenant_id_correlation_key", "tenant_id", "correlation_key", unique=True
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    correlation_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    correlation_key: Mapped[str] = mapped_column(String(128), index=True)
     # Tenant partition (#172). Always "default" in single-tenant mode; stamped
     # from the resolved request tenant when CFACTORY_MULTI_TENANT is on.
-    # ponytail: correlation_key stays globally unique — a cross-tenant key
-    # collision on write raises IntegrityError; move to a (tenant_id,
-    # correlation_key) composite unique if tenants ever share key spaces.
     tenant_id: Mapped[str] = mapped_column(
         String(64), default=DEFAULT_TENANT, server_default=DEFAULT_TENANT, index=True
     )
@@ -481,6 +537,43 @@ def _ensure_reports_column(engine: Engine) -> None:
         conn.execute(text(f"ALTER TABLE work_items ADD COLUMN {ddl}"))
 
 
+def _ensure_tenant_key_index(engine: Engine) -> None:
+    """The same live-DB guard for the #710 per-tenant unique key: an adopted
+    database is stamped at head, so no revision ever runs against it. Safe to
+    repeat, and to resume after stopping half way."""
+    indexes = {i["name"]: i for i in inspect(engine).get_indexes("work_items")}
+    plain = indexes.get("ix_work_items_correlation_key")
+    if "ix_work_items_tenant_id_correlation_key" in indexes and plain and not plain["unique"]:
+        return
+    with engine.begin() as conn:
+        # The new unique index goes first, so uniqueness never lapses.
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_work_items_tenant_id_correlation_key"
+                " ON work_items (tenant_id, correlation_key)"
+            )
+        )
+        conn.execute(text("DROP INDEX IF EXISTS ix_work_items_correlation_key"))
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_work_items_correlation_key"
+                " ON work_items (correlation_key)"
+            )
+        )
+
+
+def _upstream_row(
+    rows: list[WorkItemRow], service: Service, task_id: str | None
+) -> WorkItemRow | None:
+    """Which of one key's rows an upstream task is (#710): the one already showing
+    ``task_id`` (``default``'s first), else ``default``'s, else none."""
+    ordered = sorted(rows, key=lambda r: (r.tenant_id != DEFAULT_TENANT, r.id))
+    for row in ordered:
+        if task_id is not None and (getattr(row, service.value) or {}).get("task_id") == task_id:
+            return row
+    return ordered[0] if ordered and ordered[0].tenant_id == DEFAULT_TENANT else None
+
+
 class WorkItemStore:
     """Thin repository over the work_items table.
 
@@ -503,6 +596,12 @@ class WorkItemStore:
             Base.metadata.create_all(self._engine)
             _ensure_tenant_column(self._engine)
             _ensure_reports_column(self._engine)
+            _ensure_tenant_key_index(self._engine)
+
+    @property
+    def tenant(self) -> str | None:
+        """The tenant this view is scoped to, None when unscoped."""
+        return self._tenant
 
     def scoped(self, tenant: str) -> WorkItemStore:
         """A tenant-scoped view sharing this store's engine/session factory."""
@@ -562,6 +661,10 @@ class WorkItemStore:
         recorded without id-dedup rather than collapsed onto the removed legacy
         key. Returns ``(work_item, applied)``.
 
+        A late result from an older TFactory attempt (``_is_older_attempt``) is
+        added to the timeline only, in time order: the slice stays and ``applied`` is False,
+        so no card is moved.
+
         ``trusted=False`` (an event no factory key vouches for) records its writer
         without a repository, plus :data:`UNAUTHENTICATED_WRITER`.
         """
@@ -589,6 +692,26 @@ class WorkItemStore:
                     if not trusted:
                         _record(row, UNAUTHENTICATED_WRITER)
 
+                    if _is_older_attempt(row.timeline, event):
+                        # In time order: readers take the last entry as the newest.
+                        entries = list(row.timeline)
+                        at = next(
+                            i
+                            for i, entry in enumerate(entries)
+                            if _event_time(CompletionEvent(**entry)) > _event_time(event)
+                        )
+                        entries.insert(at, event.model_dump(mode="json"))
+                        row.timeline = entries
+                        logger.warning(
+                            "late TFactory result %r for %r kept in the timeline only",
+                            event.id,
+                            event.correlation_key,
+                        )
+                        # No slice changed: keep the stall clock (#105).
+                        flag_modified(row, "updated_at")
+                        session.flush()
+                        return row.to_model(), False
+
                     prev = getattr(row, event.service.value) or {}
                     if _is_worker_progress_event(event):
                         # A heartbeat is a high-frequency STREAM: it updates the
@@ -604,12 +727,18 @@ class WorkItemStore:
                     else:
                         slice_dict = _apply_terminal_or_scalar(prev, event)
                     slice_dict = _attach_access_verification(slice_dict, event)
+                    if event.service == Service.TFACTORY and slice_dict["task_id"] == event.task_id:
+                        known = prev.get("extra") if prev.get("task_id") == event.task_id else None
+                        project = event.project_id or (known or {}).get("project_id")
+                        if project:
+                            extra = slice_dict.get("extra") or {}
+                            slice_dict["extra"] = {**extra, "project_id": project}
                     setattr(row, event.service.value, slice_dict)
 
                     # Reassign (not .append) so SQLAlchemy detects the JSON column change.
                     row.timeline = [
                         *(row.timeline or []),
-                        event.model_dump(mode="json"),
+                        _entry(event),
                     ]
                     row.updated_at = _now()
                     session.flush()
@@ -618,6 +747,23 @@ class WorkItemStore:
                 if attempt == 1:
                     raise
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def apply_latest(self, item: WorkItem, apply: Callable[[WorkItem], object]) -> WorkItem:
+        """Run ``apply`` (the card write) until the state it used is still stored.
+
+        Two deliveries can commit in one order and write the card in the other,
+        so each one reads the item again after its own write. Returns the newest
+        item read (TFactory#1718).
+        """
+        for _ in range(_APPLY_ROUNDS):
+            apply(item)
+            latest = self.get(item.correlation_key)
+            if latest is None or _card_input(latest) == _card_input(item):
+                break
+            item = latest
+        else:
+            logger.warning("card write gave up following a fast-changing work item")
+        return item
 
     def upsert_snapshot(
         self,
@@ -637,7 +783,9 @@ class WorkItemStore:
         for attempt in range(2):
             try:
                 with self._writing() as session:
-                    row = self._get_row(session, correlation_key, for_update=True)
+                    row = self._upstream_target(
+                        session, correlation_key, service, state.task_id, for_update=True
+                    )
                     new_slice = state.model_dump()
                     existing = (getattr(row, service.value) if row is not None else None) or {}
                     # A polled snapshot is built from the upstream's LIST row: it
@@ -667,6 +815,16 @@ class WorkItemStore:
                             },
                             **new_slice["extra"],
                         }
+                    # A TFactory poll owns only the project (#672): a changed one must
+                    # reach the row without dropping what events put beside it.
+                    project_changed = False
+                    if service == Service.TFACTORY and all(
+                        existing.get(k) == new_slice.get(k) for k in ("task_id", "status", "phase")
+                    ):
+                        kept = dict(existing.get("extra") or {})
+                        old_project = kept.pop("project_id", None)
+                        new_slice["extra"] = {**kept, **new_slice["extra"]}
+                        project_changed = old_project != new_slice["extra"].get("project_id")
                     # A poll that re-reports the SAME status/phase must NOT reset
                     # the liveness clock (#105). updated_at (onupdate=_now) drives
                     # the stall age, so re-stamping it on every no-op poll makes a
@@ -679,6 +837,11 @@ class WorkItemStore:
                     unchanged = (
                         row is not None
                         and not title_needed
+                        # A replacement TFactory task restarts the stall clock (#672).
+                        and (
+                            service != Service.TFACTORY
+                            or existing.get("task_id") == new_slice.get("task_id")
+                        )
                         and existing.get("status") == new_slice.get("status")
                         and existing.get("phase") == new_slice.get("phase")
                         and (existing.get("usage") or None) == (new_slice.get("usage") or None)
@@ -706,12 +869,17 @@ class WorkItemStore:
                         )
                         session.add(row)
                     _record(row, writer_id(service.value, state.task_id), state.repo)
-                    if unchanged or superseded:  # never true for a new row
+                    if (
+                        unchanged and not project_changed
+                    ) or superseded:  # never true for a new row
                         return row.to_model()
                     setattr(row, service.value, new_slice)
                     if title and not row.title:
                         row.title = title
-                    row.updated_at = _now()
+                    if unchanged:  # only the project: keep the stall clock (#105)
+                        flag_modified(row, "updated_at")
+                    else:
+                        row.updated_at = _now()
                     session.flush()
                     return row.to_model()
             except IntegrityError:
@@ -829,26 +997,72 @@ class WorkItemStore:
 
     def reports(self, keys: Iterable[str]) -> dict[str, Reports]:
         """Who wrote each of ``keys``; absent and hidden rows are left out."""
-        stmt = self._select().where(WorkItemRow.correlation_key.in_(list(keys)))
+        return {k: _reports_of(r) for k, r in self._picked(keys).items() if self._sees(r)}
+
+    def listed(self, tasks: Iterable[tuple[str, Service, str]]) -> set[tuple[str, Service, str]]:
+        """Those ``(key, service, task_id)`` upstream tasks that are this view's (#710)."""
+        tasks = list(tasks)
+        stmt = select(WorkItemRow).where(WorkItemRow.correlation_key.in_([k for k, _, _ in tasks]))
         with self._session() as session:
             rows = cast("list[WorkItemRow]", session.scalars(stmt).all())
-            return {r.correlation_key: _reports_of(r) for r in rows if self._sees(r)}
+        mine = set()
+        for key, service, task_id in tasks:
+            of_key = [r for r in rows if r.correlation_key == key]
+            row = _upstream_row(of_key, service, task_id)
+            if row is not None and self._tenant in (None, row.tenant_id):
+                mine.add((key, service, task_id))
+        return mine
 
-    def record_writers(self, items: Iterable[AdapterItem]) -> dict[str, datetime]:
+    def current_task(self, key: str, service: Service, task_id: str) -> str | None:
+        """The task id on the row a poll of ``task_id`` would write (#710)."""
+        with self._session() as session:
+            row = self._upstream_target(session, key, service, task_id)
+            return (getattr(row, service.value) or {}).get("task_id") if row else None
+
+    def default_takes(self, key: str, service: Service, task_id: str | None) -> bool:
+        """Whether an event that names no tenant may still be written for ``default``
+        (#710). The tenant whose row already shows the task has it; for a task no
+        row shows, whoever held the key first."""
+        stmt = select(WorkItemRow).where(WorkItemRow.correlation_key == key)
+        with self._session() as session:
+            rows = cast("list[WorkItemRow]", session.scalars(stmt.order_by(WorkItemRow.id)).all())
+        showing = {
+            r.tenant_id
+            for r in rows
+            if task_id is not None and (getattr(r, service.value) or {}).get("task_id") == task_id
+        }
+        if showing:
+            return DEFAULT_TENANT in showing
+        return not rows or rows[0].tenant_id == DEFAULT_TENANT
+
+    def _picked(self, keys: Iterable[str]) -> dict[str, WorkItemRow]:
+        """One row per key, the one :meth:`_get_row` returns (unscoped: the oldest)."""
+        stmt = self._select().where(WorkItemRow.correlation_key.in_(list(keys)))
+        with self._session() as session:
+            rows = cast("list[WorkItemRow]", session.scalars(stmt.order_by(WorkItemRow.id)).all())
+        picked: dict[str, WorkItemRow] = {}
+        for row in rows:
+            picked.setdefault(row.correlation_key, row)
+        return picked
+
+    def record_writers(self, items: Iterable[AdapterItem]) -> dict[tuple[str, str], datetime]:
         """Record every listed task on its existing row, owner or not: one locked
-        transaction per key, so the ``created_at`` returned for it is of the row
-        that took all of that key's writers."""
+        transaction per key. Returns, per ``(key, writer)``, the ``created_at`` of
+        the row that took it (#710: the task's own tenant's)."""
         by_key: dict[str, list[AdapterItem]] = {}
         for item in items:
             by_key.setdefault(item.correlation_key, []).append(item)
-        created: dict[str, datetime] = {}
+        created: dict[tuple[str, str], datetime] = {}
         for key, group in by_key.items():
             with self._writing() as session:
-                row = self._get_row(session, key, for_update=True)
-                if row is not None:
-                    for item in group:
-                        _record(row, writer_id(item.service.value, item.task_id), item.repo)
-                    created[key] = row.created_at
+                for item in group:
+                    row = self._upstream_target(
+                        session, key, item.service, item.task_id, for_update=True
+                    )
+                    if row is not None:
+                        writer = writer_id(item.service.value, item.task_id)
+                        _record(row, writer, item.repo)
+                        created[key, writer] = row.created_at
         return created
 
     def distrust_all(self, writer: str) -> int:
@@ -870,16 +1084,17 @@ class WorkItemStore:
     ) -> int:
         """Move rows owned by ``from_tenant`` to ``tenant`` (#521); others are skipped.
 
-        Unscoped store only. Run before binding an org key to a tenant, so the
-        scoped upsert does not collide on the global correlation key.
+        Unscoped store only. Run before binding an org key to a tenant, so its
+        existing items follow it. A key ``tenant`` already has is skipped.
         """
         if self._tenant is not None:
             raise ValueError("retenant needs the unscoped store")
         moved = 0
         with self._writing() as session:
             for key in keys:
-                row = self._get_row(session, key, for_update=True)
-                if row is not None and row.tenant_id == from_tenant:
+                row = self.scoped(from_tenant)._get_row(session, key, for_update=True)
+                taken = tenant != from_tenant and self.scoped(tenant)._get_row(session, key)
+                if row is not None and not taken:
                     if not dry_run:
                         row.tenant_id = tenant
                         # Its reports were never matched against this tenant's repositories.
@@ -906,10 +1121,30 @@ class WorkItemStore:
             session.delete(row)
             return True
 
+    def _upstream_target(
+        self,
+        session: Session,
+        key: str,
+        service: Service,
+        task_id: str | None,
+        *,
+        for_update: bool = False,
+    ) -> WorkItemRow | None:
+        """The row an upstream list result belongs to. With multi-tenant on, the
+        poll and refresh (unscoped) never fall through to whichever row is oldest."""
+        if self._tenant is not None or not get_settings().multi_tenant:
+            return self._get_row(session, key, for_update=for_update)
+        query = self._select().where(WorkItemRow.correlation_key == key)
+        if for_update:
+            query = query.with_for_update()
+        rows = cast("list[WorkItemRow]", session.scalars(query).all())
+        return _upstream_row(rows, service, task_id)
+
     def _get_row(
         self, session: Session, correlation_key: str, *, for_update: bool = False
     ) -> WorkItemRow | None:
         query = self._select().where(WorkItemRow.correlation_key == correlation_key)
+        query = query.order_by(WorkItemRow.id)  # unscoped: the oldest (#710)
         if for_update:
             query = query.with_for_update()
         return session.scalars(query).first()

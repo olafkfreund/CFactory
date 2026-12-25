@@ -312,3 +312,24 @@ async def test_bound_org_event_is_scoped_and_only_pushed_to_its_tenant(
     assert len(b.sent) == 1
     assert (store.scoped("b").get("9") is not None) is multi
     assert store.scoped("a").get("9") is None
+
+
+@pytest.mark.asyncio
+async def test_an_overtaken_relay_message_writes_the_card_again(store, monkeypatch):
+    """TFactory#1718: the newer result is stored while the older one's card write runs."""
+    seen = []
+
+    def overtaken(_cards, item, **_kwargs):
+        seen.append(item.aifactory.status)
+        if len(seen) == 1:
+            newer = {"correlation_key": "55", "task_id": "t1", "status": "done"}
+            store.upsert_from_event(parse_upstream_message(Service.AIFACTORY, json.dumps(newer)))
+
+    monkeypatch.setattr(upstream_ws, "apply_status", overtaken)
+    monkeypatch.setattr(upstream_ws, "get_cards_store", lambda: None)
+    monkeypatch.setattr(upstream_ws, "get_audit_store", lambda: None)
+    raw = {"correlation_key": "55", "task_id": "t1", "status": "coding"}
+
+    await handle_message(Service.AIFACTORY, json.dumps(raw), store, ConnectionManager())
+
+    assert seen == ["coding", "done"]

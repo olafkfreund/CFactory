@@ -335,7 +335,7 @@ def test_migration_up_and_down(tmp_path):
 
     command.upgrade(alembic_config(url), "head")
     assert "repo_reports" in columns()
-    command.downgrade(alembic_config(url), "-1")
+    command.downgrade(alembic_config(url), "4a9f3e6b21c8")
     assert "repo_reports" not in columns()
 
 
@@ -415,7 +415,9 @@ def test_tasks_sharing_a_key_are_recorded_on_one_row(env, monkeypatch):
         return writing()
 
     monkeypatch.setattr(env.store, "_writing", counted)
-    assert env.store.record_writers(items) == {"k": env.store.version("k")[0]}
+    made = env.store.version("k")[0]
+    both = {("k", "aifactory:one"): made, ("k", "aifactory:two"): made}
+    assert env.store.record_writers(items) == both
     assert len(transactions) == 1
     assert {"aifactory:one", "aifactory:two"} <= set(env.store.reports(["k"])["k"])
 

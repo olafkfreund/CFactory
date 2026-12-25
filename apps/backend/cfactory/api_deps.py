@@ -21,7 +21,7 @@ from .adapters import BaseHTTPAdapter, ServiceProbe, build_adapters
 from .audit import AuditStore, get_audit_store
 from .auth import READ, authorize_headers, get_keystore
 from .cards import CardStore, get_cards_store
-from .config import get_settings, resolve_tenant
+from .config import DEFAULT_TENANT, get_settings, resolve_tenant
 from .copilot import Copilot, get_copilot
 from .error_ref import error_reference
 from .live_agent_proxy import ConnectFn
@@ -91,9 +91,22 @@ def copilot_dep() -> Copilot:
     return get_copilot()
 
 
-def audit_dep() -> AuditStore:
-    """Dependency seam — overridden in tests with a temp AuditStore."""
-    return get_audit_store()
+def audit_dep(
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
+) -> AuditStore:
+    """Dependency seam — overridden in tests with a temp AuditStore.
+
+    Tenant scoping (#679) is resolved exactly as ``store_dep`` does it.
+    """
+    return get_audit_store().scoped(resolve_tenant(x_tenant_id, get_settings()))
+
+
+def deployment_admin_dep(
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
+) -> bool:
+    """Whether the caller may read what covers every tenant (#679): the default
+    tenant, which is every caller when multi-tenant is off."""
+    return resolve_tenant(x_tenant_id, get_settings()) == DEFAULT_TENANT
 
 
 def progress_hub_dep() -> LiveProgressHub:

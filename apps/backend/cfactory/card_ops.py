@@ -37,9 +37,12 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from . import card_intake
 from .access import TENANT_ACCESS, CardAccess
+from .adapters.base import AdapterItem
 from .audit import AuditStore
 from .card_intake import (
+    AGENTS,
     STOPPED,
     InvestigationCardError,
     dispatch_stage,
@@ -124,6 +127,23 @@ class StageRefusedError(Exception):
         self.dispatch_receipt = dispatch_receipt
 
 
+INVALID_AGENT_MESSAGE = f"agent must be one of {', '.join(AGENTS)}"
+
+
+class InvalidAgentError(Exception):
+    """``agent`` is not one of the coding agents a caller may name (#676)."""
+
+
+def _checked_agent(agent: object) -> str | None:
+    if agent is None or (isinstance(agent, str) and agent in AGENTS):
+        return agent
+    raise InvalidAgentError(INVALID_AGENT_MESSAGE)
+
+
+class InvalidMarkEndedError(Exception):
+    """``mark_ended`` was given and is not a boolean (#696)."""
+
+
 class UnknownStageError(Exception):
     """The caller named something that is not a plan/code/test stage."""
 
@@ -195,13 +215,20 @@ def record_dispatch(ctx: AuditContext, card_key: str, result: dict[str, Any]) ->
     two things :func:`_record` fixes, so it is a separate writer. One
     implementation for all three sources: an auto-advanced stage leaves exactly
     the entry a human's button press would.
+    A nobody-typed dispatch names the card's tenant (#679): the unbound upstream
+    socket and the progress poll have none of their own.
     """
-    ctx.audit.record(
+    audit = ctx.audit.scoped(result["tenant_id"]) if "tenant_id" in result else ctx.audit
+    # A send no card record points at is keyed by the upstream's own id (#669).
+    orphan = str(result.get("orphaned_upstream_id") or "")
+    audit.record(
         actor=ctx.actor,
-        kind="dispatch_card",
-        correlation_key=str(result.get("correlation_key") or card_key),
+        kind="orphaned_dispatch" if orphan else "dispatch_card",
+        correlation_key=orphan[:128] or str(result.get("correlation_key") or card_key),
         target_service=str(result.get("target_service", _SELF)),
-        endpoint=f"{ctx.endpoint}/{card_key}",
+        # The audit row has no column of its own for the agent asked for (#676).
+        endpoint=f"{ctx.endpoint}/{card_key}"
+        + (f"?agent={result['agent']}" if result.get("agent") else ""),
         status_code=int(result.get("status_code", 0)),
         ok=bool(result.get("ok", False)),
     )
@@ -215,6 +242,24 @@ def dispatch_recorder(ctx: AuditContext) -> Callable[[str, dict[str, Any]], None
         record_dispatch(ctx, card_key, result)
 
     return sink
+
+
+def settle_polled(
+    cards: CardStore,
+    audit: AuditStore,
+    items: list[AdapterItem],
+    *,
+    endpoint: str,
+    transport: httpx.BaseTransport | None = None,
+) -> None:
+    """Finish card stages from an upstream listing, audit-chained like an event (#673)."""
+    ctx = AuditContext(audit, SEQUENCE_ACTOR, endpoint=endpoint)
+    try:
+        card_intake.apply_polled(
+            cards, items, transport=transport, on_dispatch=dispatch_recorder(ctx)
+        )
+    except Exception:  # noqa: BLE001 — settling must not stop the poll
+        logger.warning("polled settle failed", exc_info=True)
 
 
 def _github(
@@ -924,6 +969,7 @@ def run_card_stage(  # noqa: PLR0913 — independent authorization and operation
     *,
     transport: httpx.BaseTransport | None = None,
     access: CardAccess = TENANT_ACCESS,
+    agent: object = None,
 ) -> dict[str, object]:
     """Push one card into ONE named stage — ``plan``, ``code`` or ``test``.
 
@@ -936,18 +982,22 @@ def run_card_stage(  # noqa: PLR0913 — independent authorization and operation
     parsed = parse_stage(stage)
     if parsed is None:
         raise UnknownStageError(stage)
+    agent = _checked_agent(agent)
     card = visible_card(store, card_key, access, "member")
-    result = dispatch_stage(_checked_git(store, access), card, parsed, transport=transport)
+    result = dispatch_stage(
+        _checked_git(store, access), card, parsed, transport=transport, agent=agent
+    )
     return _finish_stage_action(store, ctx, card_key, result, access)
 
 
-def run_card_sequence(
+def run_card_sequence(  # noqa: PLR0913 — independent authorization and operation inputs
     store: CardStore,
     ctx: AuditContext,
     card_key: str,
     *,
     transport: httpx.BaseTransport | None = None,
     access: CardAccess = TENANT_ACCESS,
+    agent: object = None,
 ) -> dict[str, object]:
     """Push one card through plan -> code -> test.
 
@@ -957,12 +1007,14 @@ def run_card_sequence(
     step. Stages already complete are skipped, so this resumes a part-finished or
     failed card instead of restarting it.
     """
+    agent = _checked_agent(agent)
     card = visible_card(store, card_key, access, "member")
     result = start_sequence(
         _checked_git(store, access),
         card,
         transport=transport,
         enforce_project=access.mode == "grants",
+        agent=agent,
     )
     return _finish_stage_action(store, ctx, card_key, result, access)
 
@@ -991,6 +1043,7 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
     expected_revision: object,
     transport: httpx.BaseTransport | None = None,
     access: CardAccess = TENANT_ACCESS,
+    mark_ended: object = False,
 ) -> dict[str, object]:
     """Stop exactly one attempt of one stage, named by its full identity (#584).
 
@@ -998,18 +1051,28 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
     answer is ``outcome: "refused"`` with a ``reason`` code, nothing is written,
     nothing is sent upstream and nothing is audited. Otherwise the outcome is
     ``stopped`` (confirmed) or ``stop_accepted`` (reserved; the upstream has not
-    confirmed, see ``reason``), and the call is audited.
+    confirmed, see ``reason``), and the call is audited. When the upstream itself
+    refuses the answer is ``refused`` / ``upstream_refused`` with the reason
+    in ``detail``: the stage is left as it was, and the call is audited.
+
+    ``mark_ended`` must be a real boolean, checked before anything is read or sent.
+    ``mark_ended`` (#696) marks a run a stop could not confirm as ended, audited as
+    ``mark_card_stage_ended``; see :func:`card_intake.stop_stage`.
     """
+    if type(mark_ended) is not bool:
+        raise InvalidMarkEndedError("mark_ended must be true or false")
     card, parsed = _stage_card(store, card_key, stage, access, "member")
     pending_audit_id: int | None = None
 
     def audit_reservation(session: Session, reserved: Card) -> None:
         nonlocal pending_audit_id
         entry = reserved.stage_runs[parsed.value]
-        stopped = entry["status"] == STOPPED
+        # #696: called again for the write of a person's mark, its own entry.
+        marked = bool(entry.get("marked_ended"))
+        stopped = marked or entry["status"] == STOPPED
         recorded = ctx.audit.record(
             actor=ctx.actor,
-            kind="stop_card_stage",
+            kind="mark_card_stage_ended" if marked else "stop_card_stage",
             correlation_key=reserved.correlation_key or card_key,
             target_service=str(entry.get("service") or _SELF),
             endpoint=f"{ctx.endpoint}/{card_key}",
@@ -1029,6 +1092,7 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
         repository_id=repository_id,
         transport=transport,
         on_reserve=audit_reservation,
+        mark_ended=mark_ended,
     )
     relay = result["relay"]
     if pending_audit_id is not None:
@@ -1036,7 +1100,9 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
             pending_audit_id,
             status_code=int(relay.get("status_code", 0)) if relay else 0,
             # #643: ok follows the outcome; the status code stays the upstream's answer.
-            ok=bool(relay and relay.get("ok")) or result["outcome"] == "stopped",
+            # #696: a person's mark is not the stop succeeding.
+            ok=bool(relay and relay.get("ok"))
+            or (result["outcome"] == "stopped" and not result["marked"]),
         )
     return {
         "repository_id": repository_id,
@@ -1046,6 +1112,9 @@ def stop_card_stage(  # noqa: PLR0913 — the run identity is four values by des
         "revision": result["revision"],
         "outcome": result["outcome"],
         "reason": result["reason"],
+        # #675: the factory's sentence on a refusal; #696: why there is no mark, or
+        # that a ``stopped`` answer is a person's mark.
+        **({"detail": result["detail"]} if result.get("detail") else {}),
     }
 
 

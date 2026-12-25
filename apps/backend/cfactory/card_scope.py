@@ -1,7 +1,7 @@
 """Which part of a shared work item belongs to one card (#583).
 
-``work_items.correlation_key`` is globally unique, so cards in different
-repositories that carry the same key share ONE work item whose slices and
+A tenant holds one work item per ``correlation_key``, so its cards in different
+repositories that carry the same key share that ONE work item whose slices and
 timeline merge every run. A repository check on the card is therefore not
 enough: the item itself has to be filtered down to the events the card's own
 dispatches produced. Reads and the completion write-back both decide ownership
@@ -19,10 +19,16 @@ from typing import Any
 from pydantic import BaseModel
 
 from .cards import Card, CardStore, _issue_project
+from .config import DEFAULT_TENANT
 from .git_connections import GitResourceNotFoundError
 from .models import CompletionEvent, Service, ServiceState, WorkItem
 from .status_taxonomy import is_review
-from .store import _ANNOTATION_FIELDS, _is_worker_event, _is_worker_progress_event
+from .store import (
+    _ANNOTATION_FIELDS,
+    WorkItemStore,
+    _is_worker_event,
+    _is_worker_progress_event,
+)
 
 
 def effective_repository_id(cards: CardStore, card: Card) -> int | None:
@@ -33,6 +39,7 @@ def effective_repository_id(cards: CardStore, card: Card) -> int | None:
     while it is the tenant's single repository: otherwise changing the default
     would re-attribute every unpinned card's past runs.
     """
+    cards = cards.scoped(card.tenant_id)  # #684: never another tenant's repository
     project = _issue_project(card.issue_ref)
     try:
         resolved = cards.resolve_repository(repository_id=card.repository_id, project=project)
@@ -47,6 +54,11 @@ def effective_repository_id(cards: CardStore, card: Card) -> int | None:
     return repo.id if pinned or len(cards.repositories()) == 1 else None
 
 
+def card_id(card: Card) -> tuple[str, str]:
+    """What names one card: card keys repeat across tenants (#684)."""
+    return card.tenant_id, card.card_key
+
+
 def matches_event(card: Card, event: CompletionEvent, *, include_history: bool = False) -> bool:
     """Match a current dispatch, or also check retained attempts for conflicts."""
     if not event.task_id:
@@ -57,7 +69,8 @@ def matches_event(card: Card, event: CompletionEvent, *, include_history: bool =
         return (
             isinstance(attempt, dict)
             and attempt.get("service") == event.service.value
-            and attempt.get("ref") in refs
+            # ``ref`` may be the shared correlation key; the run's own ids tell cards apart.
+            and any(attempt.get(k) in refs for k in ("ref", "upstream_id", "listed_id"))
         )
 
     for entry in (card.stage_runs or {}).values():
@@ -69,6 +82,16 @@ def matches_event(card: Card, event: CompletionEvent, *, include_history: bool =
         if include_history and isinstance(history, list) and any(matches(run) for run in history):
             return True
     return False
+
+
+def foreign_to_default(items: WorkItemStore, cards: CardStore, event: CompletionEvent) -> bool:
+    """An event that names no tenant, for a key another tenant had first and that
+    nothing ties to ``default``'s own run (#710): it must not move ``default``'s card."""
+    key = event.correlation_key
+    if items.default_takes(key, event.service, event.task_id):
+        return False
+    mine = cards.scoped(DEFAULT_TENANT).list_by_correlation_key(key)
+    return not any(matches_event(card, event) for card in mine)
 
 
 def claimants(cards: CardStore, key: str) -> list[Card]:
@@ -101,7 +124,7 @@ def other_claimants(cards: CardStore, card: Card, key: str) -> list[tuple[Card, 
     return [
         (other, effective_repository_id(cards, other))
         for other in claimants(cards, key)
-        if other.card_key != card.card_key
+        if card_id(other) != card_id(card)
     ]
 
 

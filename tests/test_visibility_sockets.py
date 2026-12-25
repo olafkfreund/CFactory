@@ -259,8 +259,10 @@ def test_a_role_removed_during_slow_filtering_is_honoured(env, clock, monkeypatc
     assert len(kept.got) == 1
 
 
-@pytest.mark.parametrize(("retry_seconds", "sent"), [(30, 1), (120, 0)])
-def test_the_second_pass_is_bounded_by_the_grants_ttl(env, clock, monkeypatch, retry_seconds, sent):
+@pytest.mark.parametrize(("retry_seconds", "sent", "made"), [(30, 1, 2), (120, 0, 3)])
+def test_the_second_pass_is_bounded_by_the_grants_ttl(
+    env, clock, monkeypatch, retry_seconds, sent, made
+):
     env.items()
     render = visibility._render_all
     passes = []
@@ -279,7 +281,7 @@ def test_the_second_pass_is_bounded_by_the_grants_ttl(env, clock, monkeypatch, r
     monkeypatch.setattr(visibility, "_render_all", slow_render)
     (alice,) = _connect(env, "alice")
     _push(_workitem(env, "alpha-1"))
-    assert (len(passes), len(alice.got)) == (2, sent)
+    assert (len(passes), len(alice.got)) == (made, sent)
 
 
 def test_a_filtered_socket_is_never_handed_the_whole_board(env, monkeypatch):

@@ -15,8 +15,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
-from functools import cache
+from functools import cache, partial
 from typing import Any
 
 from factory_common.logsafe import sanitize_log
@@ -31,6 +32,8 @@ from .adapters import (
     hydrate,
     live_ids_all_orgs,
 )
+from .audit import get_audit_store
+from .cards import get_cards_store
 from .config import Settings, get_settings
 from .models import Service
 from .status_taxonomy import is_dead_stage as _is_dead_stage
@@ -55,6 +58,15 @@ class LiveProgress(BaseModel):
     # serialized; a record missing either is shown to org admins only.
     writer: str | None = Field(default=None, exclude=True)
     row: datetime | None = Field(default=None, exclude=True)
+
+    def visible_in(self, store: WorkItemStore) -> bool:
+        """Whether a limited ``store`` may show this record: its row is visible, is
+        still the one the record was taken from, and names the record's writer."""
+        seen = store.version(self.correlation_key)
+        if seen is None:
+            return False
+        created, _, reports = seen
+        return self.writer in reports and self.row == created
 
 
 def progress_from_item(item: AdapterItem) -> LiveProgress:
@@ -115,14 +127,14 @@ def _created(item: AdapterItem) -> datetime | None:
 
 def _current_task(store: WorkItemStore, item: AdapterItem) -> str | None:
     """The task id the row for ``item``'s key currently shows for its service."""
-    wi = store.get(item.correlation_key)
-    return getattr(wi, item.service.value).task_id if wi is not None else None
+    return store.current_task(item.correlation_key, item.service, item.task_id)
 
 
 def poll_progress_once(
     hub: LiveProgressHub,
     adapters: list[BaseHTTPAdapter],
     store: WorkItemStore | None = None,
+    on_items: Callable[[list[AdapterItem]], None] | None = None,
 ) -> list[LiveProgress]:
     """Poll each adapter's list once, fold coarse progress into the hub.
 
@@ -139,7 +151,7 @@ def poll_progress_once(
             # as "running"; it stays in the store, stored as stalled.
             stuck_ids = {i.task_id for i in items if _is_dead_stage(i.status)}
             running = [i for i in items if i.task_id not in stuck_ids]
-            rows: dict[str, datetime] = {}
+            rows: dict[tuple[str, str], datetime] = {}
             if store is not None:
                 # Tasks sharing a key share one row. When every task on a key has
                 # a creation time, the newest one owns the row, dead or alive
@@ -193,10 +205,12 @@ def poll_progress_once(
                 store.prune_duplicate_stages(
                     adapter.service, {i.task_id: i.correlation_key for i in live}
                 )
+                if on_items is not None:
+                    on_items(items)
             # Published after the write above, so a record never precedes its report.
             for item in running:
                 lp = progress_from_item(item)
-                lp.row = rows.get(item.correlation_key)
+                lp.row = rows.get((item.correlation_key, lp.writer or ""))
                 hub.update(lp)
                 changed.append(lp)
         except AdapterError as exc:
@@ -219,15 +233,25 @@ def poll_progress_once(
 async def _poll_loop(
     hub: LiveProgressHub, manager: ConnectionManager, settings: Settings, interval: float
 ) -> None:
+    from . import card_ops  # noqa: PLC0415 — card_ops -> access -> api_deps -> this module
+
     store = get_store()
+    # #673: a final result also finishes the card's stage, should its event be lost.
+    settle = partial(
+        card_ops.settle_polled, get_cards_store(), get_audit_store(), endpoint="progress-poll"
+    )
     while True:
         try:
             changed = await run_in_threadpool(
-                poll_progress_once, hub, build_adapters(settings), store
+                poll_progress_once, hub, build_adapters(settings), store, settle
             )
             for lp in changed:
-                await manager.broadcast(
-                    {"type": "progress", "item": lp.model_dump(mode="json")}, progress=lp
+                await manager.broadcast_item(
+                    store,
+                    lp.correlation_key,
+                    {"type": "progress", "item": lp.model_dump(mode="json")},
+                    settings.multi_tenant,
+                    progress=lp,
                 )
             # Push the reconciled board so cleared/updated stages reach the cockpit
             # live (stale "running" ghosts disappear without a manual refresh).

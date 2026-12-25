@@ -65,7 +65,7 @@ from .api_deps import action_transport_dep, cards_store_dep
 from .audit import get_audit_store
 from .auth import COCKPIT, READ, WRITE, extract_key, get_keystore, secret_matches
 from .capabilities import capability_matrix
-from .card_intake import InvestigationCardError
+from .card_intake import AGENTS, InvestigationCardError
 from .card_ops import (
     CardNotFoundError,
     DescriptionNotSavedError,
@@ -208,6 +208,14 @@ _RUN_REPOSITORY_PROP = {
     "description": "The repository_id recorded on the attempt (null when it has none).",
 }
 _RUN_STAGE_PROP = {"type": "string", "enum": ["plan", "code", "test"]}
+_AGENT_PROP = {
+    "type": "string",
+    "enum": list(AGENTS),
+    "description": (
+        "Coding agent AIFactory builds the code stage with. Omit for the tier's model. "
+        "The reply warns when AIFactory did not use it."
+    ),
+}
 _RUN_ID_PROP = {"type": "string", "description": "The attempt's run_id from stage_runs."}
 
 # The two ids the phase-8 git surface addresses, declared once so every tool
@@ -466,7 +474,7 @@ BOARD_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "required": ["card_key"],
-            "properties": {"card_key": _CARD_KEY_PROP},
+            "properties": {"card_key": _CARD_KEY_PROP, "agent": _AGENT_PROP},
         },
     },
     {
@@ -499,7 +507,7 @@ BOARD_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "required": ["card_key"],
-            "properties": {"card_key": _CARD_KEY_PROP},
+            "properties": {"card_key": _CARD_KEY_PROP, "agent": _AGENT_PROP},
         },
     },
     {
@@ -510,8 +518,14 @@ BOARD_TOOLS: list[dict[str, Any]] = [
             "the attempt as stored (read them with cfactory_get_card_stage_run or off the "
             "card's stage_runs). A stale identity stops nothing: the answer is outcome "
             "'refused' with a reason (run_not_found, revision_mismatch, already_terminal, "
-            "stop_in_progress, not_stoppable). Otherwise outcome is 'stopped', or "
-            "'stop_accepted' when the upstream has not confirmed the stop (see reason)."
+            "stop_in_progress, not_stoppable, or upstream_refused when the factory "
+            "refused, with why in 'detail'). Otherwise outcome is 'stopped', or "
+            "'stop_accepted' when the upstream has not confirmed the stop (see reason). "
+            "mark_ended=true says a person checked that the run is over: the stop is sent "
+            "again first; a test run is then marked stopped after a 404, or when it got no "
+            "answer 15 minutes after the first stop (also when CFactory has no task id for "
+            "it), and a stopped run whose end the factory reported takes that result "
+            "(outcome 'ended')."
         ),
         "inputSchema": {
             "type": "object",
@@ -524,6 +538,10 @@ BOARD_TOOLS: list[dict[str, Any]] = [
                 "expected_revision": {
                     "type": "integer",
                     "description": "The attempt's revision as last read.",
+                },
+                "mark_ended": {
+                    "type": "boolean",
+                    "description": "Only on a person's word that the run is over.",
                 },
             },
         },
@@ -1392,8 +1410,8 @@ def _service_summary(state: Any) -> dict[str, Any]:
     }
 
 
-def _tool_list_workitems() -> dict[str, Any]:
-    items = get_store().list()
+def _tool_list_workitems(ctx: ToolContext) -> dict[str, Any]:
+    items = _scoped_items(ctx).list()
     rows = [
         {
             "correlation_key": wi.correlation_key,
@@ -1525,7 +1543,7 @@ def _tool_get_workitem(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
             return _PAIRING_ERROR
         return _scoped_read(args, ctx, lambda wi: wi.model_dump(mode="json"))
     correlation_key = args.get("correlation_key", "")
-    wi = get_store().get(correlation_key)
+    wi = _scoped_items(ctx).get(correlation_key)
     if wi is None:
         return {"error": f"no work item for {correlation_key!r}"}
     return wi.model_dump(mode="json")
@@ -1537,7 +1555,7 @@ def _tool_get_timeline(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
             return _PAIRING_ERROR
         return _scoped_read(args, ctx, summarize_item)
     correlation_key = args.get("correlation_key", "")
-    summary = summarize_timeline(get_store(), correlation_key)
+    summary = summarize_timeline(_scoped_items(ctx), correlation_key)
     if summary is None:
         return {"error": f"no work item for {correlation_key!r}"}
     return summary
@@ -1564,16 +1582,16 @@ def _repository_views(args: dict[str, Any], ctx: ToolContext) -> list[WorkItem] 
 def _tool_get_rollups(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     views = _repository_views(args, ctx)
     if views is None:
-        return compute_rollups(get_store())
-    return {**compute_rollups(get_store(), views), "repository_id": _repository_id(args)}
+        return compute_rollups(_scoped_items(ctx))
+    return {**compute_rollups(_scoped_items(ctx), views), "repository_id": _repository_id(args)}
 
 
 def _tool_get_anomalies(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     views = _repository_views(args, ctx)
     if views is None:
-        found = detect_anomalies(get_store())
+        found = detect_anomalies(_scoped_items(ctx))
         return {"count": len(found), "anomalies": found}
-    found = detect_anomalies(get_store(), items=views)
+    found = detect_anomalies(_scoped_items(ctx), items=views)
     return {"count": len(found), "anomalies": found, "repository_id": _repository_id(args)}
 
 
@@ -1806,12 +1824,13 @@ def _tool_stage_card(stage: str) -> Callable[[dict[str, Any], ToolContext], Any]
 
     def handler(args: dict[str, Any], ctx: ToolContext) -> Any:
         card_key = args.get("card_key", "")
+        agent = args.get("agent") if stage in ("", "code") else None
         if not stage:
             return card_ops.run_card_sequence(
-                ctx.cards, ctx.audit, card_key, transport=ctx.transport
+                ctx.cards, ctx.audit, card_key, transport=ctx.transport, agent=agent
             )
         return card_ops.run_card_stage(
-            ctx.cards, ctx.audit, card_key, stage, transport=ctx.transport
+            ctx.cards, ctx.audit, card_key, stage, transport=ctx.transport, agent=agent
         )
 
     return handler
@@ -1830,6 +1849,7 @@ def _tool_stop_card_stage(args: dict[str, Any], ctx: ToolContext) -> Any:
         stage=args.get("stage"),
         run_id=args.get("run_id"),
         expected_revision=args.get("expected_revision"),
+        mark_ended=args.get("mark_ended", False),
         transport=ctx.transport,
     )
 
@@ -1938,7 +1958,7 @@ def _tool_notes_publication(name: str, arguments: Any, ctx: ToolContext) -> dict
 
 
 _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
-    "cfactory_list_workitems": lambda _a, _c: _tool_list_workitems(),
+    "cfactory_list_workitems": lambda _a, c: _tool_list_workitems(c),
     "cfactory_get_workitem": _tool_get_workitem,
     "cfactory_get_timeline": _tool_get_timeline,
     "cfactory_get_rollups": _tool_get_rollups,
@@ -2035,6 +2055,13 @@ _TOOL_ERRORS: tuple[tuple[type[Exception], Callable[[Any], dict[str, Any]]], ...
     ),
     # 422 over REST; only the run-identity tools take a stage argument (#584).
     (UnknownStageError, lambda exc: {"error": f"unknown stage {exc.args[0]!r}"}),
+    # 422 over REST (#676).
+    (card_ops.InvalidAgentError, lambda exc: {"error": str(exc), "reason": "invalid_agent"}),
+    # 422 over REST (#696).
+    (
+        card_ops.InvalidMarkEndedError,
+        lambda exc: {"error": str(exc), "reason": "invalid_mark_ended"},
+    ),
     # A description its issue did not take (CFactory#585): 409 over REST.
     (DescriptionNotSavedError, lambda exc: {"error": exc.message, "reason": exc.code}),
     # A rejected git configuration: 400 over REST, the same sentence here.
@@ -2132,9 +2159,12 @@ def _tool_context(
         x_forwarded_id_token=request.headers.get("x-forwarded-id-token"),
         keystore=get_keystore(),
     )
+    store = cards if cards is not None else cards_store_dep(request.headers.get("X-Tenant-Id"))
     return ToolContext(
-        cards=cards if cards is not None else cards_store_dep(request.headers.get("X-Tenant-Id")),
-        audit=card_ops.AuditContext(get_audit_store(), actor, endpoint=_MCP_ENDPOINT),
+        cards=store,
+        audit=card_ops.AuditContext(
+            get_audit_store().scoped(store.tenant), actor, endpoint=_MCP_ENDPOINT
+        ),
         transport=action_transport_dep(),
         dev_open=dev_open,
         access=access,
@@ -2178,6 +2208,14 @@ def _tool_call_error(tool_name: str, exc: Exception, rpc_id: Any) -> dict[str, A
     else:
         logger.exception("[cfactory-mcp] tool call failed tool=%s", sanitize_log(tool_name))
     return _error(-32603, "Internal error", rpc_id)
+
+
+# Besides the catalog reads, tools that block for long enough to stall the event loop.
+_THREADED_NAMES = (
+    _INVESTIGATION_NAMES
+    | _NOTES_PUBLICATION_NAMES
+    | {"cfactory_get_rollups", "cfactory_get_anomalies"}
+)
 
 
 @router.post("/mcp")
@@ -2257,7 +2295,7 @@ async def mcp_endpoint(request: Request) -> Response:  # noqa: PLR0911
                 _notes_publication_cards(request) if tool_name in _NOTES_PUBLICATION_NAMES else None
             )
             ctx = _tool_context(request, dev_open=dev_open, cards=cards_override, access=access)
-            if catalog_read or tool_name in _INVESTIGATION_NAMES | _NOTES_PUBLICATION_NAMES:
+            if catalog_read or tool_name in _THREADED_NAMES:
                 payload = await run_in_threadpool(_dispatch_tool, tool_name, arguments, ctx)
             else:
                 payload = _dispatch_tool(tool_name, arguments, ctx)

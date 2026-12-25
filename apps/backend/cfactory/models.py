@@ -13,7 +13,14 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, overload
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 # The base token-usage shape (RFC-0001 v1.1 `usage` block) is the Factory hub's
 # GENERATED single source of truth, vendored + pinned at
@@ -231,6 +238,8 @@ class CompletionEvent(BaseModel):
     correlation_key: str
     service: Service
     task_id: str
+    # TFactory sends the project that holds the task; kept for actions on it (#672).
+    project_id: str | None = None
     status: str
     phase: str | None = None
     # #471 cutover: CloudEvents ``time`` is the canonical event timestamp; the
@@ -307,11 +316,24 @@ class CompletionEvent(BaseModel):
             repo = correlation.get("repo") if isinstance(correlation, dict) else None
         return {**data, "repo": repo if isinstance(repo, str) else None}
 
+    @field_validator("project_id", mode="before")
+    @classmethod
+    def _project_str_or_none(cls, value: Any) -> Any:
+        """Anything but a non-empty string is dropped, never a 422 (#672)."""
+        return value if isinstance(value, str) and value else None
+
     @field_validator("correlation", mode="before")
     @classmethod
     def _correlation_dict_or_none(cls, value: Any) -> Any:
         """A non-dict ``correlation`` is dropped, as it was before the field existed."""
         return value if isinstance(value, dict) else None
+
+    # The producer sent no time, so the stamp below is arrival time (TFactory#1718).
+    _untimed: bool = PrivateAttr(default=False)
+
+    @property
+    def untimed(self) -> bool:
+        return self._untimed
 
     @model_validator(mode="after")
     def _reconcile_timestamps(self) -> CompletionEvent:
@@ -331,6 +353,7 @@ class CompletionEvent(BaseModel):
         labelling here is what stops it. It labels the wall clock the producer
         sent; it never shifts it.
         """
+        self._untimed = self.time is None and self.updated_at is None
         if self.updated_at is None:
             self.updated_at = self.time or datetime.now(UTC)
         if self.time is None:

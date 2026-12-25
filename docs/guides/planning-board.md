@@ -314,6 +314,18 @@ A refusal includes `dispatch_receipt` only when the call queued stages and those
 attempts can still be shown to the caller. A failed or superseded dispatch may
 still have reached the upstream.
 
+When the upstream accepted a send but no stage record keeps it (another send won,
+a stop landed, or the card was deleted while the request was on its way), the
+stage result carries `orphaned_upstream_id` and the audit entry has the kind
+`orphaned_dispatch`, with that id as its correlation key and the card key at the
+end of its endpoint. Nothing stops that task automatically. An org admin finds
+the entry in the audit trail; stop the task in the upstream factory, after
+checking that no other card or later attempt uses it. TFactory gives every attempt
+of a card the same id, so its id has the TFactory project in front
+(`<project>:<task>`) when the answer named one. No id is recorded when there was no answer
+(a timeout), or when the record write itself never finished (a restart, a
+database error, or the caller losing access to the card during the send).
+
 To stop an attempt from `dispatch_receipt`, pass its `stage`, `run_id` and
 `repository_id` to `cfactory_stop_card_stage`, map `revision` to
 `expected_revision`, and supply the card's `card_key`. For example, this
@@ -334,6 +346,122 @@ To stop an attempt from `dispatch_receipt`, pass its `stage`, `run_id` and
 
 A stale revision is refused with `revision_mismatch`. Read the attempt again
 with `cfactory_get_card_stage_run` before retrying with its current revision.
+
+### Stopping a running stage from the board
+
+A card whose `plan`, `code` or `test` stage is `dispatched` or `stopping` shows
+**Stop plan**, **Stop code** or **Stop test**. The button asks for **Confirm
+stop** first and warns that the stage may need to be run again (for `plan`, that
+the PFactory session is discarded). Then it shows what the stop
+answered:
+
+- `stage stopped`: the stage is `stopped`, the card is `blocked`, and the stage
+  can be sent again after the short wait the board names.
+- `was not stopped`: the stop changed nothing. When the factory refused, its own
+  sentence is shown. TFactory refuses while a verify Job is running.
+- `stop of ... is not confirmed`: see below.
+
+When TFactory answers 404 (it has no running task) or cannot be reached:
+
+- the stage stays `stopping`;
+- it cannot be sent again;
+- a `stuck` report is ignored;
+- a late `done` (or `failed`) report counts as `stopped`, and the card is
+  `blocked`.
+
+After no answer, stopping again can still succeed. After a 404 it will most
+likely get the same answer. For `code`, a 404 from AIFactory means the task has
+ended, so the stage is `stopped`.
+
+#### Stopping a plan
+
+PFactory has no stop route for a running planner, so a stop **discards** the
+plan session. PFactory keeps it as `discarded`, and planning again starts a new
+session.
+
+- PFactory refuses (409) while a run holds the session. The stage stays
+  `dispatched`; stop again when the run ends.
+- A session PFactory shows as `approved` or `emitted` is not discarded: the stop
+  is refused. When the status cannot be read, nothing is discarded and the stage
+  stays `stopping`.
+- The discard names the status that was just read (`expected_status`). If the
+  session has another status by then, PFactory changes nothing. A plan that is
+  now `approved` or `emitted` is kept and the stop is refused; one already
+  `discarded` counts as stopped; for any other status the stop is refused and you
+  can stop again.
+- An older PFactory does not know `expected_status`. It discards nothing and the
+  stop is refused; update PFactory, then stop again.
+- When PFactory gives no answer, the stage stays `stopping`; stop again. This
+  also works for a `plan` stage left `stopping` by an earlier version. When no
+  session id is stored at all, the answer says to discard the plan in PFactory
+  and make a new card.
+- PFactory's completion event finds the card by the plan session it names (see
+  "How a PFactory event finds its card"). If the event is lost, CFactory takes the
+  result from PFactory's session list, about 10 minutes after the list first shows
+  it.
+
+#### Marking a run ended
+
+Check in the factory that the run is over, then press **Mark test ended** (or
+call `cfactory_stop_card_stage` with `mark_ended: true`). It needs the same
+`member` role and write scope as a stop. `mark_ended` must be `true` or `false`:
+anything else is refused and nothing is sent.
+
+A mark is not a confirmed stop. The confirm text warns that the run may still go
+on. The answer's `detail`, the board notice and the card's stage chip say
+`marked ended, not confirmed`.
+
+- On a `stopping` stage the stop is sent again first. If it is confirmed, the
+  stage is `stopped` as usual. If TFactory answers 404, the stage is marked
+  `stopped`. If it gives no answer (no connection, or a gateway error 502, 503 or
+  504), or CFactory has no task id to send the stop for, it is marked only 15 minutes after the first stop request. A 409 (TFactory
+  refuses, so the run is alive) starts those 15 minutes again. An error
+  answer such as 401 or 500 is never marked: fix the cause, then stop again. A
+  mark needs a stop that was really sent, except where there is no task id. The audit trail records
+  `mark_card_stage_ended`, also when a reported result is taken, and the `detail`
+  of a new mark says the factory did not confirm it.
+- On a `stopped` stage whose end the factory reported (the late `done` or
+  `failed`, or `cancelled`), the stage takes that result, so a finished test need
+  not be run again. The confirm text names the result. A queued next stage does
+  not start by itself: press its button.
+- A `stopping` `code` run cannot be marked, because a second build could run
+  beside it. A `plan` run is not marked: stop it again instead. For a `code` run
+  with no task id, stop the task in AIFactory: only its report ends the stage.
+  Without one the stage stays `stopping`, so make a new card for the work.
+
+**Sending a stopped or marked test again.** Take a reported result first, if the
+stage offers one. Then press **Test**. TFactory refuses a second test of a card
+while it holds the first one's workspace (a workspace of a planner that was
+stopped is the exception). CFactory then asks TFactory's **Recover** to run that
+same task again:
+
+- The re-run tests the spec and source of the earlier run, and the stage detail
+  says so, also after a result, a stop or a mark. The stage chip reads
+  **re-ran the earlier snapshot**. TFactory does not fetch again, so
+  commits pushed since that run are **not tested**. If the card's title,
+  description or criteria changed, nothing is recovered and the new attempt is
+  `failed`: delete the task in TFactory first. A run sent before this version did
+  not record the card's text, so it is re-run without that check.
+- If the card's `code` stage was sent again after the earlier test, nothing is
+  recovered: start the test in TFactory.
+- A re-run that ends `failed` can be run again. If TFactory's answer to the
+  re-run is lost, the attempt is `failed` although the run may be going; look in
+  TFactory.
+- TFactory refuses while the task may still be running, so a second run never
+  starts beside a live one. The attempt is `failed` with TFactory's reason;
+  press **Test** again later.
+- TFactory also refuses a task that finished with results (`triaged`,
+  `triaged_empty`), one that a dead process left in a running state, and one a
+  Recover reset without starting.
+- After TFactory refuses a test and nothing was re-run, the stage detail keeps
+  TFactory's reason and adds: if TFactory already has a task for this card, open
+  it there; only if it is not running and its report is no longer needed, delete
+  it and press **Test** again. It does not add this when an answer was lost.
+- CFactory never re-runs an older run past a newer one it has no task id for.
+
+If the marked run was still alive, its later report is kept on the `stopped`
+stage, and you can take it the same way. Once a new attempt has replaced the
+marked one, the old result can no longer be taken.
 
 ---
 
@@ -1031,6 +1159,22 @@ columns:
 completed work — the most expensive kind of wrong a planning tool can be. Only a
 verdict from further down the pipeline closes a card.
 
+**A refused stage keeps the card `blocked`.** When a stage's send fails, the
+card stays `blocked` until that stage is sent again, or a later stage is sent by
+hand and nothing is left queued behind it. Moving the card by hand lasts only
+until its next event. The reason is in the stage record's `detail`.
+
+A lost answer looks like a refusal. The card follows the factory's report again
+only when no attempt of that stage was ever dispatched and the report reaches
+the card. It does not reach it when the lost send was the card's first one, or
+when cards in different or unverifiable repositories share the key. A poll alone
+does not lift the block.
+
+Sending again is not always safe when the factory did take the first send:
+TFactory refuses a second send of the same card (HTTP 409) unless that run was
+stopped, and AIFactory returns the existing task for a card with an issue number
+but starts a second build for a card without one.
+
 Stages are checked furthest-along first (TFactory, then AIFactory, then
 PFactory), which is the same ordering the review-target logic uses to find the
 stage actually in flight.
@@ -1042,6 +1186,48 @@ never fights a human: it writes the mapped status, so if you manually move a
 live card the next event puts it back where the pipeline says it is. Move a card
 you want to hold by hand *out of* the factory (or accept that the pipeline owns
 it now).
+
+The card must still hold the event's `correlation_key` when it is written. If
+you re-key a card while an event for its old key is being handled, that event
+leaves it alone. A stage that is already being sent is still recorded, and the
+card keeps the new key.
+
+### How a PFactory event finds its card
+
+PFactory's events do not carry the card's correlation key (they say
+`pf-<session>`, or `repo#n` once an epic is emitted). The `plan` stage is matched
+on the session the event names (`task_id`) instead.
+
+- When a card holds that session as its current plan attempt, the session alone
+  decides. It settles that card, and may dispatch the next stage of a run. The
+  event's key picks no other card.
+- Two cards that hold one session settle nothing. A deleted card counts as a
+  holder and is never written.
+- A worker heartbeat settles nothing on a card that is not joined on the event's
+  key.
+- A session no card holds is looked up by key, as before. It does not settle a
+  plan attempt that sent a different session.
+
+With multi-tenancy on, the session is searched in the event's tenant only:
+`X-Tenant-Id` on `/api/events`, or the org binding of the relay socket, else
+`default`. Other tenants' plan stages are finished by the poll below.
+
+### When the completion event is lost
+
+The progress poll (only with `CFACTORY_LIVE_PROGRESS` on) also finishes a stage
+that is in flight, from the upstream's task list, and may dispatch the next stage
+of a run. `POST /api/refresh` does not: a read key may call it. Only a finished or
+failed result counts, and only after it has been listed for 10 minutes, so the
+event comes first; a stuck one is left to its event. The result must be from this
+attempt, and for a test stage from the TFactory project it was sent to. Two
+projects may use one task id: each card takes the result of its own project.
+If two cards could own one result, or the card has no recorded project, the
+poll leaves the stage to its event. A card
+dispatched before this existed is finished but nothing is
+dispatched after it: press `run` again.
+
+While a stage is being sent, and for at most 15 s if the sender died, `stop` and
+`run` for it are refused. Read the card again and try again.
 
 ---
 

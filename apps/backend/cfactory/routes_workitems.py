@@ -14,6 +14,7 @@ from .access import CardAccess
 from .adapters import BaseHTTPAdapter
 from .adapters.tfactory import TFactoryAdapter
 from .api_deps import adapters_dep, progress_hub_dep
+from .config import get_settings
 from .copilot.anomalies import detect_anomalies
 from .copilot.tools import (
     cost_routing,
@@ -28,7 +29,7 @@ from .progress import LiveProgressHub
 from .search import search_workitems
 from .store import WorkItemStore, compute_liveness
 from .task_process import build_process_detail
-from .visibility import progress_visible, visible_access_dep, visible_store_dep
+from .visibility import visible_access_dep, visible_store_dep
 
 router = APIRouter(tags=["workitems"])
 
@@ -143,8 +144,9 @@ def get_progress(
     store: Annotated[WorkItemStore, Depends(visible_store_dep)],
 ) -> dict[str, object]:
     items = hub.snapshot()
-    if access.restricted:
-        items = [p for p in items if progress_visible(store, p)]
+    # #661: the hub is fleet-wide and outlives rows; ``store`` is the caller's.
+    if access.restricted or get_settings().multi_tenant:
+        items = [p for p in items if p.visible_in(store)]
     return {"count": len(items), "items": [p.model_dump(mode="json") for p in items]}
 
 

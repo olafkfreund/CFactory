@@ -13,9 +13,6 @@ from starlette.concurrency import run_in_threadpool
 # shortcut: a batch slower than this filters each viewer again, one at a time;
 # batch the second pass if large boards make that slow.
 _DECISION_SECONDS = 1.0
-# The grants lifetime. A second pass slower than this may carry a role removed
-# since it was read, so its result is dropped.
-_RETRY_SECONDS = 60.0
 
 
 class Viewer(Protocol):
@@ -27,7 +24,8 @@ class Viewer(Protocol):
 
     async def filter_batch(
         self, viewers: list[Any], message: dict[str, Any], progress: Any
-    ) -> list[dict[str, Any] | None]: ...
+    ) -> list[tuple[dict[str, Any], float] | None]:
+        """What each viewer may see, and until when (monotonic seconds)."""
 
 
 class ConnectionManager:
@@ -76,6 +74,34 @@ class ConnectionManager:
         ]
         await self._deliver(targets, message, progress)
 
+    async def broadcast_item(
+        self,
+        store: Any,
+        correlation_key: str,
+        message: dict[str, Any],
+        multi_tenant: bool,
+        progress: Any = None,
+    ) -> None:
+        """Push about one work item: to every client, or with multi-tenant on only
+        to each tenant that has a row for it, with that row (#710). No row, no push. A
+        progress record is judged as ``GET /api/progress`` judges it (#661)."""
+        if not multi_tenant:
+            await self.broadcast(message, progress=progress)
+            return
+        tenants = set(self._active.values()) - {None}
+        if progress is None and store.tenant is not None:
+            tenants &= {store.tenant}  # a scoped writer wrote that tenant's row only
+        for tenant in tenants:
+            view = store.scoped(tenant)
+            if progress is None:
+                # Another tenant may hold the same key: never forward its item.
+                wi = await run_in_threadpool(view.get, correlation_key)
+                if wi is not None:
+                    own = {**message, "item": wi.model_dump(mode="json")}
+                    await self.broadcast(own, tenant=tenant)
+            elif await run_in_threadpool(progress.visible_in, view):
+                await self.broadcast(message, tenant=tenant, progress=progress)
+
     async def _deliver(
         self,
         targets: list[WebSocket],
@@ -95,15 +121,16 @@ class ConnectionManager:
         payloads = await viewers[0].filter_batch(viewers, message, progress)
         for (ws, viewer), batched in zip(filtered.items(), payloads, strict=True):
             # An earlier, slow send can also outlast a role: judge this viewer again.
-            payload = batched
+            decision = batched
             if time.monotonic() - decided > _DECISION_SECONDS:
-                started = time.monotonic()
-                payload = (await viewer.filter_batch([viewer], message, progress))[0]
-                if time.monotonic() - started > _RETRY_SECONDS:
-                    payload = None
-            # Rechecked per send: an earlier, slow send can outlast a token.
-            if payload is not None and not viewer.expired:
-                await self._send_one(ws, payload)
+                decision = (await viewer.filter_batch([viewer], message, progress))[0]
+            # One that outlived its grants (cached ones can) is made once more.
+            if decision is not None and time.monotonic() >= decision[1]:
+                decision = (await viewer.filter_batch([viewer], message, progress))[0]
+            # Rechecked per send: the grants limit (#665), and the token, which an
+            # earlier, slow send can outlast.
+            if decision is not None and time.monotonic() < decision[1] and not viewer.expired:
+                await self._send_one(ws, decision[0])
 
     async def _send_one(self, websocket: WebSocket, message: dict[str, Any]) -> None:
         try:

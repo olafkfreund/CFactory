@@ -81,8 +81,11 @@ paths:
       tags: [Events]
       summary: Ingest an RFC-0001 completion event
       description: >-
-        Idempotent by (service, correlation_key, status). A duplicate is
-        accepted but is a no-op (no timeline append, no re-broadcast). The
+        Idempotent by the event `id`. A re-delivery is accepted but is a no-op
+        (no timeline append, no re-broadcast). A TFactory result whose `time`
+        is older than one already recorded for the same task and project is
+        added to the timeline only, in time order, and also answers `duplicate`. An
+        event sent without a time takes no part in that ordering. The
         RFC-documented alias `/api/events/completion` resolves to the same
         handler.
       requestBody:
@@ -120,6 +123,8 @@ paths:
       description: >-
         Best-effort: an unreachable service is reported in the result map, not
         fatal. Broadcasts a board snapshot to connected cockpits.
+        The result covers every tenant, so in multi-tenant mode only the
+        `default` tenant gets it; other tenants get an empty `refreshed` (#679).
       responses:
         "200":
           description: Per-service refresh result.
@@ -1244,6 +1249,8 @@ paths:
         `unattributed:key-<digest>` for a non-reversible reference to the API
         key that acted, or `local` in single-user mode. It is never the key
         itself — a read of this trail must not grant write access to the fleet.
+        In multi-tenant mode the list holds only the caller's tenant's entries;
+        the `default` tenant also sees entries no tenant owns (#679).
       responses:
         "200":
           description: Audit entries, newest first.
@@ -1275,8 +1282,11 @@ paths:
         latest hundred. The result is cached for 30s, so this cannot be turned
         into a full-table scan per request. Same `read` scope as the rest of
         `/api/*`; carries counts, ids, kinds and hash prefixes — never a field of
-        an entry, and never the HMAC secret.
+        an entry, and never the HMAC secret. The chain covers every tenant, so
+        in multi-tenant mode only the `default` tenant may read it (#679).
       responses:
+        "403":
+          description: Not an org admin, or (multi-tenant) not the `default` tenant.
         "200":
           description: The verdict, with everything it was derived from.
           content:
@@ -1672,6 +1682,7 @@ components:
         correlation_key: { type: string }
         service: { type: string, enum: [pfactory, aifactory, tfactory] }
         task_id: { type: string }
+        project_id: { type: string, nullable: true }
         status: { type: string }
         phase: { type: string, nullable: true }
         updated_at: { type: string, format: date-time }

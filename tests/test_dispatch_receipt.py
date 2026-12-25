@@ -66,7 +66,7 @@ def test_same_queued_attempt_only_returns_a_receipt_to_the_writer(cards, setting
             "status": "dispatched",
         }
     ]
-    assert upstream.paths == [card_intake.AIFACTORY_INTAKE_ENDPOINT] * 2
+    assert upstream.paths == [card_intake.AIFACTORY_INTAKE_ENDPOINT]  # sent once (#673)
 
 
 @pytest.mark.parametrize("all_or_nothing", [False, True])

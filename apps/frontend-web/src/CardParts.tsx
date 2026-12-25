@@ -2,9 +2,18 @@
 // (RFC-0019 Phase 1, #302): the filter bar and the card body with its move /
 // reprioritise controls. Split from cards.ts so this file exports components
 // only (react-refresh) and the two views hold nothing but their own layout.
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { fetchCardComments } from "./api";
-import type { Card, CardComment, CardFilters, CardPatch, CardStatus, PendingIssueState } from "./api";
+import type {
+  Card,
+  CardComment,
+  CardFilters,
+  CardPatch,
+  CardStage,
+  CardStatus,
+  PendingIssueState,
+  StageRun,
+} from "./api";
 import {
   CARD_STAGE_ACTIONS,
   CARD_STAGES,
@@ -140,11 +149,28 @@ export function CardStageActions({
   card,
   busy,
   onStage,
+  onStop,
 }: {
   card: Card;
   busy: boolean;
   onStage: (action: StageAction) => void;
+  onStop?: ((stage: CardStage, markEnded?: boolean) => Promise<void>) | undefined;
 }) {
+  const running = CARD_STAGES.find((s) => {
+    const run = card.stage_runs[s];
+    return run?.run_id && (run.status === "dispatched" || run.status === "stopping");
+  });
+  // #696: a stop the factory has not confirmed, or a stopped run it reported ended.
+  const unconfirmed = CARD_STAGES.find((s) => {
+    const run = card.stage_runs[s];
+    return (
+      s !== "plan" &&
+      run?.run_id &&
+      // Only a test run can be marked without the factory's report.
+      ((s === "test" && run.status === "stopping") ||
+        (run.status === "stopped" && Boolean(run.ended)))
+    );
+  });
   return (
     <div className="card-pl__stages" role="group" aria-label={`Stage actions for ${card.card_key}`}>
       {CARD_STAGE_ACTIONS.map(({ key, label, hint }) => {
@@ -166,7 +192,102 @@ export function CardStageActions({
           </button>
         );
       })}
+      {onStop && unconfirmed && (
+        <StopControl
+          key={`ended-${String(card.stage_runs[unconfirmed]?.run_id)}`}
+          cardKey={card.card_key}
+          stage={unconfirmed}
+          ended={(card.stage_runs[unconfirmed] as StageRun | undefined)?.ended ?? ""}
+          busy={busy}
+          onStop={onStop}
+          markEnded
+        />
+      )}
+      {onStop && running && (
+        <StopControl
+          key={String(card.stage_runs[running]?.run_id)}
+          cardKey={card.card_key}
+          stage={running}
+          busy={busy}
+          onStop={onStop}
+        />
+      )}
     </div>
+  );
+}
+
+/** Stop the running stage, asked twice like the other destructive buttons. */
+function StopControl({
+  cardKey,
+  stage,
+  busy,
+  onStop,
+  markEnded,
+  ended,
+}: {
+  cardKey: string;
+  stage: CardStage;
+  busy: boolean;
+  markEnded?: boolean;
+  ended?: string;
+  onStop: (stage: CardStage, markEnded?: boolean) => Promise<void>;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [sending, setSending] = useState(false);
+  const hint = useId();
+  if (!confirming) {
+    return (
+      <button
+        className="card-btn card-btn--danger"
+        type="button"
+        disabled={busy || sending}
+        aria-label={
+          markEnded ? `Mark ${stage} of ${cardKey} ended` : `Stop ${stage} of ${cardKey}`
+        }
+        onClick={() => {
+          setConfirming(true);
+        }}
+      >
+        {markEnded ? `Mark ${stage} ended` : `Stop ${stage}`}
+      </button>
+    );
+  }
+  return (
+    <>
+      <span id={hint}>
+        {!markEnded
+          ? stage === "plan"
+            ? "The PFactory session is discarded. Planning again starts a new one."
+            : "The stage may need to be run again."
+          : ended
+            ? `The factory reported this run as ${ended}. The stage takes that result.`
+            : "The factory did not confirm the end; the run may still go on. Only confirm if you checked in the factory that it is over."}
+      </span>
+      <button
+        className="card-btn card-btn--danger"
+        type="button"
+        aria-describedby={hint}
+        disabled={busy}
+        onClick={() => {
+          setConfirming(false);
+          setSending(true);
+          void onStop(stage, markEnded).finally(() => {
+            setSending(false);
+          });
+        }}
+      >
+        {markEnded ? "Confirm ended" : "Confirm stop"}
+      </button>
+      <button
+        className="card-btn"
+        type="button"
+        onClick={() => {
+          setConfirming(false);
+        }}
+      >
+        {markEnded ? "Cancel" : "Keep running"}
+      </button>
+    </>
   );
 }
 
@@ -319,6 +440,7 @@ export function CardBody({
   onConfirmIssueState,
   onMutate,
   onStage,
+  onStop,
   onEdit,
   onDelete,
 }: {
@@ -333,6 +455,7 @@ export function CardBody({
   onConfirmIssueState?: ((pending: PendingIssueState) => Promise<void>) | undefined;
   onMutate: (patch: CardPatch) => void;
   onStage?: ((action: StageAction) => void) | undefined;
+  onStop?: ((stage: CardStage, markEnded?: boolean) => Promise<void>) | undefined;
   onEdit?: (() => void) | undefined;
   onDelete?: (() => void) | undefined;
 }) {
@@ -460,6 +583,8 @@ export function CardBody({
               title={typeof run.detail === "string" && run.detail ? `${s}: ${run.status} (${run.detail})` : `${s}: ${run.status}`}
             >
               {s} · {run.status}
+              {run.status === "stopped" && run.marked_ended === true && " · marked ended, not confirmed"}
+              {run.reran === true && " · re-ran the earlier snapshot"}
             </span>
           );
         })}
@@ -519,7 +644,7 @@ export function CardBody({
           </button>
         )}
       </div>
-      {onStage && <CardStageActions card={card} busy={busy} onStage={onStage} />}
+      {onStage && <CardStageActions card={card} busy={busy} onStage={onStage} onStop={onStop} />}
     </article>
   );
 }

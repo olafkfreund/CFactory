@@ -27,7 +27,7 @@ from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, StrictInt, StrictStr
+from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 
 from . import card_ops
 from .access import CardAccess, authorized_cards_store, card_access_dep
@@ -91,6 +91,7 @@ def _stage_action(  # noqa: PLR0913 — independent authorization and operation 
     transport: httpx.BaseTransport | None,
     stage: str | None,
     access: CardAccess,
+    agent: object = None,
 ) -> dict[str, object]:
     """Run one stage action (or the whole sequence when ``stage`` is None).
 
@@ -102,16 +103,21 @@ def _stage_action(  # noqa: PLR0913 — independent authorization and operation 
     try:
         if stage is None:
             return card_ops.run_card_sequence(
-                store, ctx, card_key, transport=transport, access=access
+                store, ctx, card_key, transport=transport, access=access, agent=agent
             )
         return card_ops.run_card_stage(
-            store, ctx, card_key, stage, transport=transport, access=access
+            store, ctx, card_key, stage, transport=transport, access=access, agent=agent
         )
     except CardNotFoundError:
         raise _not_found(card_key) from None
     except InvestigationCardError:
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT, detail={"reason": "investigation_card"}
+        ) from None
+    except card_ops.InvalidAgentError:
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+            detail={"reason": "invalid_agent", "message": card_ops.INVALID_AGENT_MESSAGE},
         ) from None
     except StageRefusedError as exc:
         raise HTTPException(
@@ -467,7 +473,7 @@ class StageActionDeps:
     actor: Annotated[str, Depends(identity_dep)]
     access: Annotated[CardAccess, Depends(card_access_dep)]
 
-    def run(self, card_key: str, stage: str | None) -> dict[str, object]:
+    def run(self, card_key: str, stage: str | None, agent: object = None) -> dict[str, object]:
         return _stage_action(
             self.store,
             AuditContext(self.audit, self.actor),
@@ -475,7 +481,15 @@ class StageActionDeps:
             self.transport,
             stage,
             self.access,
+            agent,
         )
+
+
+class StageAgentBody(BaseModel):
+    """Which coding agent builds the code stage (#676). ``agent`` is checked in
+    ``card_ops``, so REST and MCP refuse the same values the same way."""
+
+    agent: object = None  # claude | codex | antigravity; omit for the tier's model
 
 
 class StopStageBody(BaseModel):
@@ -486,6 +500,7 @@ class StopStageBody(BaseModel):
     stage: str
     run_id: StrictStr
     expected_revision: StrictInt
+    mark_ended: StrictBool = False  # #696: a person says the run is over
 
 
 @router.post("/api/cards/{card_key}/actions/plan")
@@ -501,7 +516,11 @@ def plan_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dic
 
 
 @router.post("/api/cards/{card_key}/actions/code")
-def code_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dict[str, object]:
+def code_card(
+    card_key: str,
+    deps: Annotated[StageActionDeps, Depends()],
+    body: StageAgentBody | None = None,
+) -> dict[str, object]:
     """Send this card to AIFactory to be built (RFC-0020 §3.7).
 
     Allowed on a `hard` card that was never planned — the response warns that a
@@ -509,7 +528,7 @@ def code_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dic
     lossy choice a human is entitled to make. 409 when there is no tier to build
     from or no configured intake project.
     """
-    return deps.run(card_key, "code")
+    return deps.run(card_key, "code", body.agent if body else None)
 
 
 @router.post("/api/cards/{card_key}/actions/test")
@@ -524,7 +543,11 @@ def test_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dic
 
 
 @router.post("/api/cards/{card_key}/actions/run")
-def run_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dict[str, object]:
+def run_card(
+    card_key: str,
+    deps: Annotated[StageActionDeps, Depends()],
+    body: StageAgentBody | None = None,
+) -> dict[str, object]:
     """Run this card through plan -> code -> test (RFC-0020 §3.7).
 
     Only the first stage still owed is dispatched now; each later one goes out when
@@ -532,7 +555,7 @@ def run_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dict
     complete are skipped, so this RESUMES a part-finished or failed card rather than
     restarting it, and a failed stage stops the sequence with the card blocked.
     """
-    return deps.run(card_key, None)
+    return deps.run(card_key, None, body.agent if body else None)
 
 
 @router.post("/api/cards/{card_key}/actions/stop")
@@ -545,8 +568,16 @@ def stop_card_stage(
     attempt as stored, so a caller holding an old run stops nothing. A refusal is a
     200 with `outcome: "refused"` and a `reason` code (`run_not_found`,
     `revision_mismatch`, `already_terminal`, `stop_in_progress`, `not_stoppable`);
-    it writes nothing and sends nothing. Otherwise `outcome` is `stopped`, or
+    it writes nothing and sends nothing. The one refusal that did send is
+    `upstream_refused` (the factory answered 409, or PFactory is too old for #706):
+    the stage is left as it was and `detail` says why. Otherwise `outcome` is `stopped`, or
     `stop_accepted` when the upstream has not confirmed the stop (see `reason`).
+
+    `mark_ended: true` (#696) is a person saying the run is over. The stop is sent
+    first; a test run is then marked `stopped` after a 404, or when it got no answer
+    15 minutes after the first stop (also when there is no task id to send one for,
+    #702). A stopped run whose end the factory reported
+    takes that result (`outcome: "ended"`).
     """
     return _run_identity_call(
         card_key,
@@ -558,6 +589,7 @@ def stop_card_stage(
             stage=body.stage,
             run_id=body.run_id,
             expected_revision=body.expected_revision,
+            mark_ended=body.mark_ended,
             transport=deps.transport,
             access=deps.access,
         ),

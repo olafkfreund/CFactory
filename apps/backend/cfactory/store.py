@@ -341,7 +341,9 @@ def _apply_worker(prev: dict, event: CompletionEvent) -> dict:
 _POLL_BLIND_FIELDS = ("usage", "workers", "worker_progress", "by_provider", "by_model")
 
 
-def _hold_failed_verify(service: Service, existing: dict, new_slice: dict) -> None:
+def _hold_failed_verify(
+    service: Service, existing: dict[str, Any], new_slice: dict[str, Any]
+) -> None:
     """Keep this task's ``verify_failed*`` over a polled done-looking status (#716)."""
     # The same id in two TFactory projects is two tasks. A missing one names neither.
     projects = {(s.get("extra") or {}).get("project_id") for s in (existing, new_slice)}

@@ -206,13 +206,14 @@ written as `verify_failed*` keep that status, and the old model ignores `outcome
 ## Evidence
 
 - 1 red: `pytest tests/test_tfactory_outcome.py` on dev → 19 failed, 13 passed
-- 1: `pytest tests/test_tfactory_outcome.py` → 32 passed
+- 1: `pytest tests/test_tfactory_outcome.py` → 34 passed
 - 1: `pytest tests` in four parts → 2748 passed, 1 skipped, 4 failed (test_card_lifecycle_model.py: three wanted the card check rerun, done below; one fails here on dev too)
 - 1: `factory verify run model-cfactory-card-lifecycle` → holds
 - 2: docs/guides/planning-board.md
-- O1: `pytest tests/test_tfactory_outcome.py` → passed within the 32
-- O2: `pytest tests/test_tfactory_outcome.py` → passed within the 32
-- O3: `pytest tests/test_tfactory_outcome.py` → passed within the 32
+- 2: `python scripts/dump_api_contract.py --check` → up to date
+- O1: `pytest tests/test_tfactory_outcome.py` → passed within the 34
+- O2: `pytest tests/test_tfactory_outcome.py` → passed within the 34
+- O3: `pytest tests/test_tfactory_outcome.py` → passed within the 34
 
 ## Review triage
 
@@ -222,3 +223,7 @@ written as `verify_failed*` keep that status, and the old model ignores `outcome
 - agy-plan r1 F3 a listed failure row without phase wipes outcome and halt_reason => fixed (apps/backend/cfactory/store.py `_hold_failed_verify`; tests/test_tfactory_outcome.py::test_a_listed_failure_without_a_phase_keeps_the_reason)
 - agy-plan r1 F4 the outcome rewrite is not limited to TFactory events => fixed (apps/backend/cfactory/models.py; tests/test_tfactory_outcome.py::test_only_tfactory_outcome_rewrites_a_status)
 - agy-plan r1 F5 a re-delivered event with the same id does not block the card, against the plan's wording => fixed (plan/2026-12-25-716-tfactory-outcome.md Design)
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 the contract check has no evidence line => fixed (plan/2026-12-25-716-tfactory-outcome.md)
+- agy-diff r1 F2 an empty outcome blocks the card but drops the reason => fixed (apps/backend/cfactory/models.py, two new cases)
+- agy-diff r1 F3 verify_status is missing from __all__ => fixed (apps/backend/cfactory/status_taxonomy.py)

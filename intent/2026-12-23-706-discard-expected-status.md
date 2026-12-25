@@ -14,8 +14,8 @@ between the two calls is discarded, and the record of an accepted plan is
 rewritten. The guide says so (`docs/guides/planning-board.md`, "Stopping a
 plan"), and the code marks it as a `shortcut:`.
 
-Checked on `dev` (88de5da): the discard body is `{actor, reason}` only. Six new
-tests fail on this code.
+Checked on `dev` (88de5da): the discard body is `{actor, reason}` only. Six
+of the new tests of step 1 fail on this code.
 
 PFactory `dev` (44932260, PFactory#1271 as PR #1272) now takes an optional
 `expected_status` on discard. CFactory does not send it.

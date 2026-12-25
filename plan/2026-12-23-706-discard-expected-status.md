@@ -86,6 +86,8 @@ All decisions: Decided by the manager on the owner's pre-approval of 2026-12-23.
      a test asserts it. A plan run is still never marked.
    - Check: `pytest tests/test_card_stage_discard_status.py
      tests/test_card_stage_rerun.py tests/test_card_stage_no_id.py`, and
+     `python scripts/ratchet_lint.py --base origin/dev --package
+     apps/backend/cfactory --package scripts`, also with `--tool mypy`;
      `ruff check` and `ruff format --check --config ruff.toml
      apps/backend/cfactory scripts`.
 2. `docs/guides/planning-board.md`, "Stopping a plan": replace the sentences that

@@ -201,6 +201,15 @@ an ordinary time. After a revert, run `full` for any project that last reported
 
 ## Evidence
 
+- 1 red: `pytest tests/test_import_resume_jira_ado.py tests/test_import_resume.py` with dev's code → 10 failed, 34 passed
+- 1: `pytest tests/test_import_resume_jira_ado.py tests/test_import_resume.py tests/test_hub_provider_lists.py` → 47 passed
+- 1: `pytest` over the whole suite in four parts, in a copy → 2855 passed, 1 skipped, 2 failed (test_card_lifecycle_model and test_deploy_trigger_covers_baked_files, which fail in any copy)
+- 1: `ratchet, ruff and mypy` → no changed file regressed
+- 2: f2249d9
+- O1: `pytest tests/test_import_resume_jira_ado.py` → passed
+- O2: `pytest tests/test_import_resume_jira_ado.py` → passed
+- O3: `pytest tests/test_import_resume.py` → passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings

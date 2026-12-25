@@ -263,6 +263,18 @@ that last reported `truncated`.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_import_resume.py` on dev → 11 failed, 22 passed
+- 1: `pytest tests` in four parts → 2842 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, fails here on dev too)
+- 1: `python scripts/ratchet_lint.py --base origin/dev`, with and without `--tool mypy` → no changed file regressed
+- 2 red: `npx vitest run cards.test.tsx` on dev → 1 failed, 85 passed
+- 2: `npm test`, `npm run typecheck`, `npm run lint` and `npm run build` in apps/frontend-web → 391 passed, 0 errors
+- 3: docs/guides/github-card-sync.md
+- 3: docs/guides/planning-board.md
+- 3: docs/dev/environment-reference.md
+- O1: `pytest tests/test_import_resume.py` → passed within the 2842
+- O2: `pytest tests/test_import_resume.py` → passed within the 2842
+- O3: `npx vitest run cards.test.tsx` → passed within the 391
+
 ## Review triage
 
 - agy-plan r1: 6 findings

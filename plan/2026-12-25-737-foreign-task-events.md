@@ -337,8 +337,8 @@ Revert the merge commit. No data or schema changes.
 
 ## Evidence
 
-- 1 red: `pytest tests/test_card_foreign_task.py` with dev's code → 23 failed, 5 passed
-- 1: `pytest tests` in four parts → 2884 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails on this computer without the change too)
+- 1 red: `pytest tests/test_card_foreign_task.py` with dev's code → 26 failed, 5 passed
+- 1: `pytest tests` in four parts → 2887 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails on this computer without the change too)
 - 1: `python scripts/ratchet_lint.py --base origin/dev` with ruff and with mypy → passed
 - 2: `pytest tests/test_card_stage_rerun.py` → passed, as part of the run above
 - 3: eaad8cd

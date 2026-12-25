@@ -47,8 +47,8 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
   way (trim, one criterion per line), so untouched text is not rewritten.
 - `repository_id` is compared with the repository id seen at open, not with the
   live card. The rule that a tracked card never sends it stays.
-- No difference: close the form and send nothing. An empty PATCH is not a no-op
-  on the server: it can sync the issue or run intake.
+- No difference: close the form and send nothing. The server refuses an empty
+  PATCH with 422, and a full one can sync the issue or run intake.
 - If the person and something else changed the same field, the person's save
   wins. Create is unchanged.
 
@@ -93,7 +93,7 @@ edit on a `ready` card still runs intake.
      before the "refreshes pending issue states" test; in "shows a
      tracked target as text and omits the target from PATCH", change the tier
      before submit, because an unchanged form now sends nothing.
-   -> verify by `cd apps/frontend-web && npm ci && npx vitest run && npx tsc --noEmit && npx eslint . --max-warnings 239`
+   -> verify by `cd apps/frontend-web && npm ci && npx vitest run && npx tsc --noEmit && npx eslint . --max-warnings 239 && npm run build`
    Deps: none
    Traps: #725 merges first and also edits `BacklogView.tsx` and
    `projectMounted.test.tsx` in other places; rebase on it. The worktree has no
@@ -131,3 +131,7 @@ back an older status until it is reloaded. Say so in the PR description.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 2 findings
+- agy-plan r1 F1 an empty PATCH is refused with 422, not run => fixed (plan/2026-12-25-730-card-form-changed-fields.md)
+- agy-plan r1 F2 the verify command leaves out the build => fixed (plan/2026-12-25-730-card-form-changed-fields.md)

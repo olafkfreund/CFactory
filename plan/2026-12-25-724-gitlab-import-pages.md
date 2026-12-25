@@ -183,6 +183,16 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_gitlab_import.py` on dev → 10 failed
+- 1: `pytest tests/test_gitlab_import.py` → 10 passed
+- 1: `pytest tests` in four parts → 2664 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, which fails on dev here too)
+- 1: `ratchet_lint.py --base origin/dev` for ruff and mypy → no changed file regressed
+- 2: docs/guides/github-card-sync.md
+- O1: `pytest tests/test_gitlab_import.py` → 10 passed
+- O2: `pytest tests/test_gitlab_import.py` → 10 passed
+- O3: `pytest tests/test_gitlab_import.py` → 10 passed
+- O4: `pytest tests/test_gitlab_import.py` → 10 passed
+
 ## Review triage
 
 - agy-plan r1: 4 findings

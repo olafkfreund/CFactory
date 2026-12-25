@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import pytest
+from cfactory import card_intake
 from test_card_poll_settle import (  # noqa: F401 — fixtures
     TF_PROJECT,
     _running,
@@ -320,3 +321,9 @@ def test_another_tasks_heartbeat_does_not_block_a_moved_card_again(client, cards
     _event(client, "aifactory", "running", **BEAT)
 
     assert _state(cards, key, "code") == ("failed", "backlog")
+
+
+@pytest.mark.parametrize("sent", [{"pressed": True}, {"claimed_at": "2026-12-25T00:00:00Z"}])
+def test_a_report_after_a_press_or_a_claim_can_be_the_cards(sent):
+    assert card_intake._still_waits({"status": "queued"})
+    assert not card_intake._still_waits({"status": "queued", **sent})

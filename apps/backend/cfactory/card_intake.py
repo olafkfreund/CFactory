@@ -2002,7 +2002,7 @@ def _other_task(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     )
 
 
-def _never_sent(entry: dict[str, Any]) -> bool:
+def _still_waits(entry: dict[str, Any]) -> bool:
     """A queued stage nothing has sent (#737): no report about it is the card's.
 
     A press or a claim may have reached the factory: that report can be ours.
@@ -2018,7 +2018,7 @@ def _not_this_cards(item: WorkItem, runs: dict[str, Any], event: CompletionEvent
         return False
     entry = _entry(runs, stage.value)
     if entry.get("status") == QUEUED:
-        return _never_sent(entry)
+        return _still_waits(entry)
     if entry.get("status") not in (DONE, FAILED):
         return False
     # The event names the task: a heartbeat leaves the slice's ids standing.
@@ -2492,7 +2492,9 @@ def apply_status(  # noqa: PLR0913
             entry = _entry(runs, stage.value)
             # #715: a finished plan is not moved by a session it never sent either.
             # #737: and a stage still waiting to be sent has no result of its own.
-            ended = _foreign_to_finished(item, entry) if stage is Stage.PLAN else _never_sent(entry)
+            ended = (
+                _foreign_to_finished(item, entry) if stage is Stage.PLAN else _still_waits(entry)
+            )
             if ended or (entry.get("status") == DISPATCHED and _stale(item, stage, entry)):
                 # #700: an earlier run's result must not block or finish the card.
                 seen = _with_status(seen, stage, None if ended else "running")

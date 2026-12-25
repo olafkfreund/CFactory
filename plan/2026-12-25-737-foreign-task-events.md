@@ -332,7 +332,7 @@ Revert the merge commit. No data or schema changes.
 ## Deviations
 
 - `status_for` also leaves out the result of a stage the card has not sent yet
-  (`_never_sent`). Without it a foreign failure stayed in the shared record and the build's
+  (`_still_waits`). Without it a foreign failure stayed in the shared record and the build's
   next report blocked the card.
 
 ## Evidence

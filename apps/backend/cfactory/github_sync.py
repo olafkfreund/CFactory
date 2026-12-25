@@ -450,15 +450,17 @@ def _mirror(card: Card, ref: IssueRef, issue: IssueData) -> dict[str, Any]:
     if card.issue_intent[0] is None:
         changes["github_sync_error"] = None
 
-    if issue.title:
-        changes["title"] = issue.title  # Provider wins: the issue's title is the title.
+    # A GitLab issue that is now confidential: its text stays off the board (#724).
+    if not issue.raw_data.get("confidential"):
+        if issue.title:
+            changes["title"] = issue.title  # Provider wins: the issue's title is the title.
 
-    # Provider wins: the issue's body is the card's description (RFC-0020 §3.6
-    # classifies it mirrored, exactly like the title, so no field has two owners).
-    changes["description"] = issue_description(issue.body)
+        # Provider wins: the issue's body is the card's description (RFC-0020 §3.6
+        # classifies it mirrored, exactly like the title, so no field has two owners).
+        changes["description"] = issue_description(issue.body)
 
-    # Provider wins: labels are the issue's.
-    changes["labels"] = [name for name in issue.labels if isinstance(name, str)]
+        # Provider wins: labels are the issue's.
+        changes["labels"] = [name for name in issue.labels if isinstance(name, str)]
 
     if issue.state:
         changes["issue_state"] = issue.state

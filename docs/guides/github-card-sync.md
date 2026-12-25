@@ -239,6 +239,25 @@ any other card write.
 It goes through the same provider protocol as the sync, so it works on GitHub,
 GitLab and Azure DevOps alike.
 
+On GitLab every issue type the project's issues list returns is imported
+(issues, incidents, tasks) and merge requests never are. **Confidential issues
+are not imported**, and internal notes are never copied to a card: every member
+of the tenant who can see the board would read them. When an issue becomes
+confidential after its import, its card gets no new title, description, labels
+or comments, and the poll stops following whether it is open or closed (a card
+sync still does). Saving the card's description is refused if the issue body no
+longer matches it. What was copied before stays; delete the card if that
+matters.
+
+GitHub and GitLab issues are read in pages of 100, up to `CFACTORY_IMPORT_MAX`,
+and `truncated` is `true` when that limit cut the run. A later run reads only
+changes, so to get the rest, raise the limit and then run
+`POST /api/cards/import?full=true` (or `cfactory_import_cards` with `full`).
+
+On GitLab each imported card costs one comment request on every poll, plus one
+list request per 100 confidential issues for each repository. Set
+`CFACTORY_IMPORT_COMMENTS=false` if that is too many for your instance.
+
 ### What you get
 
 | Issue | Card | Owner |

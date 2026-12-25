@@ -1717,8 +1717,22 @@ components:
         service: { type: string, enum: [pfactory, aifactory, tfactory] }
         task_id: { type: string }
         project_id: { type: string, nullable: true }
-        status: { type: string }
+        status:
+          type: string
+          description: >-
+            As sent, except a finished status whose outcome is not "success" (#716):
+            verify_failed, verify_failed_empty or verify_failed_attention.
         phase: { type: string, nullable: true }
+        outcome:
+          type: string
+          nullable: true
+          description: >-
+            TFactory's verdict: success, failure, empty or human_review. Absent
+            changes nothing; any other value is not success.
+        halt_reason:
+          type: string
+          nullable: true
+          description: Why the run did not succeed, as sent by the producer. Cut to 500 characters.
         updated_at: { type: string, format: date-time }
         usage:
           allOf: [{ $ref: "#/components/schemas/TokenUsage" }]

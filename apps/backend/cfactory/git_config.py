@@ -431,6 +431,17 @@ def registry_connection_identity(provider: str, base_url: str) -> tuple[str, str
     return authority, parsed.path.rstrip("/").removesuffix(suffix).strip("/")
 
 
+def owns_project(target: GitTarget, project: str) -> bool:
+    """Whether ``project``, as an ``issue_ref`` names it, is one of ``target``'s.
+
+    A target is the tenant default when nothing else matched, and that one must not
+    be taken for the issue's repository (#725). True when the target names none.
+    """
+    side = target.work_item_side
+    owned = {p.casefold() for p in (target.project, side.project, side.import_project) if p}
+    return not owned or project.strip().casefold() in owned
+
+
 def parse_repo_ref(ref: str | None) -> tuple[str, str] | None:
     """``(provider, project)`` for a repo reference, or ``None`` if there is none.
 

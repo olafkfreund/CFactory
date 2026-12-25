@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from cfactory.models import Service
-from cfactory.status_taxonomy import is_terminal
+from cfactory.status_taxonomy import is_terminal, verify_status
 
 from .base import AdapterError, AdapterItem, BaseHTTPAdapter, created_at_of, first
 
@@ -133,6 +133,9 @@ class TFactoryAdapter(BaseHTTPAdapter):
         project_id = first(row, "project_id", "projectId")
         project_id = project_id if isinstance(project_id, str) and project_id else None
         status = first(row, "status")
+        # #716: the list carries TFactory's coarse outcome, but no halt_reason.
+        if status:
+            status = verify_status(status, row.get("outcome"))
         return AdapterItem(
             result=status if status and is_terminal(status) else None,
             result_at=first(row, "updated_at"),

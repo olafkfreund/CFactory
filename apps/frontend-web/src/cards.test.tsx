@@ -21,6 +21,7 @@ import {
   byPriority,
   importNotice,
   issueUrl,
+  issueRepositoryUnregistered,
   issueUrlResolver,
   matchesQuery,
   peek,
@@ -292,7 +293,7 @@ describe("card components", () => {
       updated_at: "2026-07-26T10:00:00Z",
     };
     const html = renderToStaticMarkup(
-      <CardBody card={doneCard} busy={false} compact onMutate={noop} onStage={noop} />,
+      <CardBody card={doneCard} busy={false} compact onMutate={noop} onStage={async () => {}} />,
     );
     expect(html).toContain("FCT-42");
     expect(html).toContain("Ship the planning board");
@@ -307,7 +308,7 @@ describe("card components", () => {
 
     // Full card (or Backlog done card without compact) keeps priority arrows and stage buttons.
     const fullDone = renderToStaticMarkup(
-      <CardBody card={doneCard} busy={false} onMutate={noop} onStage={noop} />,
+      <CardBody card={doneCard} busy={false} onMutate={noop} onStage={async () => {}} />,
     );
     expect(fullDone).toContain("Raise priority of FCT-42");
     expect(fullDone).toContain("Plan FCT-42");
@@ -445,7 +446,7 @@ describe("stage action buttons", () => {
     const bare = renderToStaticMarkup(<CardBody card={CARD} busy={false} onMutate={noop} />);
     expect(bare).not.toContain("Plan FCT-42");
     const staged = renderToStaticMarkup(
-      <CardBody card={CARD} busy={false} onMutate={noop} onStage={noop} />,
+      <CardBody card={CARD} busy={false} onMutate={noop} onStage={async () => {}} />,
     );
     for (const label of ["Plan FCT-42", "Code FCT-42", "Test FCT-42", "Run all FCT-42"]) {
       expect(staged).toContain(label);
@@ -454,7 +455,7 @@ describe("stage action buttons", () => {
 
   it("disables a blocked action and puts the reason on it", () => {
     const html = renderToStaticMarkup(
-      <CardBody card={CARD} busy={false} onMutate={noop} onStage={noop} />,
+      <CardBody card={CARD} busy={false} onMutate={noop} onStage={async () => {}} />,
     );
     // No build yet, so Test must be unpressable with the reason visible.
     expect(html).toMatch(/nothing built to verify yet[^>]*disabled|disabled[^>]*nothing built/);
@@ -462,7 +463,7 @@ describe("stage action buttons", () => {
 
   it("shows each stage's dispatch record so the state is readable", () => {
     const html = renderToStaticMarkup(
-      <CardBody card={BUILT} busy={false} onMutate={noop} onStage={noop} />,
+      <CardBody card={BUILT} busy={false} onMutate={noop} onStage={async () => {}} />,
     );
     expect(html).toContain("code · done");
   });
@@ -952,5 +953,51 @@ describe("card comments", () => {
     );
     expect(html).not.toContain("card-pl__comments");
     expect(html).not.toContain("comment");
+  });
+});
+
+describe("issueRepositoryUnregistered (#725)", () => {
+  const of = (issue_ref: string, repository_id: number | null) =>
+    issueRepositoryUnregistered(CONNECTIONS, { ...CARD, issue_ref, repository_id });
+
+  it("flags an issue outside the repository the card resolves to", () => {
+    expect(of("acme/website#12", null)).toBe(true); // falls back to the default
+    expect(of("acme/website#12", 11)).toBe(true); // bound to it by an old import
+  });
+
+  it("accepts the card's own repository, in any letter case", () => {
+    expect(of("Acme/Widgets#7", 11)).toBe(false);
+    expect(of("grp/sub/proj#3", null)).toBe(false);
+    expect(of(" acme/widgets #7", 11)).toBe(false); // spaces, as the backend reads it
+  });
+
+  it("binds an intake project two repositories share to neither", () => {
+    const repo = (id: number, intake_project: string | null) => ({
+      id,
+      connection_id: 1,
+      tenant_id: "acme",
+      project: `acme/r${String(id)}`,
+      intake_project,
+    });
+    const flagged = (default_repository_id: number) =>
+      issueRepositoryUnregistered(
+        GitConnectionsSchema.parse({
+          connections: [
+            {
+              id: 1,
+              tenant_id: "acme",
+              provider: "github",
+              base_url: "https://api.github.com",
+              label: "Work GitHub",
+              status: "verified",
+              repositories: [repo(31, "acme/tracker"), repo(32, "acme/tracker"), repo(33, null)],
+            },
+          ],
+          default_repository_id,
+        }),
+        { ...CARD, issue_ref: "acme/tracker#4", repository_id: null },
+      );
+    expect(flagged(33)).toBe(true);
+    expect(flagged(32)).toBe(false);
   });
 });

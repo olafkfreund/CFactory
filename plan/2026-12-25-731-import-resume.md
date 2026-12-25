@@ -264,3 +264,11 @@ that last reported `truncated`.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 6 findings
+- agy-plan r1 F1 [blocker] a second filling exact pages raises a false repeated-page error => fixed (apps/backend/cfactory/git_providers.py: the check runs only for a counted page, page > 1; tests/test_import_resume.py::test_a_shared_second_of_exactly_full_pages_is_not_a_repeated_page)
+- agy-plan r1 F2 [blocker] GitLab millisecond times not normalised to whole seconds => fixed (plan/2026-12-25-731-import-resume.md Design says so; the tried code truncates through _stamp; guard test tests/test_import_resume.py::test_times_with_milliseconds_are_compared_by_the_second)
+- agy-plan r1 F3 closed issues use up the run limit and comment backfill places => fixed (plan/2026-12-25-731-import-resume.md 'Decision to see before approving'; docs/guides/github-card-sync.md)
+- agy-plan r1 F4 step 1 touches the confidential-list helper but is graded standard => fixed (plan/2026-12-25-731-import-resume.md tiers: states why; the confidential list sends the same requests as #724, with no order, no repeat check and the same page cap, and the new skip keeps all of it because it has no updated_after)
+- agy-plan r1 F5 no O2 test fails on the old code => fixed (plan/2026-12-25-731-import-resume.md: O2 is worded as a guard on the new read order, and Done when says these tests pass on the old code and fail on 'sort only')
+- agy-plan r1 F6 dependencies: [] contradicts #724 and #725 merging first => fixed (plan/2026-12-25-731-import-resume.md frontmatter lists both)

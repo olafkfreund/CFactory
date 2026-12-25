@@ -85,6 +85,7 @@ __all__ = [
     "is_running",
     "is_stuck",
     "is_terminal",
+    "verify_status",
 ]
 
 
@@ -107,3 +108,22 @@ def is_dead_stage(status: str | None) -> bool:
     if not status:
         return False
     return "stalled" in {t for t in _SPLIT_RE.split(status.strip().lower()) if t}
+
+
+# #716: what a finished TFactory verify reads as when its outcome is not success.
+# Each holds a failed token and no done or review token, so every consumer of the
+# taxonomy (this module and taskState.ts) shows it as failed.
+_UNSUCCESSFUL = {"empty": "verify_failed_empty", "human_review": "verify_failed_attention"}
+
+
+def verify_status(status: str, outcome: object) -> str:
+    """``status``, or a ``verify_failed*`` one when ``outcome`` says it did not pass.
+
+    No ``outcome`` (an older producer) changes nothing; an unknown one is not success.
+    Only a status that would not already read as failed or stuck is replaced:
+    a finished one (``triaged``, ``triaged_empty``) and ``generated_empty``.
+    """
+    finished = (is_done(status) and not is_failure_or_stuck(status)) or status == "generated_empty"
+    if outcome is None or outcome == "success" or not finished:
+        return status
+    return _UNSUCCESSFUL.get(str(outcome), "verify_failed")

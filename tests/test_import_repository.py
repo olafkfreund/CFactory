@@ -1,6 +1,7 @@
 """A one-off import never binds cards to another repository (#725)."""
 
 from cfactory.card_intake import dispatch_card, dispatch_stage, start_sequence
+from cfactory.card_scope import effective_repository_id
 from cfactory.cards import (
     CardCreate,
     CardStore,
@@ -177,3 +178,18 @@ def test_a_work_item_project_still_belongs_to_its_repository(tmp_path):
     card = store.create(CardCreate(title="t", repository_id=repo.id))
     card = store.update(card.card_key, {"issue_ref": "acme/board#1"})
     assert _not_refused(store, settings, card)
+
+
+def test_an_unpinned_card_is_attributed_like_dispatch_resolves_it(tmp_path):
+    """Letter case and an intake project count for the grants check too."""
+    store, _, connection, _ = _setup(tmp_path)
+    repo = store.create_repository(
+        connection.id,
+        GitRepositoryCreate(
+            project="acme/app", intake_project="acme/tracker", aifactory_project_id="app"
+        ),
+    )
+    for ref in ("Acme/App#7", "acme/tracker#7"):
+        card = store.create(CardCreate(title="c", issue_ref=ref))
+        unpinned = card.model_copy(update={"repository_id": None})
+        assert effective_repository_id(store, unpinned) == repo.id

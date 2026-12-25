@@ -203,15 +203,15 @@ Do not run their stages then, or delete them first.
 
 ## Evidence
 
-- 1 red: `pytest tests/test_import_repository.py` on dev → 7 failed, 4 passed
-- 1: `pytest tests/test_import_repository.py` → 11 passed
+- 1 red: `pytest tests/test_import_repository.py` on dev → 8 failed, 4 passed
+- 1: `pytest tests/test_import_repository.py` → 12 passed
 - 1: `pytest tests` in four parts → 2757 passed, 1 skipped, 1 failed (test_run_refuses_cfactory_from_outside_the_snapshot, fails here on dev too)
 - 2 red: `npx vitest run src/cards.test.tsx src/projectMounted.test.tsx` on dev → 5 failed, 136 passed
 - 2: `npx vitest run`, `npx tsc --noEmit`, `npm run lint` and `npm run build` in apps/frontend-web → 389 passed, 0 errors
 - 3: docs/guides/github-card-sync.md
 - 4: `factory verify run model-cfactory-card-lifecycle` → holds
-- O1: `pytest tests/test_import_repository.py` → 11 passed
-- O2: `pytest tests/test_import_repository.py` → 11 passed
+- O1: `pytest tests/test_import_repository.py` → 12 passed
+- O2: `pytest tests/test_import_repository.py` → 12 passed
 - O3: `npx vitest run src/cards.test.tsx src/projectMounted.test.tsx` → passed within the 389
 
 ## Review triage
@@ -221,3 +221,6 @@ Do not run their stages then, or delete them first.
 - agy-plan r1 F2 step 2 tiered light but is standard => fixed (plan/2026-12-25-725-import-repository.md, tiers 2)
 - agy-plan r1 F3 editor warning contradicts itself on an unbound card => fixed (apps/frontend-web/src/BacklogView.tsx says 'No registered repository for this issue' when repository_id is null; both cases in projectMounted.test.tsx; plan Design)
 - agy-plan r1 F4 refusal does not strip the issue path as resolve_repository does => fixed (apps/backend/cfactory/git_config.py owns_project strips; the frontend mirror in cards.ts trims; test_spaces_around_the_issue_path_do_not_refuse_the_card and a line in cards.test.tsx; plan Design)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 effective_repository_id has no test for letter case or the intake project => fixed (tests/test_import_repository.py::test_an_unpinned_card_is_attributed_like_dispatch_resolves_it)
+- agy-diff r1 F2 the page and the server differ for an issue reference that ends in "#" => rejected: import and sync never write such a reference, and the server decides

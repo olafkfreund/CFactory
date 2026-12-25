@@ -659,8 +659,9 @@ def test_a_stalled_claim_sends_nothing(client, cards, upstream, monkeypatch):
     real = card_intake._claim
     stalled = datetime.now(UTC) - timedelta(seconds=card_intake._STOP_RELAY_SEND_WINDOW_S + 1)
 
-    def slow(store, card, stage, *, advancing):
-        assert not isinstance(real(store, card, stage, advancing=advancing), dict)
+    def slow(*args, **kwargs):
+        store = args[0]
+        assert not isinstance(real(*args, **kwargs), dict)
         return _edit(store, key, "code", claimed_at=stalled.isoformat())
 
     monkeypatch.setattr(card_intake, "_claim", slow)

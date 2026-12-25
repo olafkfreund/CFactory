@@ -72,7 +72,7 @@ settled by the socket.
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 The unbound socket reaches `default` only | `T`: `test_no_org_binding_settles_the_default_card_only`, `test_no_org_binding_leaves_another_tenants_card_and_work_item`; `test_unbound_upstream_push` | pre-merge |
+| O1 The unbound socket reaches `default` only | `T`: `test_no_org_binding_settles_the_default_card_only`, `test_no_org_binding_leaves_another_tenants_card_and_work_item`; `test_unbound_upstream_push`, `test_unbound_push_reaches_the_default_tenant` | pre-merge |
 | O2 A bound socket reaches its tenant | `T`: `test_an_org_bound_socket_still_reaches_its_tenant` | pre-merge |
 | O3 Another tenant's key is dropped, not raised | `T`: the same test, second half | pre-merge |
 | O4 Multi-tenancy off is unchanged | `T`: `test_multi_tenant_off_is_unscoped`, `test_multi_tenant_off_still_raises_an_integrity_error` | pre-merge |
@@ -106,8 +106,8 @@ The whole of `tests/` passes, except
      uses a `default` card.
    - `tests/test_card_tenant_writes.py`, `socket` fixture: docstring only.
      `_configured` patches `config.get_settings`, so these tests run with
-     multi-tenancy read as off. They test the unscoped card logic the progress
-     poll still uses; say so.
+     multi-tenancy read as off. They test `apply_status`
+     with an unscoped store, not a real socket; say so.
 2. `docs/guides/multi-tenant.md`, "Cards and events with no tenant": the unbound
    socket is `default`'s, what is dropped, how to bind a tenant, which key the
    primary must be, and the `retenant_work_items.py` step. The root

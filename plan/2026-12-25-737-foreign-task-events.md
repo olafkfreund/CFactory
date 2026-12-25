@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 737
 tiers:
   1: "standard - local new logic in the card status write-back, with regression tests"

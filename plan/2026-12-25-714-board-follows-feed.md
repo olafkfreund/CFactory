@@ -146,7 +146,6 @@ Revert the commit. No data, API or setting changes.
 ## Evidence
 
 - 1 red: `npx vitest run src/projectMounted.test.tsx -t "live feed"` with the new tests on dev's code → 11 failed, 43 skipped
- 10 failed | 1 passed | 43 skipped (54)
 - 1: `npm test` in `apps/frontend-web` → 384 passed
 - 1: `npm run typecheck`, `lint`, `format:check`, `build` → pass, 237 lint warnings (ceiling 239)
 - 1: not counting a stage start as busy → "keeps a feed update that lands while a stage is being started" fails

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 714
 tiers:
   1: "standard - new refetch trigger in the browser, with regression tests"

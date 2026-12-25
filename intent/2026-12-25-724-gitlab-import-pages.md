@@ -16,12 +16,13 @@ Fixing the import also widens what reaches the board. Every tenant member who
 can see the board reads its cards and their comments. GitLab keeps some content
 to fewer people: confidential issues, and internal notes.
 
-## Outcome
+## Proposed outcome
 
-- One card for each GitLab issue, incident and task, with no duplicates.
-- Every page is read up to `CFACTORY_IMPORT_MAX`, and a cut is reported.
-- No confidential issue and no internal note is copied to the board, including
-  after an issue becomes confidential later.
+- **O1.** One card for each GitLab issue, incident and task, with no duplicates.
+- **O2.** Every page is read up to `CFACTORY_IMPORT_MAX`, and a cut is reported.
+- **O3.** No confidential issue is copied to the board, including new text,
+  labels and comments after an issue becomes confidential later.
+- **O4.** No internal note is copied to the board.
 
 ## Affected
 

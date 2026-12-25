@@ -151,6 +151,11 @@ Backlog and Planning board share their data hook and optimistic-mutation path
 the same write as the same change made in the other. Both write straight through
 to the card API — there is no local-only board state to lose.
 
+Saving the Backlog edit form sends only the fields you changed since you opened
+it, so a status (or other field) that moved in the meantime is kept. If you and
+something else changed the same field, your save wins. Saving an unchanged form
+sends nothing.
+
 ---
 
 ## The REST surface

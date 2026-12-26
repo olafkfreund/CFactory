@@ -95,3 +95,5 @@ None yet.
 - agy-plan r1 F2 git_providers.py does not use the client => fixed (plan/2026-12-25-4068-hub-gh-timeout-and-comment.md)
 - agy-plan r1 F3 the check command leaves out PYTHONPATH => rejected: the test puts apps/backend on the path itself
 - agy-plan r1 F4 the new comment method is not named => fixed (plan/2026-12-25-4068-hub-gh-timeout-and-comment.md)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 the test compares the decoded address => fixed (tests/test_hub_client_copy.py)

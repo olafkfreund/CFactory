@@ -115,9 +115,24 @@ Revert the merge and release again. Nothing stored changes, so the previous imag
 
 ## Deviations
 
-None yet.
+- Steps 1 to 3 are one commit: the tests read through the MCP tools, so steps 1 and 2 are proven together.
+- Decision 3 is stricter: a row that names the card's run in a contradicting TFactory project, and a card whose only recorded
+  run is an earlier one, are also composed instead of taking today's path.
 
 ## Evidence
+
+- 1: f0e7637
+- 1 red: `pytest tests/test_card_current_attempt.py on the code before the change` → 25 failed, 1 passed (the unchanged answer)
+- 1: `the same tests with each of 12 safeguards removed in turn` → at least one test fails each time
+- 2: f0e7637
+- 2 red: `pytest tests/test_card_current_attempt.py -k "totals or anomalies" on the code before the change` → 2 failed
+- 2: `the full backend suite in 40 parts` → all pass, except tests/test_card_lifecycle_model.py, which needs factory_cli and runs in CI
+- 2: `one read and one repository total on a copy of production (54 cards)` → 0.3 to 3.2 ms and 1.6 to 31 ms
+- 3: docs/guides/planning-board.md
+- O1: `FCT-171 and FCT-173 read from a copy of production, before and after` → nothing shown; then the current run and both attempts
+- O2: tests/test_card_current_attempt.py
+- O3: tests/test_card_current_attempt.py
+- O4: tests/test_card_current_attempt.py
 
 ## Review triage
 

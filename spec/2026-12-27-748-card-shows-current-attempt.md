@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 748
 intent: intent/2026-12-27-748-card-shows-current-attempt.md
 ---

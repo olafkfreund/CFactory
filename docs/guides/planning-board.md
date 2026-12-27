@@ -1458,6 +1458,13 @@ repository: pass `repository_id` and `card_key` to `cfactory_get_workitem` or
 matched to the card. Calls without these arguments are unscoped, and the REST
 routes are not scoped.
 
+A card's reads follow the runs the card itself recorded, not only its
+`correlation_key` (#748). So a stage that was stopped and sent again shows the new
+run, a card that was planned and then built shows both, and the stopped run is
+still listed under `attempts`. Until the new run reports, its stage is empty. Token
+use and worker details appear only when a report names that run. A run that a card
+in another repository or tenant also recorded is shown to neither.
+
 **Known limit** (owner decision 2026-12-22 on CFactory#583): a card's scoped
 read can include events no card claims when all cards on the key share one
 repository. The item is then returned unchanged (`filtered: false`), including,

@@ -12,9 +12,10 @@ Must not import ``card_intake`` or ``mcp``: both import this module.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from pydantic import BaseModel
 
@@ -22,7 +23,7 @@ from .cards import Card, CardStore, _issue_project
 from .config import DEFAULT_TENANT
 from .git_connections import GitResourceNotFoundError
 from .models import CompletionEvent, Service, ServiceState, WorkItem
-from .status_taxonomy import is_review
+from .status_taxonomy import is_dead_stage, is_review, is_terminal
 from .store import (
     _ANNOTATION_FIELDS,
     WorkItemStore,
@@ -316,3 +317,361 @@ def attempts(item: WorkItem) -> dict[str, list[AttemptDetail]]:
         if state.task_id and state.task_id not in groups:
             result[stage].append(_attempt(state.task_id, [], state))
     return result
+
+
+# ── a card's own runs, wherever their results are stored (#748) ───────────────
+
+
+class _Task(NamedTuple):
+    """An upstream task as a stored slice or event names it."""
+
+    service: Service
+    task_id: str
+    project: str | None  # TFactory only: its ids repeat across projects (#672)
+
+
+@dataclass(frozen=True, eq=False)
+class _Run:
+    """One recorded dispatch of a card's stage."""
+
+    card: Card
+    service: Service
+    ids: frozenset[str]
+    by_ref: str | None  # the only thing an attempt older than #673 recorded
+    project: str | None
+    since: datetime | None  # a re-run keeps its task id: only later reports are its own
+    past: bool  # from ``history``
+
+
+def _sent_at(attempt: dict[str, Any]) -> datetime:
+    try:
+        return datetime.fromisoformat(str(attempt.get("dispatched_at")))
+    except ValueError:
+        return datetime.max.replace(tzinfo=UTC)  # unknown: no report can be shown to be later
+
+
+def _runs(card: Card) -> list[_Run]:
+    """The runs a card recorded, newest first per stage. A send with no answer yet is none."""
+    found = []
+    for stage, service in _STAGE_SERVICE.items():
+        entry = (card.stage_runs or {}).get(stage)
+        if not isinstance(entry, dict):
+            continue
+        history = entry.get("history")
+        for past, attempt in enumerate([entry, *(history if isinstance(history, list) else [])]):
+            if not isinstance(attempt, dict) or attempt.get("service") != service.value:
+                continue
+            own = {str(v) for k in ("upstream_id", "listed_id") if (v := attempt.get(k))}
+            ref = str(attempt.get("ref") or "")
+            if own or ref or attempt.get("dispatched_at"):
+                project = attempt.get("upstream_project") if service is Service.TFACTORY else None
+                found.append(
+                    _Run(
+                        card=card,
+                        service=service,
+                        ids=frozenset(own | ({ref} if ref else set())),
+                        by_ref=ref if ref and not own else None,
+                        project=project or None,
+                        since=_sent_at(attempt) if attempt.get("reran") else None,
+                        past=past > 0,
+                    )
+                )
+    return found
+
+
+class _RunIndex:
+    """Which of some runs a stored task is."""
+
+    def __init__(self, runs: Iterable[_Run]) -> None:
+        self._runs: dict[tuple[Service, str], list[_Run]] = {}
+        for run in runs:
+            for name in run.ids:
+                self._runs.setdefault((run.service, name), []).append(run)
+
+    def _named(self, *names: str, service: Service) -> list[_Run]:
+        return [run for name in names for run in self._runs.get((service, name), [])]
+
+    def by_id(self, task: _Task) -> list[_Run]:
+        return self._named(task.task_id, f"af-{task.task_id}", service=task.service)
+
+    def by_key(self, key: str, task: _Task) -> list[_Run]:
+        """Attempts that recorded no id, only the key this row has."""
+        return [run for run in self._named(key, service=task.service) if run.by_ref == key]
+
+
+def _event_task(row: WorkItem, event: CompletionEvent) -> _Task:
+    project = None
+    if event.service is Service.TFACTORY:
+        state = row.tfactory
+        known = state.extra.get("project_id") if state.task_id == event.task_id else None
+        project = event.project_id or known or None
+    return _Task(event.service, event.task_id, project)
+
+
+def _slice_task(row: WorkItem, service: Service) -> _Task | None:
+    state: ServiceState = getattr(row, service.value)
+    if not state.task_id:
+        return None
+    project = state.extra.get("project_id") if service is Service.TFACTORY else None
+    return _Task(service, state.task_id, project or None)
+
+
+def _tasks(row: WorkItem) -> set[_Task]:
+    slices = {task for service in Service if (task := _slice_task(row, service))}
+    return slices | {_event_task(row, event) for event in row.timeline if event.task_id}
+
+
+@dataclass(eq=False)
+class _Report:
+    """What one stored row says about one run."""
+
+    row: WorkItem
+    run: _Run
+    events: list[CompletionEvent]
+    state: ServiceState | None = None  # the stored slice, when it names the run
+
+    @property
+    def newest(self) -> CompletionEvent | None:
+        scalar = [event for event in self.events if _is_scalar(event)]
+        return max(reversed(scalar), key=_event_time) if scalar else None
+
+    @property
+    def scalars(self) -> dict[str, str | None]:
+        """A poll knows only these; the rest of a slice may be an earlier task's."""
+        source = self.state or self.newest
+        fields = ("task_id", "status", "phase")
+        return {name: getattr(source, name, None) for name in fields}
+
+    @property
+    def rank(self) -> tuple[bool, float, float]:
+        """Finished before unfinished, then the newest event. The row's own time comes
+        last: a heartbeat of another stage changes it."""
+        status, newest, written = self.scalars["status"], self.newest, self.row.updated_at
+        return (
+            is_terminal(status) or is_dead_stage(status),
+            _event_time(newest).timestamp() if newest else 0.0,
+            written.timestamp() if written else 0.0,
+        )
+
+
+class _Ownership:
+    """Which stored results belong to some cards of one repository."""
+
+    def __init__(self, cards: CardStore, mine: Sequence[Card], repo_id: int | None) -> None:
+        self._cards, self._repo_id = cards, repo_id
+        self._tenants = {card.tenant_id for card in mine}
+        own = {card_id(card) for card in mine}
+        self.runs = [run for card in mine for run in _runs(card)]
+        self._mine = _RunIndex(self.runs)
+        # Every tenant's cards, deleted ones too: read only to refuse, never to show.
+        self._others = _RunIndex(
+            run
+            for card, _ in cards.stage_run_cards()
+            if card_id(card) not in own
+            for run in _runs(card)
+        )
+        self._elsewhere: dict[tuple[str, str], bool] = {}
+
+    def _is_elsewhere(self, card: Card) -> bool:
+        """In another tenant, or in another or unverifiable repository."""
+        key = card_id(card)
+        if key not in self._elsewhere:
+            repo_id = effective_repository_id(self._cards, card)
+            self._elsewhere[key] = (
+                card.tenant_id not in self._tenants or repo_id is None or repo_id != self._repo_id
+            )
+        return self._elsewhere[key]
+
+    def foreign(self, row: WorkItem, task: _Task) -> bool:
+        """Whether a card elsewhere recorded this task too: then it is nobody's."""
+        claims = [
+            run
+            for run in self._others.by_id(task)
+            if run.project is None or task.project is None or run.project == task.project
+        ]
+        if not self._mine.by_id(task):
+            claims += self._others.by_key(row.correlation_key, task)
+        return any(self._is_elsewhere(run.card) for run in claims)
+
+    def _owners(self, row: WorkItem, task: _Task) -> list[_Run]:
+        named = [*self._mine.by_id(task), *self._mine.by_key(row.correlation_key, task)]
+        # A blank project can mean that two projects hold the id (adapters/tfactory.py).
+        runs = [run for run in dict.fromkeys(named) if run.project in (None, task.project)]
+        return [] if runs and self.foreign(row, task) else runs
+
+    def contradicted(self, row: WorkItem) -> bool:
+        """Whether the row names a run's id in a TFactory project the run was not sent to."""
+        return any(
+            task.project and run.project not in (None, task.project)
+            for task in _tasks(row)
+            for run in self._mine.by_id(task)
+        )
+
+    def reports(self, row: WorkItem) -> dict[_Run, _Report]:
+        """What ``row`` says about each of the cards' runs."""
+        found: dict[_Run, _Report] = {}
+        for event in row.timeline:
+            if not event.task_id:
+                continue
+            for run in self._owners(row, _event_task(row, event)):
+                later = event.updated_at and run.since and event.updated_at >= run.since
+                if run.since is None or later:
+                    found.setdefault(run, _Report(row, run, [])).events.append(event)
+        for service in Service:
+            task = _slice_task(row, service)
+            for run in self._owners(row, task) if task else []:
+                if run.since is None or run in found:
+                    report = found.setdefault(run, _Report(row, run, []))
+                    report.state = getattr(row, service.value)
+        return found
+
+
+def _distinct(events: Iterable[CompletionEvent]) -> list[CompletionEvent]:
+    """The events in time order, each once. One without an id is only itself."""
+    once: dict[object, CompletionEvent] = {}
+    for event in events:
+        once.setdefault(event.id or id(event), event)
+    return sorted(once.values(), key=_event_time)
+
+
+def _view(
+    key: str, title: str, events: list[CompletionEvent], slices: dict[Service, ServiceState]
+) -> WorkItem:
+    times = [event.time for event in events if event.time is not None]
+    return WorkItem(
+        correlation_key=key,
+        title=title,
+        timeline=events,
+        created_at=min(times, default=None),
+        updated_at=max(times, default=None),
+    ).model_copy(update={service.value: state for service, state in slices.items()})
+
+
+class CardItem(NamedTuple):
+    """A card's view of its results, and how it was made."""
+
+    item: WorkItem
+    filtered: bool
+    attempts: dict[str, list[AttemptDetail]]
+
+
+def card_item(cards: CardStore, items: WorkItemStore, card: Card) -> CardItem | None:
+    """The results of the runs ``card`` recorded, from whichever rows hold them (#748).
+
+    A card whose only run per stage reports under the card's key keeps the answer of
+    :func:`scoped_item`. None when nothing is stored for the card.
+    """
+    key = card.correlation_key or ""
+    owned = _Ownership(cards, [card], effective_repository_id(cards, card))
+    ids = {name for run in owned.runs for name in run.ids}
+    # PFactory's closing event puts a discarded session on ``pf-<session>``.
+    closed = {
+        f"pf-{name}" for run in owned.runs if run.service is Service.PFACTORY for name in run.ids
+    }
+    tasks = ids | {name.removeprefix("af-") for name in ids}
+    rows = items.holding({key} | ids | closed, sorted(tasks))
+    base = rows.get(key)
+    reports = [report for row in rows.values() for report in owned.reports(row).values()]
+    if base is None and not reports:
+        return None
+
+    current = {service: [r for r in owned.runs if r.service is service] for service in Service}
+    if (
+        base is not None
+        and all(len(runs) <= 1 and not any(r.past for r in runs) for runs in current.values())
+        and all(report.row is base for report in reports)
+        and not owned.contradicted(base)
+        and not any(owned.foreign(base, task) for task in _tasks(base))
+    ):
+        view, filtered = scoped_item(cards, card, base)
+        return CardItem(view, filtered, attempts(view))
+
+    best: dict[_Run, _Report] = {}
+    for report in sorted(reports, key=lambda r: r.rank):
+        best[report.run] = report
+    slices = {service: ServiceState() for service in Service}
+    for service, runs in current.items():
+        if runs and (latest := best.get(runs[0])):
+            own = _distinct(e for r in reports if r.run is runs[0] for e in r.events)
+            slices[service] = _rebuilt_slice(own, service).model_copy(update=latest.scalars)
+    rest = [service for service, runs in current.items() if not runs]
+    events = [event for report in reports for event in report.events]
+    if base is not None:
+        # A stage this card never sent: what the row under its key says, as before.
+        seen = scoped_item(cards, card, base)[0]
+        for service in rest:
+            stored = [e for e in seen.timeline if e.service is service]
+            kept = [e for e in stored if not owned.foreign(base, _event_task(base, e))]
+            task = _slice_task(seen, service)
+            hidden = len(kept) < len(stored) or (task and owned.foreign(base, task))
+            slices[service] = (
+                _rebuilt_slice(kept, service) if hidden else getattr(seen, service.value)
+            )
+            events += kept
+    timeline = _distinct(events)
+    view = _view(key, card.title, timeline, slices)
+    return CardItem(view, True, _all_attempts(view, owned.runs, best))
+
+
+def _all_attempts(
+    view: WorkItem, runs: list[_Run], best: dict[_Run, _Report]
+) -> dict[str, list[AttemptDetail]]:
+    """:func:`attempts`, with the runs that only a poll reported, oldest run first."""
+    result = attempts(view)
+    for stage, service in _STAGE_SERVICE.items():
+        listed = {attempt.task_id: attempt for attempt in result[stage]}
+        ordered: dict[str, AttemptDetail] = {}
+        for run in reversed([r for r in runs if r.service is service and r in best]):
+            state = ServiceState().model_copy(update=best[run].scalars)
+            if state.task_id:
+                found = listed.pop(state.task_id, None) or _attempt(state.task_id, [], state)
+                ordered.setdefault(state.task_id, found)
+        result[stage] = [*ordered.values(), *listed.values()]
+    return result
+
+
+def repository_items(
+    cards: CardStore, items: WorkItemStore, group: Sequence[Card], repo_id: int
+) -> list[WorkItem]:
+    """The stored rows holding results of ``group``, a repository's cards, for its totals.
+
+    One view per row, and a run that two rows hold counts on one of them only.
+    """
+    owned = _Ownership(cards, group, repo_id)
+    keyed: dict[str, list[Card]] = {}
+    for card in group:
+        if card.correlation_key:
+            keyed.setdefault(card.correlation_key, []).append(card)
+    rows = items.holding((), None)
+    found = {key: owned.reports(row) for key, row in rows.items()}
+    best: dict[_Run, _Report] = {}
+    for report in sorted(
+        (r for by_run in found.values() for r in by_run.values()), key=lambda r: r.rank
+    ):
+        best[report.run] = report
+
+    views = []
+    for key, row in rows.items():
+        here = [report for run, report in found[key].items() if best[run] is report]
+        moved = len(here) < len(found[key])
+        joined = keyed.get(key)
+        if (
+            joined
+            and not moved
+            and not owned.contradicted(row)
+            and not any(owned.foreign(row, task) for task in _tasks(row))
+        ):
+            view, filtered = scoped_item(cards, joined[0], row, repository_peers=joined[1:])
+            if not (filtered and here):  # a filtered view leaves out the cards' earlier runs
+                views.append(view)
+                continue
+        if here or (joined and not moved):
+            events = _distinct(e for report in here for e in report.events)
+            slices = {service: _rebuilt_slice(events, service) for service in Service}
+            for report in here:
+                if report.state is not None:
+                    service = report.run.service
+                    slices[service] = slices[service].model_copy(update=report.scalars)
+            title = (joined[0] if joined else here[0].run.card).title
+            views.append(_view(key, title, events, slices))
+    return views

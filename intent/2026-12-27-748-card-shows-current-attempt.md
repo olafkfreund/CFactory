@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 748
 author: olafkfreund
 ---
@@ -24,7 +24,8 @@ The person sees an empty work item and no attempts while the results are stored.
 - **O1.** After a stage is stopped and sent again, the card's work item and attempts show the new run.
 - **O2.** A card that was planned and then built shows both its plan and its build.
 - **O3.** The stopped run stays visible as an earlier attempt, and does not decide the card's status.
-- **O4.** A card never shows a run that another card, repository or tenant sent.
+- **O4.** This change never shows a card a run that a card in another repository or tenant sent. Cards of one repository that
+  share a key keep seeing each other's runs, as the owner decided on 2026-12-22 (#583).
 
 ## Affected users and systems
 

@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 748
 intent: intent/2026-12-27-748-card-shows-current-attempt.md
 ---
@@ -11,18 +11,27 @@ intent: intent/2026-12-27-748-card-shows-current-attempt.md
 The card already records every run it sent, with that run's ids, in `stage_runs` (`ref`, `upstream_id`, `listed_id`, and up to
 five earlier runs in `history`). Reads use those records. `correlation_key` keeps its meaning and stays write-once.
 
-1. **Which work items belong to a card.** A new helper in `card_scope.py` returns the keys to read: the card's
-   `correlation_key`, plus the `ref` of each stage's current and earlier runs. For a plan also `pf-<session>`, where PFactory's
-   closing event puts a discarded session. At most 25 keys, normally one to three, read in one query.
-2. **One view per card.** `card_scope` builds the card's work item from those rows:
-   - each stage's state comes from the row that holds its **current** run, matched by the run's ids, never by the key alone;
-   - a current run with no report yet gives an empty stage, not the stopped run's result;
-   - the timeline holds the events of the card's own runs, once each, in time order. Attempts are listed from it, as today.
-3. **Who owns an event.** The existing rule `owns_event` decides for the added rows too. A run that another card in another or
-   unverifiable repository also claims is shown to neither. Rows are read through the tenant-scoped store.
-4. **When nothing changes.** A card whose runs all sit under its key takes today's path (`scoped_item`) and gets today's answer.
-5. **Where it is used.** `mcp._scoped_card_item` (work item and timeline) and `mcp._repository_views` (rollups and anomalies).
-   In the repository totals each run counts once, also when two cards share a key.
+1. **Which work items belong to a card.** The rows under the card's `correlation_key` and under the `ref` of each recorded run,
+   the row `pf-<session>` for a plan (PFactory's closing event puts a discarded session there), and any row whose stage names a
+   recorded run's id. The last one is needed because polling can move a build from `af-<task>` to `<repo>#<n>` and delete the first
+   row. All reads go through the tenant-scoped store.
+2. **When nothing changes.** A card keeps today's path and today's answer when each stage has at most one recorded run, all its
+   results are in the one row under its key, and no card in another or unverifiable repository or tenant recorded the same run.
+3. **Otherwise the view is built from the card's own runs.** For each stage:
+   - **Which report is current.** The row that names the current run. A plan recorded before ids were stored is matched by its `ref`.
+     TFactory's Recover gives the new run the old id, so there a report counts only when it came after the run was sent, the
+     rule the status already uses. If TFactory's project contradicts the run's, or is blank because two projects hold the id, the
+     report is not shown.
+   - **What is shown of it.** Task id, status and phase. Token use, workers and other details come only from events that name the
+     run, because polling keeps those fields from an earlier task in the same row.
+   - **No report yet:** the stage is empty, not the stopped run's result.
+4. **Earlier runs** stay in the timeline and in the attempts, taken from the recorded `history` before the view is reduced. Two
+   runs with one TFactory id are listed as one attempt, as today; its state is the newest report's.
+5. **Who owns a run.** A run that a card in another or unverifiable repository or tenant also recorded, under any key, deleted cards
+   included, is shown to neither. Events without an id are never merged with each other.
+6. **Repository totals** count each run once, also when two rows or two cards hold it.
+
+It is used by `mcp._scoped_card_item` (work item and timeline) and `mcp._repository_views` (rollups and anomalies).
 
 **Not changed:** how a card's status is written. Plan results already find their card by session (#704), and polling settles
 builds and tests by the listed id (#673).
@@ -39,7 +48,9 @@ builds and tests by the listed id (#673).
 
 - **Showing a run that is not the card's.** The worst outcome, so it is tested first: same key in two repositories, two tenants,
   a deleted card, and an id that repeats in two projects.
-- **Totals counted twice.** Covered by item 5 and a test.
+- **Less detail than today** for a card with several runs, when only polling reported token use. Showing another run's numbers
+  would be worse.
+- **Totals counted twice.** Covered by item 6 and a test.
 - **More reading per card.** One extra query per read. The plan measures it on a copy of production's data.
 
 Rollback: revert and release again. Nothing stored changes.
@@ -51,4 +62,4 @@ Rollback: revert and release again. Nothing stored changes.
 - O2: unit test with a plan session, then a build reported as `af-<task>` and as `<repo>#<n>`. After the release: a disposable
   card planned and then built.
 - O3: unit test: two attempts listed, and a late event of the stopped run changes neither the status nor the current state.
-- O4: the four separation tests above; each must fail when `owns_event` or the tenant scope is removed.
+- O4: the four separation tests above; each must fail when its own safeguard is removed.

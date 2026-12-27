@@ -29,41 +29,49 @@ All steps are done by the manager, in order.
 ## Decisions (from the approved spec)
 
 1. `correlation_key` keeps its meaning and stays write-once. Only reads change. No migration, no change to status writes.
-2. **Rows of a card:** its `correlation_key`, each stage run's `ref` (current and `history`), and `pf-<session>` for plan runs.
-   Read in one query through the tenant-scoped store.
-3. **Today's path stays** when the card's key is the only one of those rows that exists and every recorded run has that key as
-   its `ref` or has no `ref`. The answer is then `scoped_item`'s, unchanged.
-4. **A stage's state** comes from the row whose slice names the current run (`upstream_id` or `listed_id`; for TFactory the
-   project must not contradict `upstream_project`, as in `card_intake._other_task`). Two such rows: the later `updated_at`.
-   - a current run that was sent and has no such row: an empty slice;
-   - a stage with no recorded run: the slice `scoped_item` gives for the key's row, as today.
-5. **Polled rows have a slice and no events** (production: FCT-171's second build). So a whole slice is shown when no other card
-   in another or unverifiable repository, or in another tenant, recorded the same run. Otherwise only what the card's owned events
-   rebuild (`_rebuilt_slice`).
-6. **Other claimants of a run** are found by the run's ids in every card's `stage_runs`, `history` and deleted cards included
-   (`CardStore.stage_run_cards`), because they need not share the key. Cards that carry the row's key count too, as today.
-7. **Timeline:** the owned events of all rows, each once (by event id), in time order. `attempts()` reads them as today, and also
-   lists an earlier run that has only a polled slice.
-8. **Repository totals** stay one view per stored row. The rows are those of decision 2 for the repository's cards, each row once.
-9. `filtered` is true when the view was composed or filtered.
+   `owns_event`, `scoped_item` and `attempts` keep their behaviour: the write-back uses them too.
+2. **Rows of a card:** under its `correlation_key`; under each recorded run's `ref` (current and `history`); `pf-<session>` for plan
+   runs; and rows whose stage slice names a recorded `upstream_id` or `listed_id`. Tenant-scoped and visible rows only.
+3. **Today's path** (`scoped_item`, unchanged answer) only when each stage has at most one recorded run, no row but the key's own
+   holds results, and no foreign claimant recorded one of the runs. The same-repository limit of #583 stays.
+4. **Current report of a stage:** the row whose slice or events name the current run; a run without ids matches by `ref`; for a
+   `reran` test only a report since `dispatched_at` (the rule of `card_intake._reported_since`); a TFactory project that contradicts
+   `upstream_project`, or a blank one on a row where the run has a project, does not match. Two rows: the later `updated_at`.
+5. **Shown from the slice:** `task_id`, `status`, `phase`. Everything else (`usage`, `workers`, `rollups`, `extra`) comes from events
+   naming the run (`_rebuilt_slice`), because `upsert` keeps the poll-blind fields of an earlier task (`store.py:816-830`).
+   No match for a sent run: an empty slice. A stage with no recorded run: `scoped_item`'s slice of the key's row.
+6. **Foreign claimant:** a card in another or unverifiable repository, or another tenant, that recorded the same run id (service,
+   id, and project for TFactory) under any key, `history` and deleted cards included (`CardStore.stage_run_cards`), or that carries
+   the row's key and matches the event, as today. The run is then shown to neither.
+7. **Timeline and attempts** are computed together from the selected rows and the recorded runs, before the view is reduced.
+   Events with an id appear once; events without an id are all kept. A polled run without events is listed from its slice.
+8. **Repository totals:** the rows of decision 2 for the repository's cards. A run held by two rows counts once, from the row
+   decision 4 picks.
+9. `filtered` is true whenever today's path was not taken.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 a stage sent again shows the new run | tests with the stored shapes of FCT-171 and FCT-173; then a disposable card planned, stopped and planned again | pre-merge |
-| O2 a planned and then built card shows both | tests with a build under `af-<task>` and under `<repo>#<n>` | pre-merge |
+| O1 a stage sent again shows the new run | tests with the stored shapes of FCT-171 and FCT-173 | pre-merge |
+| O2 a planned and then built card shows both | tests with one dispatch record and the result stored under `af-<task>`, then under `<repo>#<n>` | pre-merge |
 | O3 the stopped run is listed and decides nothing | tests: two attempts, a late event of the old run | pre-merge |
-| O4 no card shows another's run | the separation tests, each failing when its safeguard is removed | pre-merge |
-| O5 production shows O1 and O2 | two disposable cards after the release | post-merge |
+| O4 no card shows a run of another repository or tenant | the separation tests, each failing when its safeguard is removed | pre-merge |
+| O1, O2 on production | two disposable cards after the release | post-merge |
 
 ## Steps
 
-1. `card_scope.py`: `result_keys(card)` and `card_item(cards, items, card)`; `store.py`: `get_many(keys)`, built on `_picked`
-   and `_sees` like `reports`. Tests first, in `tests/test_card_current_attempt.py`: both production shapes, before and after
-   the new run reports; plan then build, both keys; discarded plan under `pf-`; polled slice without events; late event of the old
-   run; the same key in two repositories; the same run id recorded by a card in another repository under another key; two tenants;
-   a deleted claimant; one TFactory id in two projects; an unverifiable repository; a card with one run (equal to `scoped_item`).
+1. `card_scope.py`: the rows, the claimants and the composed view with its attempts; `store.py`: one read returning the visible rows
+   for a set of keys and run ids. Tests first, in `tests/test_card_current_attempt.py`:
+   - both production shapes, before and after the new run reports; a discarded plan under `pf-`; a late event of the old run;
+   - one dispatch record, the result under `af-<task>`, then moved to `<repo>#<n>` with the first row deleted;
+   - a row written by one task's events and then polled for another: no usage or workers of the first;
+   - a Recover with the same id and project, before and after its first report;
+   - a contradicting project, and a blank one, each with a single claimant;
+   - the same run recorded by another repository's card under another key, on a card that would otherwise take today's path;
+   - the same key in two repositories; two tenants; a deleted claimant; an unverifiable repository;
+   - a plan recorded by `ref` only, then a build; two events without ids; an earlier run known only from polling;
+   - a card with one run equals `scoped_item`; two cards of one repository on one key behave as today.
    → verify by `just test tests/test_card_current_attempt.py tests/test_scoped_reads.py`
    Deps: none
    Traps: `card_scope` must not import `card_intake` or `mcp`; `stage_run_cards` ignores the tenant scope, so use it only to
@@ -71,7 +79,7 @@ All steps are done by the manager, in order.
    Skills: none
 2. `mcp.py`: `_scoped_card_item` uses `card_item`, and every miss still answers with the same error; `_repository_views` walks the
    rows of decision 8. Tests: work item, timeline, rollups and anomalies through the tool door; totals with two cards on one key,
-   and with one card on two rows; the miss answer is identical for each kind of miss. Measure one read and one repository total on
+   with two different runs on two rows, and with one run on two rows (its token use counted once); the miss answer is identical for each kind of miss. Measure one read and one repository total on
    a copy of production's database, before and after.
    → verify by the full backend suite, `ruff` and `mypy --strict` on the changed files
    Deps: 1
@@ -85,12 +93,12 @@ All steps are done by the manager, in order.
 ## Post-merge
 
 1. Release `dev` to `main` (this deploys to production): back up the database, announce on the agent bus, merge, check health.
-2. O5: plan, stop and plan a disposable card again, and read its attempts. Plan and then build a second one, stop the build once
+2. O1 and O2 live: plan, stop and plan a disposable card again, and read its attempts. Plan and then build a second one, stop the build once
    it reports, and read both stages. Delete the cards and close their issues.
 
 ## Tests
 
-`just test` passes. For O4, remove each safeguard in turn (tenant scope, claimants by run id, project check, deleted claimants) and
+`just test` passes. For O4, remove each safeguard in turn (tenant scope, claimants by run id, project check, deleted claimants, report since the re-run) and
 show that a test fails.
 
 ## Rollback
@@ -104,3 +112,14 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 9 findings
+- codex-plan r1 F1 [blocker] today's path skips a claim under another key => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 3; the same-repository part is the owner's #583 decision and stays)
+- codex-plan r1 F2 [blocker] a polled slice can carry another task's token use => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 5)
+- codex-plan r1 F3 a build moved to another key is lost => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 2)
+- codex-plan r1 F4 a recovered test keeps its id => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 4)
+- codex-plan r1 F5 a blank project can mean a collision => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 4)
+- codex-plan r1 F6 earlier polled runs are lost after the view is reduced => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 7)
+- codex-plan r1 F7 plans with only a ref, and events without ids => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decisions 4 and 7)
+- codex-plan r1 F8 one row is not one run in the totals => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 8)
+- codex-plan r1 F9 O1 had two gates => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, Done when)

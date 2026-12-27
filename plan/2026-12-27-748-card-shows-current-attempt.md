@@ -151,3 +151,9 @@ Revert the merge and release again. Nothing stored changes, so the previous imag
 - codex-plan r2 F2 [blocker] a late event can replace the slice => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 5)
 - codex-plan r2 F3 [blocker] a run known only from an event is not found => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 2)
 - codex-plan r2 F4 [blocker] a heartbeat makes an older row look newest => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 4)
+- agy-diff r1: 5 findings
+- agy-diff r1 F1 a blank project on the card's own row was shown => fixed (a47d4b2)
+- agy-diff r1 F2 a send time without a zone raised an error => fixed (a47d4b2)
+- agy-diff r1 F3 a worker's event brought back the old status of a re-run test => fixed (a47d4b2)
+- agy-diff r1 F4 a worker's event on another row blanked the status => fixed (a47d4b2)
+- agy-diff r1 F5 a stopped plan could wait for approval => fixed (a47d4b2)

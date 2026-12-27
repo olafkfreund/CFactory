@@ -8,6 +8,7 @@ events upsert the matching slice and append to the timeline.
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import os
 from collections.abc import Callable, Iterable, Iterator
@@ -17,7 +18,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 
 from factory_common.logsafe import sanitize_log
-from sqlalchemy import DateTime, Index, Integer, Select, String, inspect, select, text
+from sqlalchemy import DateTime, Index, Integer, Select, String, inspect, or_, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
@@ -1073,6 +1074,28 @@ class WorkItemStore:
         for row in rows:
             picked.setdefault(row.correlation_key, row)
         return picked
+
+    def holding(self, keys: Iterable[str], task_ids: Iterable[str] | None) -> dict[str, WorkItem]:
+        """The visible rows under ``keys``, or whose slices or events name one of
+        ``task_ids`` (#748), by key. ``None`` reads every row.
+
+        The text match only narrows the read: the caller decides what a row says.
+        """
+        stmt = self._select()
+        if task_ids is not None:
+            columns = (*(getattr(WorkItemRow, s.value) for s in Service), WorkItemRow.timeline)
+            named = [
+                column.cast(String).contains(json.dumps(task_id), autoescape=True)
+                for task_id in task_ids
+                for column in columns
+            ]
+            stmt = stmt.where(or_(WorkItemRow.correlation_key.in_(list(keys)), *named))
+        with self._session() as session:
+            rows = cast("list[WorkItemRow]", session.scalars(stmt.order_by(WorkItemRow.id)).all())
+        picked: dict[str, WorkItemRow] = {}
+        for row in rows:
+            picked.setdefault(row.correlation_key, row)  # as :meth:`_picked`
+        return {key: row.to_model() for key, row in picked.items() if self._sees(row)}
 
     def record_writers(self, items: Iterable[AdapterItem]) -> dict[tuple[str, str], datetime]:
         """Record every listed task on its existing row, owner or not: one locked

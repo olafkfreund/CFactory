@@ -31,13 +31,17 @@ All steps are done by the manager, in order.
 1. `correlation_key` keeps its meaning and stays write-once. Only reads change. No migration, no change to status writes.
    `owns_event`, `scoped_item` and `attempts` keep their behaviour: the write-back uses them too.
 2. **Rows of a card:** under its `correlation_key`; under each recorded run's `ref` (current and `history`); `pf-<session>` for plan
-   runs; and rows whose stage slice names a recorded `upstream_id` or `listed_id`. Tenant-scoped and visible rows only.
+   runs; and rows whose stage slice or stored events name a recorded `upstream_id` or `listed_id`. Tenant-scoped and visible rows only.
 3. **Today's path** (`scoped_item`, unchanged answer) only when each stage has at most one recorded run, no row but the key's own
-   holds results, and no foreign claimant recorded one of the runs. The same-repository limit of #583 stays.
+   holds results, and no foreign claimant recorded any run the row holds, in a slice
+   or an event, stages this card never sent included. The same-repository limit of #583 stays.
 4. **Current report of a stage:** the row whose slice or events name the current run; a run without ids matches by `ref`; for a
    `reran` test only a report since `dispatched_at` (the rule of `card_intake._reported_since`); a TFactory project that contradicts
-   `upstream_project`, or a blank one on a row where the run has a project, does not match. Two rows: the later `updated_at`.
-5. **Shown from the slice:** `task_id`, `status`, `phase`. Everything else (`usage`, `workers`, `rollups`, `extra`) comes from events
+   `upstream_project`, or a blank one on a row where the run has a project, does not match. Two rows: a finished report before an
+   unfinished one, then the newest matching event, then the later row. `updated_at` alone is not used: a heartbeat for another
+   stage changes it (`store.py:741-748`).
+5. **Shown:** `task_id`, `status`, `phase`, from the slice only when the slice itself names the run, otherwise from the run's newest
+   scalar event. Everything else (`usage`, `workers`, `rollups`, `extra`) comes from events
    naming the run (`_rebuilt_slice`), because `upsert` keeps the poll-blind fields of an earlier task (`store.py:816-830`).
    No match for a sent run: an empty slice. A stage with no recorded run: `scoped_item`'s slice of the key's row.
 6. **Foreign claimant:** a card in another or unverifiable repository, or another tenant, that recorded the same run id (service,
@@ -69,6 +73,10 @@ All steps are done by the manager, in order.
    - a Recover with the same id and project, before and after its first report;
    - a contradicting project, and a blank one, each with a single claimant;
    - the same run recorded by another repository's card under another key, on a card that would otherwise take today's path;
+   - a row under the card's key that also holds a run recorded by another repository's card under another key;
+   - a late event of the stopped run that replaced the slice after the new run reported;
+   - a row under another key whose slice was replaced, so only an event still names the run;
+   - one run on two rows, with a heartbeat for another stage on the older one;
    - the same key in two repositories; two tenants; a deleted claimant; an unverifiable repository;
    - a plan recorded by `ref` only, then a build; two events without ids; an earlier run known only from polling;
    - a card with one run equals `scoped_item`; two cards of one repository on one key behave as today.
@@ -123,3 +131,8 @@ None yet.
 - codex-plan r1 F7 plans with only a ref, and events without ids => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decisions 4 and 7)
 - codex-plan r1 F8 one row is not one run in the totals => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 8)
 - codex-plan r1 F9 O1 had two gates => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, Done when)
+- codex-plan r2: 4 findings
+- codex-plan r2 F1 [blocker] today's path can expose another card's run in the same row => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 3)
+- codex-plan r2 F2 [blocker] a late event can replace the slice => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 5)
+- codex-plan r2 F3 [blocker] a run known only from an event is not found => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 2)
+- codex-plan r2 F4 [blocker] a heartbeat makes an older row look newest => fixed (plan/2026-12-27-748-card-shows-current-attempt.md, decision 4)

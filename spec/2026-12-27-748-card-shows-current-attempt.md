@@ -12,17 +12,20 @@ The card already records every run it sent, with that run's ids, in `stage_runs`
 five earlier runs in `history`). Reads use those records. `correlation_key` keeps its meaning and stays write-once.
 
 1. **Which work items belong to a card.** The rows under the card's `correlation_key` and under the `ref` of each recorded run,
-   the row `pf-<session>` for a plan (PFactory's closing event puts a discarded session there), and any row whose stage names a
-   recorded run's id. The last one is needed because polling can move a build from `af-<task>` to `<repo>#<n>` and delete the first
+   the row `pf-<session>` for a plan (PFactory's closing event puts a discarded session there), and any row whose stage or events
+   name a recorded run's id. The last one is needed because polling can move a build from `af-<task>` to `<repo>#<n>` and delete the first
    row. All reads go through the tenant-scoped store.
 2. **When nothing changes.** A card keeps today's path and today's answer when each stage has at most one recorded run, all its
-   results are in the one row under its key, and no card in another or unverifiable repository or tenant recorded the same run.
+   results are in the one row under its key, and no card in another or unverifiable repository or tenant recorded any run that row holds.
 3. **Otherwise the view is built from the card's own runs.** For each stage:
    - **Which report is current.** The row that names the current run. A plan recorded before ids were stored is matched by its `ref`.
      TFactory's Recover gives the new run the old id, so there a report counts only when it came after the run was sent, the
      rule the status already uses. If TFactory's project contradicts the run's, or is blank because two projects hold the id, the
      report is not shown.
-   - **What is shown of it.** Task id, status and phase. Token use, workers and other details come only from events that name the
+   - **Two rows hold the run:** a finished report wins over an unfinished one, then the newest event. A row's own time does not
+     count, because a progress report for another stage changes it.
+   - **What is shown of it.** Task id, status and phase, from the row's stage only when that names the run, otherwise from the
+     run's own newest event. Token use, workers and other details come only from events that name the
      run, because polling keeps those fields from an earlier task in the same row.
    - **No report yet:** the stage is empty, not the stopped run's result.
 4. **Earlier runs** stay in the timeline and in the attempts, taken from the recorded `history` before the view is reduced. Two

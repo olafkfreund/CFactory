@@ -13,7 +13,7 @@ five earlier runs in `history`). Reads use those records. `correlation_key` keep
 
 1. **Which work items belong to a card.** A new helper in `card_scope.py` returns the keys to read: the card's
    `correlation_key`, plus the `ref` of each stage's current and earlier runs. For a plan also `pf-<session>`, where PFactory's
-   closing event puts a discarded session. At most 37 keys, normally one to three, read in one query.
+   closing event puts a discarded session. At most 25 keys, normally one to three, read in one query.
 2. **One view per card.** `card_scope` builds the card's work item from those rows:
    - each stage's state comes from the row that holds its **current** run, matched by the run's ids, never by the key alone;
    - a current run with no report yet gives an empty stage, not the stopped run's result;

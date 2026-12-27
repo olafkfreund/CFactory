@@ -263,6 +263,24 @@ def test_a_heartbeat_does_not_make_an_older_report_the_newest(client, items, bui
     assert _read(client, built_twice)["aifactory"]["status"] == "completed"
 
 
+def test_a_workers_event_on_another_row_does_not_blank_the_status(client, items, built_twice):
+    _poll(items, f"af-{B2}", Service.AIFACTORY, B2, "in_progress")
+    items.upsert_from_event(_event("x", "aifactory", "proj:9-x", correlation_key="acme/one#7"))
+    worker = WorkerUsage(worker_id="w")
+    items.upsert_from_event(
+        _event("w", "aifactory", B2, phase="worker", correlation_key="acme/one#7", worker=worker)
+    )
+    state = _read(client, built_twice)["aifactory"]
+    assert (state["task_id"], state["status"]) == (B2, "in_progress")
+
+
+def test_a_stopped_plan_never_waits_for_approval(client, items, planned_twice):
+    _poll(items, OLD, Service.PFACTORY, OLD, "awaiting_approval")
+    _poll(items, NEW, Service.PFACTORY, NEW, "awaiting_approval")
+    plans = _read(client, planned_twice)["attempts"]["plan"]
+    assert [(p["task_id"], p["approval_pending"]) for p in plans] == [(OLD, False), (NEW, True)]
+
+
 def test_events_without_an_id_are_all_kept(client, items, built_twice):
     for minute in (1, 2):
         items.upsert_from_event(
@@ -295,14 +313,21 @@ def _tested_event(event_id: str, status: str, minute: int, project: str | None =
     return event.model_copy(update={"project_id": project, "updated_at": event.time})
 
 
-def test_a_re_run_test_waits_for_its_own_report(client, items, tested):
+@pytest.mark.parametrize("zone", ["+00:00", ""])
+def test_a_re_run_test_waits_for_its_own_report(client, items, tested, zone):
     first = _run("tfactory", "009-page", upstream_project="p1", ref="p1:009-page")
-    sent = _T0.replace(minute=30).isoformat()
+    sent = _T0.replace(minute=30, tzinfo=None).isoformat() + zone
     card = tested(reran=True, dispatched_at=sent, history=[first])
     items.upsert_from_event(_tested_event("t1", "failed", 10))
     before = _read(client, card)
     assert before["tfactory"]["task_id"] is None
     assert _ids(before, "test") == [("009-page", "failed")]
+
+    worker = _tested_event("w", "running", 35).model_copy(
+        update={"phase": "worker", "worker": WorkerUsage(worker_id="w")}
+    )
+    items.upsert_from_event(worker)  # a worker's event leaves the old status standing
+    assert _read(client, card)["tfactory"]["status"] is None
 
     items.upsert_from_event(_tested_event("t2", "completed", 40))
     after = _read(client, card)
@@ -320,7 +345,10 @@ def test_a_test_of_another_or_unknown_project_is_not_shown(client, items, tested
     assert (view["tfactory"]["task_id"], view["attempts"]["test"]) == (None, [])
 
 
-def test_a_test_of_another_project_on_the_cards_own_row_is_not_shown(client, items, cards, repo):
+@pytest.mark.parametrize("project", ["p2", None])
+def test_a_test_of_another_project_on_the_cards_own_row_is_not_shown(
+    client, items, cards, repo, project
+):
     card = _card(
         cards,
         "own row",
@@ -328,7 +356,7 @@ def test_a_test_of_another_project_on_the_cards_own_row_is_not_shown(client, ite
         repository_id=repo,
         stage_runs={"test": _run("tfactory", "009-page", ref="k9", upstream_project="p1")},
     )
-    items.upsert_from_event(_tested_event("t", "completed", 10, "p2"))
+    items.upsert_from_event(_tested_event("t", "completed", 10, project))
     assert _read(client, card)["tfactory"]["task_id"] is None
 
 

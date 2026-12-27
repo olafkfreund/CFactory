@@ -22,7 +22,7 @@ from pydantic import BaseModel
 from .cards import Card, CardStore, _issue_project
 from .config import DEFAULT_TENANT
 from .git_connections import GitResourceNotFoundError
-from .models import CompletionEvent, Service, ServiceState, WorkItem
+from .models import CompletionEvent, Service, ServiceState, WorkItem, as_utc
 from .status_taxonomy import is_dead_stage, is_review, is_terminal
 from .store import (
     _ANNOTATION_FIELDS,
@@ -345,7 +345,7 @@ class _Run:
 
 def _sent_at(attempt: dict[str, Any]) -> datetime:
     try:
-        return datetime.fromisoformat(str(attempt.get("dispatched_at")))
+        return as_utc(datetime.fromisoformat(str(attempt.get("dispatched_at"))))
     except ValueError:
         return datetime.max.replace(tzinfo=UTC)  # unknown: no report can be shown to be later
 
@@ -443,11 +443,13 @@ class _Report:
         return {name: getattr(source, name, None) for name in fields}
 
     @property
-    def rank(self) -> tuple[bool, float, float]:
-        """Finished before unfinished, then the newest event. The row's own time comes
-        last: a heartbeat of another stage changes it."""
+    def rank(self) -> tuple[bool, bool, float, float]:
+        """One with a status before a worker's event alone, finished before unfinished,
+        then the newest event. The row's own time comes last: a heartbeat of another
+        stage changes it."""
         status, newest, written = self.scalars["status"], self.newest, self.row.updated_at
         return (
+            status is not None,
             is_terminal(status) or is_dead_stage(status),
             _event_time(newest).timestamp() if newest else 0.0,
             written.timestamp() if written else 0.0,
@@ -500,9 +502,9 @@ class _Ownership:
         return [] if runs and self.foreign(row, task) else runs
 
     def contradicted(self, row: WorkItem) -> bool:
-        """Whether the row names a run's id in a TFactory project the run was not sent to."""
+        """Whether the row names a run's id in another, or an unnamed, TFactory project."""
         return any(
-            task.project and run.project not in (None, task.project)
+            run.project not in (None, task.project)
             for task in _tasks(row)
             for run in self._mine.by_id(task)
         )
@@ -520,7 +522,7 @@ class _Ownership:
         for service in Service:
             task = _slice_task(row, service)
             for run in self._owners(row, task) if task else []:
-                if run.since is None or run in found:
+                if run.since is None or (run in found and found[run].newest):
                     report = found.setdefault(run, _Report(row, run, []))
                     report.state = getattr(row, service.value)
         return found
@@ -624,7 +626,9 @@ def _all_attempts(
         for run in reversed([r for r in runs if r.service is service and r in best]):
             state = ServiceState().model_copy(update=best[run].scalars)
             if state.task_id:
-                found = listed.pop(state.task_id, None) or _attempt(state.task_id, [], state)
+                polled = _attempt(state.task_id, [], state)
+                polled.approval_pending = polled.approval_pending and not run.past
+                found = listed.pop(state.task_id, None) or polled
                 ordered.setdefault(state.task_id, found)
         result[stage] = [*ordered.values(), *listed.values()]
     return result

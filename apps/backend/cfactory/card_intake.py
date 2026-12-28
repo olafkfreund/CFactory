@@ -40,6 +40,7 @@ never left sitting in ``ready`` as though it had been dispatched, never a 500.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from collections.abc import Callable
@@ -58,6 +59,7 @@ from . import card_scope
 from .actions import (
     PF_SESSION,
     PF_SESSION_DISCARD,
+    PF_SESSION_PROCESS,
     RECOVER_ENDPOINT,
     STOP_TASK_ENDPOINT,
     PreparedAction,
@@ -634,7 +636,8 @@ def _merge_run(stored: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]
         return merged
     history = [h for h in stored.get("history") or [] if isinstance(h, dict)]
     if stored.get("run_id"):
-        history.insert(0, {k: v for k, v in stored.items() if k != "history"})
+        left = ("history", "revising")  # #723: a hold ends with its attempt
+        history.insert(0, {k: v for k, v in stored.items() if k not in left})
     return {**fields, "revision": 1, "history": history[:_HISTORY_MAX]}
 
 
@@ -1526,7 +1529,7 @@ def find_run(
     return _find(_runs(card).get(stage.value, {}), repository_id, run_id)
 
 
-def _reserve_stop(  # noqa: PLR0911 — one return per row of the reserve table
+def _reserve_stop(  # noqa: PLR0911, PLR0912 — one return per row of the reserve table
     entry: dict[str, Any],
     run_id: object,
     expected_revision: object,
@@ -1541,6 +1544,8 @@ def _reserve_stop(  # noqa: PLR0911 — one return per row of the reserve table
         return "run_not_found", None
     if not found[1]:
         return "already_terminal", None  # an earlier attempt, kept only in history
+    if entry.get("status") == DISPATCHED and _revising(entry):
+        return "revise_in_progress", None  # #723: its text may be on the way
     if type(expected_revision) is not int or entry.get("revision") != expected_revision:
         return "revision_mismatch", None
     status = entry.get("status")
@@ -1842,6 +1847,183 @@ def stop_stage(  # noqa: PLR0913 — the identity, audit callback and transport 
         "revision": entry.get("revision"),
         "service": entry.get("service"),
         "relay": relay,
+    }
+
+
+# ── Change a plan that waits for approval (#723) ──────────────────────────────
+
+# How long a revise holds the attempt when nothing gives it back: an issue write and
+# two calls to PFactory of at most 10 s each fit in it.
+_REVISE_LEASE_S = 120
+
+
+def _revising(entry: dict[str, Any], *, spare: int = 0) -> str | None:
+    """The id of the revise that holds this attempt for ``spare`` more seconds."""
+    marker = entry.get("revising")
+    if not isinstance(marker, dict):
+        return None
+    try:
+        since = datetime.fromisoformat(str(marker.get("at")))
+    except ValueError:
+        return None
+    age = (datetime.now(UTC) - since).total_seconds()
+    return str(marker.get("id")) if age < _REVISE_LEASE_S - spare else None
+
+
+def holds_revise(card: Card, revise_id: str) -> bool:
+    """Whether this revise still holds the plan, with time left for one send."""
+    entry = _entry(_runs(card), Stage.PLAN.value)
+    return entry.get("status") == DISPATCHED and _revising(entry, spare=15) == revise_id
+
+
+def _revise_refusal(  # noqa: PLR0911 — one return per reason
+    entry: dict[str, Any], run_id: object, expected_revision: object, repository_id: object
+) -> str | None:
+    """Why this attempt cannot be revised, or None. The identity rules of a stop."""
+    found = _find(entry, repository_id, run_id)
+    if found is None:
+        return "run_not_found"
+    status = entry.get("status")
+    if not found[1] or status in (DONE, FAILED, STOPPED):
+        return "already_terminal"
+    if status == STOPPING:
+        return "stop_in_progress"
+    if _revising(entry):
+        return "revise_in_progress"
+    if type(expected_revision) is not int or entry.get("revision") != expected_revision:
+        return "revision_mismatch"
+    if status != DISPATCHED:
+        return "not_waiting"
+    return None if _session_id(entry) else "no_upstream_id"
+
+
+def revise_blocker(card: Card, run_id: object, repository_id: object) -> str | None:
+    """Why a revise of this attempt would be refused now, or None."""
+    entry = _entry(_runs(card), Stage.PLAN.value)
+    return _revise_refusal(entry, run_id, entry.get("revision"), repository_id)
+
+
+def reserve_revise(
+    store: CardStore,
+    card: Card,
+    *,
+    run_id: object,
+    expected_revision: object,
+    repository_id: object,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Hold the plan attempt for one revise: ``(reason, None)`` or ``(None, entry)``.
+
+    One locked write, so a stop and a second revise cannot run beside it. It raises
+    the revision: a stop that names the plan as it was before cannot hit the new one.
+    """
+    reason: str | None = "run_not_found"
+    marker = {"id": uuid4().hex, "at": datetime.now(UTC).isoformat()}
+
+    def reserve(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        nonlocal reason
+        entry = _entry(runs, Stage.PLAN.value)
+        reason = _revise_refusal(entry, run_id, expected_revision, repository_id)
+        if reason is not None:
+            return None
+        runs[Stage.PLAN.value] = _merge_run(entry, {"revising": marker})
+        return runs, {}
+
+    held = store.update_stage_runs(card.card_key, reserve)
+    if held is None or reason is not None:
+        return reason or "run_not_found", None
+    return None, _entry(_runs(held), Stage.PLAN.value)
+
+
+def release_revise(store: CardStore, card_key: str, revise_id: str) -> None:
+    """Give the attempt back, whatever it became meanwhile. Not another revise's hold."""
+
+    def release(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        entry = _entry(runs, Stage.PLAN.value)
+        marker = entry.get("revising")
+        if not isinstance(marker, dict) or marker.get("id") != revise_id:
+            return None
+        runs[Stage.PLAN.value] = {k: v for k, v in entry.items() if k != "revising"}
+        return runs, {}
+
+    store.update_stage_runs(card_key, release)
+
+
+def card_plan_version(plan_version: object, description: str | None) -> str | None:
+    """An id of the plan and the card text a person read, or None without the first."""
+    if not (isinstance(plan_version, str) and plan_version):
+        return None
+    return hashlib.sha256(json.dumps([plan_version, description]).encode()).hexdigest()
+
+
+def _plan_call(  # noqa: PLR0913 — one HTTP step and the transport settings
+    card: Card,
+    entry: dict[str, Any],
+    method: str,
+    endpoint: str,
+    payload: dict[str, Any],
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> dict[str, Any]:
+    action = PreparedAction(
+        kind="revise_plan",
+        correlation_key=card.correlation_key or card.card_key,
+        target_service=Service.PFACTORY.value,
+        method=method,
+        endpoint=endpoint.format(sid=quote(str(_session_id(entry)), safe="")),
+        payload=payload,
+        rationale=f"Change the waiting plan of {card.card_key}",
+    )
+    return execute_action(action, settings=settings, transport=transport)
+
+
+def read_plan(
+    card: Card,
+    entry: dict[str, Any],
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> dict[str, Any] | None:
+    """The PFactory session of this attempt, or None when it cannot be read."""
+    probe = _plan_call(card, entry, "GET", PF_SESSION, {}, settings=settings, transport=transport)
+    body = probe.get("body")
+    if not (probe.get("ok") and isinstance(body, dict)):
+        return None
+    status = body.get("status")
+    return body if isinstance(status, str) and status.strip() else None
+
+
+def send_revision(
+    card: Card,
+    entry: dict[str, Any],
+    plan_version: str,
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> dict[str, Any]:
+    """Send the card's text over ``plan_version`` of its waiting plan, once.
+
+    ``outcome`` is ``revised`` only when PFactory says so, ``card_only`` when it
+    says the plan is another version, and ``unconfirmed`` for everything else.
+    """
+    payload = {"text": _brief(card), "expected_version": plan_version}
+    relay = _plan_call(
+        card, entry, "POST", PF_SESSION_PROCESS, payload, settings=settings, transport=transport
+    )
+    body = relay.get("body")
+    body = body if isinstance(body, dict) else {}
+    said, version = body.get("detail"), body.get("plan_version")
+    outcome = "unconfirmed"
+    if relay.get("ok") and body.get("status") == "processed" and isinstance(version, str):
+        outcome = "revised" if version else outcome
+    elif relay.get("status_code") == HTTPStatus.CONFLICT and isinstance(said, dict):
+        outcome = "card_only" if said.get("code") == "plan_mismatch" else outcome
+    return {
+        "outcome": outcome,
+        "plan_version": version if outcome == "revised" else None,
+        "status_code": int(relay.get("status_code") or 0),
+        "reason": "plan_mismatch" if outcome == "card_only" else None,
+        "detail": said[:500] if isinstance(said, str) else None,
     }
 
 

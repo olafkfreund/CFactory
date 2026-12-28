@@ -38,7 +38,7 @@ from cfactory.mcp import INVESTIGATION_TOOLS, MCP_TOOLS, TOOL_SCOPES
 # the surface grew connections and repositories, and a marker per noun is a marker
 # somebody forgets to add. Any future ``cfactory_*_git_*`` tool is caught.
 BOARD_ROUTE_PREFIXES = ("/api/cards", "/api/tenants", "/api/investigations")
-BOARD_TOOL_MARKERS = ("card", "git_", "investigation", "project", "issue_state")
+BOARD_TOOL_MARKERS = ("card", "git_", "investigation", "project", "issue_state", "revise_plan")
 
 # Spec B16 reserves issue state confirmation for a human click.
 HUMAN_CONFIRMATION_ROUTES = {("POST", "/api/cards/{card_key}/actions/issue-state")}
@@ -119,6 +119,14 @@ BOARD_OPERATIONS: tuple[BoardOperation, ...] = (
         "GET",
         "/api/cards/{card_key}/stages/{stage}/runs/{run_id}",
         "cfactory_get_card_stage_run",
+    ),
+    # #723: read a plan that waits for approval, and change it.
+    BoardOperation("read_plan", "GET", "/api/cards/{card_key}/plan", "cfactory_get_card_plan"),
+    BoardOperation(
+        "revise_plan",
+        "POST",
+        "/api/cards/{card_key}/actions/revise-plan",
+        "cfactory_revise_plan",
     ),
     # Tenant git configuration (RFC-0020 §3.3, #363). One route per tool here:
     # reading a configuration, replacing it and proving it reaches its project

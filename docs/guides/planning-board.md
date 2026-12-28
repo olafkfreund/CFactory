@@ -178,6 +178,8 @@ appends an entry to the tamper-evident HMAC audit chain** — the same chain
 | `POST` | `/api/cards/import` | write | Import the connected repository's **existing** issues as cards (RFC-0020 section 3.6). Idempotent, incremental (`?full=true` re-reads everything), and imported cards are **never `ready`**. **200** with `ok: false` when the provider is unreachable. See [github-card-sync.md](github-card-sync.md#importing-a-repos-existing-issues-rfc-0020-section-36). |
 | `DELETE` | `/api/cards/{card_key}` | write | Takes the card off the board. **404** if unknown. Returns `{"card_key": ..., "deleted": true}`. A **soft** delete since RFC-0020 section 3.6: every read hides it, the issue on the host is untouched, and the next import does not resurrect it. |
 | `POST` | `/api/cards/{card_key}/comments` | write | Post one comment to the card's linked GitHub or GitLab issue. **422** if refused, **502** if it may have been posted. See [adding a comment](github-card-sync.md#adding-one). |
+| `GET` | `/api/cards/{card_key}/plan` | read | The plan of one plan attempt (`run_id`, `repository_id`), the card's description and a `version` of both. See [changing a plan that waits](#changing-a-plan-that-waits). |
+| `POST` | `/api/cards/{card_key}/actions/revise-plan` | write | Change the card's description and its plan that waits for approval. See [changing a plan that waits](#changing-a-plan-that-waits). |
 
 The tenant git configuration (RFC-0020 section 3.3) lives on the same surface —
 `GET`/`PUT /api/tenants/{tenant}/git-config` and
@@ -265,6 +267,8 @@ would.
 | `cfactory_import_cards` | write | `project`, `full` (both optional) | Import the connected repository's **existing** issues as cards (RFC-0020 section 3.6). Idempotent; imported cards are **never `ready`**; pull requests are never imported; poll-based, not live. |
 | `cfactory_delete_card` | write | `card_key` (required) | Takes the card off the board (a soft delete — the issue on the host is untouched and the next import does not bring it back). |
 | `cfactory_add_card_comment` | write | `repository_id`, `card_key`, `issue_ref`, `body` (all required) | Posts publicly to the card's linked issue, once. Do not call again after an unclear error without checking the issue. |
+| `cfactory_get_card_plan` | read | `repository_id`, `card_key`, `run_id` (all required) | The plan, the card's description, a `version` of both, and whether it can be revised. |
+| `cfactory_revise_plan` | write | `repository_id`, `card_key`, `run_id`, `expected_revision`, `expected_version`, `description` (all required) | Changes the card, its linked issue and the waiting plan. Never approves. |
 
 `update`, `move` and `reprioritise` are three tool names over **one** handler —
 they are the same partial update, differing only in which field the agent-facing
@@ -426,6 +430,35 @@ session.
   "How a PFactory event finds its card"). If the event is lost, CFactory takes the
   result from PFactory's session list, about 10 minutes after the list first shows
   it.
+
+#### Changing a plan that waits
+
+While PFactory's plan waits for approval, its text can be changed from CFactory.
+Read the plan first, then send the **whole** new card description with the
+`run_id`, `revision` and `version` you read.
+
+1. CFactory holds the plan attempt, for 2 minutes at most. A stop or a second
+   change is refused with `revise_in_progress` meanwhile.
+2. It reads the plan again. The plan must still wait for approval and `version`
+   must still be the same.
+3. It saves the description on the card. When the card has a linked issue, the
+   body of that issue is changed too, as with any edit of the description.
+4. It sends the card's new text to PFactory, which plans it again.
+
+The card comes first because the build and the test get the card's text, not the
+plan's. The new plan needs a new approval. Nothing here approves a plan or starts
+a build. It needs the `member` role and write scope.
+
+| `outcome` | What happened | What to do |
+|---|---|---|
+| `revised` | The card and the plan have the new text | Review and approve the new plan |
+| `refused` | Nothing was written; `reason` says why | Read the plan again |
+| `card_only` | The plan was approved or changed during the call. It was left as it is, but the card has the new text | Read the plan again. If it was approved, its build gets the card's new text: put the old description back on the card if you do not want that |
+| `unconfirmed` | There was no clear answer. `card_updated` is null when it is not known whether the text was saved | Read the plan again. If it still waits with the old text, send the same description with the new `version` and `revision` |
+
+A `rejected` or `failed` plan cannot be changed: plan the card again. An older
+PFactory sends no version of its plan, and the change is refused with
+`pfactory_too_old`.
 
 #### Marking a run ended
 

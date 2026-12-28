@@ -184,11 +184,34 @@ Revert the PR. No data or schema change. Text already saved on cards and issues 
 
 ## Deviations
 
-None yet.
+- Step 1: a refusal can also be `stop_in_progress` (a stop came first), as a stop answers it.
+- Step 2: a refusal can also be `blank_description`. `unconfirmed` has the reason
+  `revise_expired` when the 2 minutes ran out before the send.
+- Step 2: a repeat with the same description does change the card's `updated_at`, because
+  taking and giving back the reservation writes the stage record. The test shows instead that
+  neither the card's text nor the issue is written.
+- Step 3: `BOARD_TOOL_MARKERS` in `tests/test_board_parity.py` got `revise_plan`: the tool
+  name has none of the older markers.
 
 ## Evidence
 
-None yet.
+- 1 red: `pytest tests/test_card_plan_revise.py` → 40 failed, on the unchanged code
+- 1: `pytest tests/test_card_plan_revise.py tests/test_card_stage_actions.py tests/test_card_stage_rerun.py tests/test_card_stage_discard_status.py` → 206 passed
+- 2 red: `pytest tests/test_card_plan_revise.py` → 27 failed, 40 passed, with dev's `card_ops.py`
+- 2: `pytest tests/test_card_plan_revise.py tests/test_card_pfactory_event.py` → 107 passed
+- 2: `pytest tests/test_card_plan_revise.py` with one guard removed at a time → 4 failed without the check of the card at the write, 2 without the version check, 1 without the stop refusal
+- 3 red: `pytest tests/test_card_plan_revise.py -k 'surfaces or left_out'` → 3 failed, with dev's `routes_cards.py` and `mcp.py`
+- 3: `pytest tests/test_*.py` → 2961 passed, 1 skipped, 4 failed; run over 24 processes at once. Two of the 4 pass alone (`test_hub_client_copy.py`, `test_needs_you.py`); the two in `test_ratchet_foreign_errors.py` fail on dev too
+- 3: `python scripts/dump_api_contract.py --check` → up to date
+- 3: `ruff check` and `mypy --strict` on the changed files → no new findings
+- 3: `npm run typecheck`, `npx vite build` and `npx vitest run` → pass, 407 tests, with the locked packages
+- 4: `python -c "yaml.safe_load(open('openapi.yaml'))"` → loads, 42 paths
+- O1: `pytest tests/test_card_plan_revise.py` → 70 passed, the read tests among them
+- O2: `pytest tests/test_card_plan_revise.py` → 70 passed, the `_brief` tests among them
+- O3: `pytest tests/test_card_plan_revise.py tests/test_card_pfactory_event.py` → passed, no approve, dispatch or issue call
+- O4: `pytest tests/test_card_plan_revise.py` → 70 passed, the mismatch, stop and second-revise tests among them
+- O5: `pytest tests/test_card_plan_revise.py` → 70 passed, the answer table and the unclear issue write among them
+- O6: `pytest tests/test_card_plan_revise.py` → 70 passed, `pfactory_too_old` among them
 
 ## Review triage
 

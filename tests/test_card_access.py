@@ -488,6 +488,18 @@ _CARD_ROUTES = [
         },
     ),
     ("GET", "/api/cards/{card_key}/stages/{stage}/runs/{run_id}", None),
+    ("GET", "/api/cards/{card_key}/plan", None),
+    (
+        "POST",
+        "/api/cards/{card_key}/actions/revise-plan",
+        {
+            "repository_id": None,
+            "run_id": "r-1",
+            "expected_revision": 1,
+            "expected_version": "v",
+            "description": "New",
+        },
+    ),
     ("POST", "/api/investigations/cards", {"request": "Inspect the build", "repository_id": 1}),
     (
         "POST",
@@ -544,6 +556,7 @@ def test_route_sweep_matches_invisible_and_missing(board):
         url = path.format(
             card_key="PRIVATE", key="FCT-1", stage="code", run_id="run", tenant="default"
         )
+        url += "?run_id=run" if path.endswith("{card_key}/plan") else ""
         if url.endswith("/resolve"):
             url += "?ref=private"
         a = hidden.client.request(method, url, json=payload, headers=headers)

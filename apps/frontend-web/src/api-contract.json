@@ -49,6 +49,9 @@
     "/api/cards/{card_key}/actions/plan": [
       "post"
     ],
+    "/api/cards/{card_key}/actions/revise-plan": [
+      "post"
+    ],
     "/api/cards/{card_key}/actions/run": [
       "post"
     ],
@@ -61,6 +64,9 @@
     "/api/cards/{card_key}/comments": [
       "get",
       "post"
+    ],
+    "/api/cards/{card_key}/plan": [
+      "get"
     ],
     "/api/cards/{card_key}/stages/{stage}/runs/{run_id}": [
       "get"

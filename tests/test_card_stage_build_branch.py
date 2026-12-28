@@ -39,7 +39,9 @@ def _built(client, upstream, action: str = "code") -> str:
     act(client, key, action)
     if action == "run":
         complete(client, "pfactory", "ev-plan")
-    complete(client, "aifactory", "ev-code")
+    # AIFactory's event carries the id its intake answered.
+    built = upstream.overrides[CODE][1].get("task_id", "task-7")
+    complete(client, "aifactory", "ev-code", task_id=built)
     return key
 
 

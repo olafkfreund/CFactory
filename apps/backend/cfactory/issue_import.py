@@ -258,13 +258,23 @@ def _filters(settings: Settings, since: datetime | None) -> IssueFilters:
     )
 
 
-def _next_watermark(issues: list[IssueData], previous: datetime | None) -> datetime | None:
-    """The ``since`` for the next pass: newest ``updated_at`` seen, minus the overlap."""
+def _next_watermark(
+    issues: list[IssueData], previous: datetime | None, *, cut: bool, started: datetime
+) -> datetime | None:
+    """The ``since`` for the next pass: newest ``updated_at`` seen, minus the overlap.
+
+    A run cut at the limit keeps the newest itself (#731, #736): every host is read oldest
+    update first, so that is where reading stopped. Taking the overlap off could
+    put the mark back where this run started, and the next would repeat it.
+
+    The mark never passes ``started`` minus the overlap: an issue edited during the
+    read must not take it past another edited just before, after its page was read.
+    """
     seen = [issue.updated_at for issue in issues if isinstance(issue.updated_at, datetime)]
     if not seen:
         return previous
     newest = max(stamp.astimezone(UTC) for stamp in seen)
-    return newest - _OVERLAP
+    return min(newest if cut else newest - _OVERLAP, started - _OVERLAP)
 
 
 def _import_one(  # noqa: PLR0911, PLR0913 — early exits distinguish import outcomes
@@ -492,7 +502,7 @@ def _sync_comments(
     }
 
 
-def import_issues(  # noqa: PLR0912, PLR0913 — every parameter after `store` is keyword-only
+def import_issues(  # noqa: PLR0912, PLR0913, PLR0915 — every parameter after `store` is keyword-only
     # and independent (which repository, which project, which transport, full or
     # incremental). Collapsing them into an options object would hide the call
     # sites rather than simplify them, the same reasoning routes_cards.import_cards
@@ -559,6 +569,7 @@ def import_issues(  # noqa: PLR0912, PLR0913 — every parameter after `store` i
         )
 
     since = None if full else store.get_watermark(target)
+    started = datetime.now(UTC)  # before the read, to bound the next mark
     filters = _filters(settings, since)
     try:
         # Inside the try since RFC-0020 phase 4: building a provider RESOLVES the
@@ -648,7 +659,9 @@ def import_issues(  # noqa: PLR0912, PLR0913 — every parameter after `store` i
     # cannot say so — it does not move on a repository nobody has touched (#374).
     polled_at = datetime.now(UTC)
     if access.mode == "tenant":
-        watermark = _next_watermark(issues, since)
+        watermark = _next_watermark(
+            issues, since, cut=len(issues) >= filters.limit, started=started
+        )
         if watermark is not None:
             store.set_watermark(target, watermark)
         store.mark_polled(target, polled_at)
@@ -656,7 +669,7 @@ def import_issues(  # noqa: PLR0912, PLR0913 — every parameter after `store` i
         watermark = store.get_watermark(target)
 
     # A truncated import is REPORTED, never silent: a board that quietly holds
-    # the first 1000 of 3000 issues looks complete and is not.
+    # 1000 of 3000 issues looks complete and is not. The next pass reads on.
     seen = sum(tally.values()) if access.mode == "grants" else len(issues)
     truncated = seen >= filters.limit
     return _result(

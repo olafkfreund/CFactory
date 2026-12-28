@@ -900,6 +900,9 @@ def test_registry_catalog_and_repository_reads_obey_grants_over_rest_and_mcp(boa
             assert listing["default_repository_id"] == (
                 env.repos["private"] if email == "owner" else None
             )
+            if route == "git-connections":
+                # The cockpit claims no repository is missing only from a full list (#743).
+                assert listing["restricted"] is (email == "member")
     assert env.other_requests == []
 
 

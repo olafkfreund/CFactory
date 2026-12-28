@@ -132,7 +132,14 @@ def act_mcp(client, card_key: str, action: str) -> dict:
     return json.loads(resp.json()["result"]["content"][0]["text"])
 
 
-def complete(client, service: str, event_id: str, status: str = "completed", key: str = "task-7"):
+def complete(  # noqa: PLR0913 — one per event field
+    client,
+    service: str,
+    event_id: str,
+    status: str = "completed",
+    key: str = "task-7",
+    task_id: str = "task-7",
+):
     """Feed the completion event that settles a stage (and advances a sequence)."""
     resp = client.post(
         "/api/events",
@@ -140,7 +147,7 @@ def complete(client, service: str, event_id: str, status: str = "completed", key
             "id": event_id,
             "correlation_key": key,
             "service": service,
-            "task_id": "task-7",
+            "task_id": task_id,
             "status": status,
         },
     )
@@ -204,7 +211,7 @@ def test_code_stage_settles_on_aifactory_shaped_completion(
     card = _card(client)
     act(client, card["card_key"], "code")
 
-    complete(client, "aifactory", "ev-af", key=event_key)
+    complete(client, "aifactory", "ev-af", key=event_key, task_id="proj-1:003-x")
 
     settled = cards.get(card["card_key"])
     assert settled.correlation_key == event_key
@@ -1460,8 +1467,9 @@ def test_a_refusal_without_a_sentence_has_no_detail(client, cards, upstream, aud
 
 def _test_dispatched(client, cards) -> tuple[str, dict]:
     """A card whose test stage is dispatched, and that entry."""
-    key, _ = _coded(client, cards)
-    complete(client, "aifactory", "ev-code")
+    key, code = _coded(client, cards)
+    # AIFactory's event carries the id its intake answered.
+    complete(client, "aifactory", "ev-code", task_id=code["upstream_id"])
     act(client, key, "test")
     return key, _entry(cards, key, "test")
 

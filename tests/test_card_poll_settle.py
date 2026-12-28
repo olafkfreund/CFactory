@@ -874,7 +874,9 @@ def test_a_polled_status_is_the_one_an_event_leaves(  # noqa: PLR0913 — the ma
             cards.update_stage_runs(card.card_key, lambda _r, v=runs: (v, {}))
             if path == "event":
                 slices = {
-                    card_intake.STAGE_SERVICE[s].value: ServiceState(task_id=task, status=status)
+                    card_intake.STAGE_SERVICE[s].value: ServiceState(
+                        task_id=task if s is settled else f"{task}-{s.value}", status=status
+                    )
                     for s in _STAGES
                     if (status := outcome if s is settled else _SLICE.get(by_stage[s]))
                 }

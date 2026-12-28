@@ -151,6 +151,11 @@ Backlog and Planning board share their data hook and optimistic-mutation path
 the same write as the same change made in the other. Both write straight through
 to the card API — there is no local-only board state to lose.
 
+Saving the Backlog edit form sends only the fields you changed since you opened
+it, so a status (or other field) that moved in the meantime is kept. If you and
+something else changed the same field, your save wins. Saving an unchanged form
+sends nothing.
+
 ---
 
 ## The REST surface
@@ -978,6 +983,16 @@ used, and which AIFactory project its build lands in. So a board with one
 repository behaves exactly as it did before this phase: one default, and nothing
 to choose.
 
+On a project's board, Backlog and pipeline, a card that names no repository but
+has an issue is listed under the repository its issue is in. If that issue is in
+no registered repository, a card that was on the default project only as a
+fallback is on no project: it is listed only under **All projects**, marked **No
+registered repository** (the compact **Done** column shows no mark). Register the
+repository in **Settings > Git integration**, then reload the page: the card
+moves to that repository's project. A card with no repository and no issue stays with the
+default. If project access limits which repositories you see, the card is not
+marked and stays where it was: the repository may only be hidden from you.
+
 If a tenant has **no** repositories at all, resolution falls back to the
 deployment's environment variables, which is the same one-release bridge phase 2
 introduced.
@@ -1262,6 +1277,19 @@ columns:
 completed work — the most expensive kind of wrong a planning tool can be. Only a
 verdict from further down the pipeline closes a card.
 
+**A sent stage follows only its own task.** When a stage was sent and its record
+holds the task id, a report from another task of the same factory on the same
+key does not settle it, start the next stage, end a stop, or change the card's
+status on account of that stage; neither does the same test id from another
+TFactory project. This also covers a task you started by hand: the work item
+shows it, the card does not. If such a task replaced the card's own run and
+that run will not report, stop the stage (and mark it ended if needed), then
+send it again from the card. While a stage is queued and was never sent, a report
+from its factory changes nothing and does not send it. A stage with no recorded
+task id otherwise (no dispatch record, or sent before ids were kept) still
+follows any report on the key, and a report from a factory with no record on the
+card can send a queued stage.
+
 **A refused stage keeps the card `blocked`.** When a stage's send fails, the
 card stays `blocked` until that stage is sent again, or a later stage is sent by
 hand and nothing is left queued behind it. Moving the card by hand lasts only
@@ -1430,6 +1458,13 @@ repository: pass `repository_id` and `card_key` to `cfactory_get_workitem` or
 matched to the card. Calls without these arguments are unscoped, and the REST
 routes are not scoped.
 
+A card's reads follow the runs the card itself recorded, not only its
+`correlation_key` (#748). So a stage that was stopped and sent again shows the new
+run, a card that was planned and then built shows both, and the stopped run is
+still listed under `attempts`. Until the new run reports, its stage is empty. Token
+use and worker details appear only when a report names that run. A run that a card
+in another repository or tenant also recorded is shown to neither.
+
 **Known limit** (owner decision 2026-12-22 on CFactory#583): a card's scoped
 read can include events no card claims when all cards on the key share one
 repository. The item is then returned unchanged (`filtered: false`), including,
@@ -1535,7 +1570,7 @@ contract an agent actually discovers.
 | `PATCH` or `GET` an unknown card key | 404 | Loud |
 | Send an invalid `status` or `tier` | 422 from validation | Loud |
 | Point a second card at an issue another card already tracks | 409 / `another card already tracks issue ...` — one issue, one card, enforced by a unique index | Loud |
-| Import from a repo with more issues than `CFACTORY_IMPORT_MAX` | `truncated: true` in the result and in the board's import summary | Loud |
+| Import from a repo with more issues than `CFACTORY_IMPORT_MAX` | `truncated: true` in the result; the board's import summary says more issues are waiting, and the next run reads on (with project grants, only the poll does) | Loud |
 | Expect an issue filed a moment ago to be on the board | It appears on the next poll cycle (default 5 min), not instantly — import is **not live** (no webhook receiver) | Documented, and the board's sync line shows how long ago it last read |
 | Edit a mirrored field (title, labels, tier, assignee, milestone) on the board | The next poll overwrites it from the issue — the repository is the record of truth (RFC-0003) | **Silent — and intended.** Edit the issue. See the sync guide's mirrored-field table |
 | Edit `description` on a card whose issue body changed on the host since the last sync | The whole call is refused: `409` with reason `description_conflict` (REST) or `{"error", "reason"}` (MCP); nothing is stored and nothing is sent. The same refusal answers an edit made while the card's issue is still being created on a GitHub target. Reason `description_not_saved` means the host did not accept the write | **Loud.** Sync the card, then retry |

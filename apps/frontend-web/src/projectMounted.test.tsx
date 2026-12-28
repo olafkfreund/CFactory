@@ -155,6 +155,14 @@ const mount = async (node: React.ReactNode) => {
     await Promise.resolve();
   });
 };
+const choose = async (selector: string, value: string) => {
+  const select = must(host.querySelector<HTMLSelectElement>(selector));
+  await act(async () => {
+    select.value = value;
+    select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    await Promise.resolve();
+  });
+};
 const click = async (node: Element) => {
   await act(async () => {
     node.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
@@ -348,6 +356,44 @@ describe("mounted project routes", () => {
     expect(host.querySelector('[data-testid="pins"]')?.textContent).toBe("");
     expect(host.querySelector('[data-testid="toasts"]')?.textContent).toBe("");
     expect(host.querySelector('[data-testid="alarm"]')?.textContent).toBe("none");
+  });
+
+  it("sends no notification for a stray card's live failure on the default project (#743)", async () => {
+    // The page hides a stray item's pin by itself; only the OS notification relies on the feed filter.
+    const sent: string[] = [];
+    Object.assign(globalThis, {
+      // A plain function, so `new Notification(title)` works.
+      Notification: Object.assign(
+        function (title: string) {
+          sent.push(title);
+        },
+        { permission: "granted" },
+      ),
+    });
+    api.fetchCards.mockResolvedValue([
+      card("alpha-task", 1),
+      CardSchema.parse({
+        ...card("stray", 1),
+        issue_ref: "acme/website#1",
+        repository_id: null,
+        project_id: "alpha",
+      }),
+    ]);
+    // Seeded as running, so the failures below are news.
+    api.fetchWorkItems.mockResolvedValue([
+      work("alpha-task", "acme/alpha", "running"),
+      work("stray", "acme/website", "running"),
+    ]);
+    dom.window.history.replaceState({}, "", "/p/alpha");
+    await mount(<RouteProbe />);
+    await act(async () => {
+      feed?.({ type: "workitem", item: work("stray", "acme/website", "failed") });
+      feed?.({ type: "workitem", item: work("alpha-task", "acme/alpha", "failed") });
+      await Promise.resolve();
+    });
+    Reflect.deleteProperty(globalThis, "Notification");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("#alpha-task");
   });
 
   it("keeps card ownership when a stage reports a different repository", async () => {
@@ -1128,10 +1174,58 @@ describe("mounted project controls", () => {
     expect(host.querySelector(".card-form")?.textContent).toContain("Repository: acme/alpha");
     expect(host.querySelector(".card-form")?.textContent).toContain("Issue: acme/alpha#7");
     expect(host.querySelectorAll(".card-form select")).toHaveLength(2); // Status and Tier
+    await choose('[aria-label="Tier"]', "low"); // an unchanged form sends no PATCH
     await click(must(host.querySelector('button[type="submit"]')));
     const patch: unknown = api.patchCard.mock.calls[0]?.[1];
     expect(patch).toBeDefined();
     expect(patch).not.toHaveProperty("repository_id");
+  });
+
+  it("saves only what the person changed when the card moved while the form was open", async () => {
+    const view = (reloadSignal: number) => (
+      <BacklogView
+        reloadSignal={reloadSignal}
+        projects={catalogProjects(projects, connections)}
+        defaultRepositoryId={1}
+      />
+    );
+    // Criteria the form normalises: untouched, they must not be resent.
+    const criteria = { acceptance_criteria: ["  first  ", "", "second"] };
+    api.fetchCards.mockResolvedValue([{ ...card("alpha-task", 1), ...criteria }]);
+    await mount(view(0));
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    api.fetchCards.mockResolvedValue([{ ...card("alpha-task", 2), ...criteria, status: "done" }]);
+    await mount(view(1));
+    await choose('[aria-label="Tier"]', "low");
+    await click(must(host.querySelector('button[type="submit"]')));
+    expect(api.patchCard.mock.calls).toEqual([["alpha-task", { tier: "low" }]]);
+  });
+
+  it("does not send the repository when the card gained an issue while the form was open", async () => {
+    const view = (reloadSignal: number) => (
+      <BacklogView
+        reloadSignal={reloadSignal}
+        projects={catalogProjects(projects, connections)}
+        defaultRepositoryId={1}
+      />
+    );
+    api.fetchCards.mockResolvedValue([card("alpha-task", 1)]);
+    await mount(view(0));
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    await choose(".card-form select", "beta");
+    api.fetchCards.mockResolvedValue([{ ...card("alpha-task", 1), issue_ref: "acme/alpha#7" }]);
+    await mount(view(1));
+    await choose('[aria-label="Tier"]', "low");
+    await click(must(host.querySelector('button[type="submit"]')));
+    expect(api.patchCard.mock.calls).toEqual([["alpha-task", { tier: "low" }]]);
+  });
+
+  it("sends nothing when the edit form is saved unchanged", async () => {
+    await mount(<BacklogView reloadSignal={0} />);
+    await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+    await click(must(host.querySelector('button[type="submit"]')));
+    expect(api.patchCard).not.toHaveBeenCalled();
+    expect(host.querySelector(".card-form")).toBeNull();
   });
 
   it.each([
@@ -1183,6 +1277,95 @@ describe("mounted project controls", () => {
     await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Add repository")));
     const registry = must(host.querySelector<HTMLSelectElement>("select#add-1-aifactory"));
     expect([...registry.options].map((option) => option.textContent)).toContain("Registry Only");
+  });
+
+  it("hands the connections to the app's planning and pipeline views (#743)", async () => {
+    api.fetchCards.mockResolvedValue([
+      card("alpha-task", 1),
+      CardSchema.parse({
+        ...card("stray", 1),
+        issue_ref: "acme/website#1",
+        repository_id: null,
+        project_id: "alpha",
+      }),
+    ]);
+    api.fetchWorkItems.mockResolvedValue([
+      work("alpha-task", "acme/alpha", "running"),
+      work("stray", "acme/website", "running"),
+    ]);
+    dom.window.history.replaceState({}, "", "/p/alpha/planning");
+    await mount(<App />);
+    expect(host.textContent).toContain("alpha-task");
+    expect(host.textContent).not.toContain("stray");
+    dom.window.history.pushState({}, "", "/p/alpha/pipeline");
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("alpha-task");
+    expect(host.textContent).not.toContain("stray");
+  });
+
+  it("keeps a card with an unregistered issue off the project board (#743)", async () => {
+    api.fetchCards.mockResolvedValue([
+      card("alpha-task", 1),
+      CardSchema.parse({
+        ...card("stray", 1),
+        issue_ref: "acme/website#1",
+        repository_id: null,
+        project_id: "alpha",
+      }),
+    ]);
+    const alpha = catalogProjects(projects, connections)[0];
+    await mount(<PlanningBoard reloadSignal={0} project={alpha} connections={connections} />);
+    expect(host.textContent).toContain("alpha-task");
+    expect(host.textContent).not.toContain("stray");
+    await mount(<BacklogView reloadSignal={0} project={alpha} />);
+    expect(host.textContent).toContain("alpha-task"); // hand-made, no issue: stays
+    expect(host.textContent).not.toContain("stray");
+    await mount(<PlanningBoard reloadSignal={0} connections={connections} />);
+    expect(host.textContent).toContain("stray");
+    expect(host.textContent).toContain("No registered repository");
+    await mount(<BacklogView reloadSignal={0} />);
+    expect(host.textContent).toContain("stray");
+    // One mark: the stray card's, none on the hand-made card.
+    expect(host.textContent.split("No registered repository")).toHaveLength(2);
+  });
+
+  it("gives a user with limited access no 'No registered repository' mark (#743)", async () => {
+    const limited = { ...connections, restricted: true };
+    api.fetchGitConnections.mockResolvedValue(limited);
+    api.fetchCards.mockResolvedValue([
+      CardSchema.parse({
+        ...card("hidden", 1),
+        issue_ref: "acme/secret#1",
+        repository_id: null,
+        project_id: "alpha",
+      }),
+    ]);
+    const alpha = catalogProjects(projects, connections)[0];
+    await mount(<PlanningBoard reloadSignal={0} project={alpha} connections={limited} />);
+    expect(host.textContent).toContain("hidden");
+    expect(host.textContent).not.toContain("No registered repository");
+    await mount(<BacklogView reloadSignal={0} project={alpha} />);
+    expect(host.textContent).toContain("hidden");
+    expect(host.textContent).not.toContain("No registered repository");
+    // Nor in the edit form, for an unpinned card or one pinned to a hidden repository.
+    for (const repository_id of [null, 999]) {
+      api.fetchCards.mockResolvedValue([
+        CardSchema.parse({
+          ...card("hidden", 1),
+          issue_ref: "acme/secret#1",
+          repository_id,
+          project_id: "alpha",
+        }),
+      ]);
+      await mount(<BacklogView reloadSignal={repository_id ?? 0} project={alpha} />);
+      await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Edit")));
+      expect(host.textContent).toContain("Issue: acme/secret#1");
+      expect(host.textContent).not.toContain("plan, code and test are refused");
+      await click(must([...host.querySelectorAll("button")].find((b) => b.textContent === "Cancel")));
+    }
   });
 
   it("shows only the selected project's sync health", async () => {

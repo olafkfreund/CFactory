@@ -55,6 +55,7 @@ export interface Dashboard {
   connectionsLoaded: boolean;
   connectionsError: string | null;
   defaultRepositoryId: number | null | undefined;
+  connections: GitConnections | null;
   setProjectSlug: (slug: string | null) => void;
   busy: boolean;
   live: boolean;
@@ -147,7 +148,8 @@ export function useDashboard(): Dashboard {
     projects: CockpitProject[];
     cards: Card[];
     defaultRepoId: number | null | undefined;
-  }>({ ref: null, project: null, projects: [], cards: [], defaultRepoId: null });
+    connections: GitConnections | null;
+  }>({ ref: null, project: null, projects: [], cards: [], defaultRepoId: null, connections: null });
   const [alarmKey, setAlarmKey] = useState<string | null>(null);
 
   const ingest = useCallback((incoming: WorkItem[]) => {
@@ -162,6 +164,7 @@ export function useDashboard(): Dashboard {
           scope.cards,
           scope.projects,
           scope.defaultRepoId,
+          scope.connections,
         ).some((item) => item.correlation_key === ev.key)
       );
     });
@@ -265,6 +268,7 @@ export function useDashboard(): Dashboard {
     projects,
     cards,
     defaultRepoId: connections?.default_repository_id,
+    connections,
   };
   const items = useMemo(
     () =>
@@ -277,6 +281,7 @@ export function useDashboard(): Dashboard {
               cards,
               projects,
               connections?.default_repository_id,
+              connections,
             )
           : [],
     [
@@ -285,7 +290,7 @@ export function useDashboard(): Dashboard {
       activeProject,
       cards,
       projects,
-      connections?.default_repository_id,
+      connections,
     ],
   );
   const visibleKeys = new Set(items.map((item) => item.correlation_key));
@@ -570,6 +575,7 @@ export function useDashboard(): Dashboard {
     connectionsLoaded: projectsReady,
     connectionsError: effectiveConnectionsError,
     defaultRepositoryId: connections?.default_repository_id,
+    connections,
     setProjectSlug,
     busy,
     live,

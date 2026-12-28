@@ -186,7 +186,7 @@ def _report(client, event_id: str, status: str = "completed", **extra) -> None:
 def _rerunning(client, cards, upstream) -> str:
     """A re-run sent after the marked run reported ``failed`` late."""
     key = _marked(client, cards, upstream)
-    complete(client, "tfactory", "ev-late", status="failed")
+    _report(client, "ev-late", "failed")
     upstream.overrides[RECOVER_PATH] = (200, RECOVERED)
     act(client, key, "test")
     return key

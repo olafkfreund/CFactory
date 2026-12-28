@@ -363,6 +363,8 @@ def list_git_connections(
             _connection_payload(store, row, settings, access) for row in store.connections()
         ],
         "default_repository_id": _default_repository_id(store, access),
+        # True when repositories may be hidden from this caller (#743).
+        "restricted": access.restricted,
         "install_available": install_available(settings),
         "mixed_providers_enabled": settings.mixed_tenant_ui,
     }

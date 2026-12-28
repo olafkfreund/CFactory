@@ -1514,7 +1514,7 @@ def _scoped_items(ctx: ToolContext) -> WorkItemStore:
 
 def _scoped_card_item(
     args: dict[str, Any], ctx: ToolContext
-) -> tuple[Card, WorkItem, bool] | dict[str, Any]:
+) -> tuple[Card, card_scope.CardItem] | dict[str, Any]:
     """The card's repository-scoped view of its work item, or the one not-found error.
 
     Every miss (no card, an investigation card, another repository's card, no
@@ -1530,11 +1530,8 @@ def _scoped_card_item(
         or card_scope.effective_repository_id(ctx.cards, card) != rid
     ):
         return miss
-    item = _scoped_items(ctx).get(card.correlation_key)
-    if item is None:
-        return miss
-    view, filtered = card_scope.scoped_item(ctx.cards, card, item)
-    return card, view, filtered
+    found = card_scope.card_item(ctx.cards, _scoped_items(ctx), card)
+    return miss if found is None else (card, found)
 
 
 def _scoped_read(
@@ -1543,15 +1540,14 @@ def _scoped_read(
     found = _scoped_card_item(args, ctx)
     if isinstance(found, dict):
         return found
-    card, view, filtered = found
+    card, (view, filtered, attempts) = found
     return {
         **render(view),
         "repository_id": _repository_id(args),
         "card_key": card.card_key,
         "filtered": filtered,
         "attempts": {
-            stage: [a.model_dump(mode="json") for a in rows]
-            for stage, rows in card_scope.attempts(view).items()
+            stage: [a.model_dump(mode="json") for a in rows] for stage, rows in attempts.items()
         },
     }
 
@@ -1585,21 +1581,16 @@ def _tool_get_timeline(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
 
 
 def _repository_views(args: dict[str, Any], ctx: ToolContext) -> list[WorkItem] | None:
-    """One scoped view per joined work item in a repository, or None when unscoped."""
+    """One scoped view per work item holding a repository's runs, or None when unscoped."""
     if "repository_id" not in args:
         return None
     rid = _repository_id(args)
-    store = _scoped_items(ctx)
-    joined: dict[str, list[Card]] = {}
-    for card in ctx.cards.joined_for_repository(rid, include_unassigned=True):
-        if card.is_investigation or card_scope.effective_repository_id(ctx.cards, card) != rid:
-            continue
-        joined.setdefault(card.correlation_key or "", []).append(card)
-    views = []
-    for key, (card, *peers) in joined.items():
-        if (item := store.get(key)) is not None:
-            views.append(card_scope.scoped_item(ctx.cards, card, item, repository_peers=peers)[0])
-    return views
+    group = [
+        card
+        for card in ctx.cards.joined_for_repository(rid, include_unassigned=True)
+        if not card.is_investigation and card_scope.effective_repository_id(ctx.cards, card) == rid
+    ]
+    return card_scope.repository_items(ctx.cards, _scoped_items(ctx), group, rid)
 
 
 def _tool_get_rollups(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:

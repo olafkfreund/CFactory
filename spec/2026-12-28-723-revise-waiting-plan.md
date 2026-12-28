@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 723
 intent: intent/2026-12-28-723-revise-waiting-plan.md
 ---

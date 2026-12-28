@@ -199,6 +199,8 @@ Revert the PR. No data or schema change. Text already saved on cards and issues 
   Any change to `card_intake.py` makes CI ask for a new run of the card model.
 - Step 3: `BOARD_TOOL_MARKERS` in `tests/test_board_parity.py` got `revise_plan`: the tool
   name has none of the older markers.
+- Step 1: `version` also covers the card's linked issue. Found in the plan review of RFactory
+  #218: a card linked to another issue after the read would have had the text written there.
 
 ## Evidence
 
@@ -223,6 +225,8 @@ Revert the PR. No data or schema change. Text already saved on cards and issues 
 - O4: `pytest tests/test_plan_process_expected_version.py` → 62 passed in PFactory at c7018c53; an approved, emitted or changed plan answers 409 and is left as it is
 - O5: `pytest tests/test_card_plan_revise.py` → 71 passed, the answer table and the unclear issue write among them
 - O6: `pytest tests/test_card_plan_revise.py` → 71 passed, `pfactory_too_old` among them
+- 1 red: `pytest tests/test_card_plan_revise.py -k linked_to_another` → 1 failed, the revise was sent, before `version` covered the issue
+- 1: `pytest` on the seven test files that name the new calls → 281 passed, with the issue in `version`
 
 ## Review triage
 

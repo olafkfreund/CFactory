@@ -1948,11 +1948,13 @@ def release_revise(store: CardStore, card_key: str, revise_id: str) -> None:
     store.update_stage_runs(card_key, release)
 
 
-def card_plan_version(plan_version: object, description: str | None) -> str | None:
-    """An id of the plan and the card text a person read, or None without the first."""
+def card_plan_version(
+    plan_version: object, description: str | None, issue_ref: str | None = None
+) -> str | None:
+    """An id of the plan, the card text and its linked issue, or None without the first."""
     if not (isinstance(plan_version, str) and plan_version):
         return None
-    return hashlib.sha256(json.dumps([plan_version, description]).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([plan_version, description, issue_ref]).encode()).hexdigest()
 
 
 def _plan_call(  # noqa: PLR0913 — one HTTP step and the transport settings

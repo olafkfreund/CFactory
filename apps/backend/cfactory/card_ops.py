@@ -1287,7 +1287,9 @@ def get_card_plan(  # noqa: PLR0913 — independent authorization and operation 
             **{k: text.get(k) for k in ("title", "description", "criteria")},
         },
         "card_description": card.description,
-        "version": card_plan_version(session and session.get("plan_version"), card.description),
+        "version": card_plan_version(
+            session and session.get("plan_version"), card.description, card.issue_ref
+        ),
         "revisable": reason is None,
         "reason": reason,
     }
@@ -1382,7 +1384,10 @@ def _revise_held_plan(  # noqa: PLR0913 — the held attempt, the new text and t
     session = read_plan(card, held, settings=settings, transport=transport)
     reason = _plan_blocker(session)
     read = session.get("plan_version") if session else None
-    if reason is None and card_plan_version(read, card.description) != expected_version:
+    if (
+        reason is None
+        and card_plan_version(read, card.description, card.issue_ref) != expected_version
+    ):
         reason = "version_mismatch"
     if reason is not None:
         raise _ReviseEndedError("refused", reason, card_updated=False)
@@ -1397,7 +1402,7 @@ def _revise_held_plan(  # noqa: PLR0913 — the held attempt, the new text and t
     return {
         **sent,
         "card_updated": True,
-        "version": card_plan_version(sent["plan_version"], saved.description),
+        "version": card_plan_version(sent["plan_version"], saved.description, saved.issue_ref),
     }
 
 

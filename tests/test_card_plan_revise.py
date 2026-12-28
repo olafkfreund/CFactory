@@ -247,7 +247,8 @@ def test_the_version_covers_the_plan_and_the_card():
     assert version("v1", "text") == version("v1", "text")
     seen = {version("v1", "text"), version("v2", "text"), version("v1", "other")}
     seen |= {version("v1", None), version("v1", ""), version("v1t", "ext")}
-    assert len(seen) == 6
+    seen |= {version("v1", "text", "o/r#1"), version("v1", "text", "o/r#2")}
+    assert len(seen) == 8
     assert version(None, "text") is version("", "text") is None
 
 
@@ -328,6 +329,19 @@ def test_a_plan_that_cannot_be_revised_is_left_alone(
     assert cards.get(key).description == "Card text"
     assert PROCESS not in upstream.paths
     assert "revising" not in _entry(cards, key, "plan")
+
+
+def test_a_card_linked_to_another_issue_after_the_read_is_refused(client, cards, audit, upstream):
+    """The text goes to that issue too, and nobody agreed to that one."""
+    key = _waiting(client, cards, upstream, description="Card text")
+    plan = _read(cards, key, upstream)
+    cards.update(key, {"issue_ref": "o/r#9"})
+
+    result = _revise(cards, audit, key, upstream, plan)
+
+    assert (result["outcome"], result["reason"]) == ("refused", "version_mismatch")
+    assert cards.get(key).description == "Card text"
+    assert PROCESS not in upstream.paths
 
 
 def test_a_revise_changes_the_card_and_then_the_plan(client, cards, audit, upstream):

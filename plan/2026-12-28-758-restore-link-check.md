@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 758
 tiers:
   1: "light - restores one line and adjusts its test, with an existing check"

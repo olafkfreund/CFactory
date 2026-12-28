@@ -185,12 +185,24 @@ def test_apply_status_ignores_joined_investigation(guarded):
             ("post", f"/api/cards/{{key}}/actions/{stage}", None)
             for stage in ("plan", "code", "test", "run")
         ],
+        ("get", "/api/cards/{key}/plan?run_id=r-1", None),
+        (
+            "post",
+            "/api/cards/{key}/actions/revise-plan",
+            {
+                "repository_id": None,
+                "run_id": "r-1",
+                "expected_revision": 1,
+                "expected_version": "v",
+                "description": "New",
+            },
+        ),
     ],
 )
 def test_rest_guards_return_409(guarded, method, path, body):
     cards, _, upstream, client, card = guarded
     assert card is not None
-    response = getattr(client, method)(path.format(key=card.card_key), json=body)
+    response = client.request(method, path.format(key=card.card_key), json=body)
     assert response.status_code == 409
     assert response.json() == {"detail": {"reason": "investigation_card"}}
     _unchanged(cards, card)
@@ -209,6 +221,17 @@ def test_rest_guards_return_409(guarded, method, path, body):
             {"repository_id": 1, "issue_ref": "acme/widgets#1", "body": "hi"},
         ),
         *[(f"cfactory_{stage}_card", {}) for stage in ("plan", "code", "test", "run")],
+        ("cfactory_get_card_plan", {"repository_id": None, "run_id": "r-1"}),
+        (
+            "cfactory_revise_plan",
+            {
+                "repository_id": None,
+                "run_id": "r-1",
+                "expected_revision": 1,
+                "expected_version": "v",
+                "description": "New",
+            },
+        ),
     ],
 )
 def test_mcp_guards_return_tool_error(guarded, tool, arguments):

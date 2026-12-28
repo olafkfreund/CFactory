@@ -72,6 +72,37 @@ def test_the_plans_own_event_settles_and_advances(client, cards, upstream, event
     assert len(upstream.calls) == 2
 
 
+@pytest.mark.parametrize(
+    ("status", "phase", "plan", "code"),
+    [
+        ("emitted", "worker_progress", "dispatched", "queued"),
+        ("failed", "review", "failed", None),
+        ("emitted", "emit", "done", "dispatched"),
+    ],
+)
+def test_only_a_real_end_advances_while_the_plan_is_revised(  # noqa: PLR0913 — fixtures
+    client, cards, upstream, status, phase, plan, code
+):
+    key = _running(client, upstream)
+    entry = _entry(cards, key, "plan")
+    _, held = card_intake.reserve_revise(
+        cards,
+        cards.get(key),
+        run_id=entry["run_id"],
+        expected_revision=entry["revision"],
+        repository_id=entry.get("repository_id"),
+    )
+
+    _send(client, "001-a", status=status, phase=phase)
+    card_intake.release_revise(cards, key, held["revising"]["id"])
+
+    after = _entry(cards, key, "plan")
+    assert (after["status"], "revising" in after) == (plan, False)
+    if code:
+        assert _entry(cards, key, "code")["status"] == code
+    assert len(upstream.calls) == (2 if plan == "done" else 1)
+
+
 @pytest.mark.parametrize("status", ["rejected", "failed"])
 def test_an_ended_plan_without_a_build_blocks_the_card(client, cards, upstream, status):
     key = _running(client, upstream)

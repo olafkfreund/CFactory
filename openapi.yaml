@@ -875,6 +875,94 @@ paths:
         "502": { description: "Refused: `provider_unavailable`." }
         "503": { description: "Refused: `investigations_draining`." }
 
+  /api/cards/{card_key}/plan:
+    parameters:
+      - { name: card_key, in: path, required: true, schema: { type: string } }
+      - { name: run_id, in: query, required: true, schema: { type: string } }
+      - { name: repository_id, in: query, schema: { type: integer } }
+    get:
+      tags: [Cards]
+      summary: Read the plan of one plan attempt (requires `read` and project viewer access)
+      responses:
+        "200":
+          description: The plan as PFactory has it, and the card's description.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  repository_id: { type: integer, nullable: true }
+                  card_key: { type: string }
+                  run_id: { type: string }
+                  revision: { type: integer }
+                  stage_status: { type: string }
+                  plan:
+                    type: object
+                    nullable: true
+                    description: Null when PFactory could not be read.
+                    properties:
+                      status: { type: string, description: PFactory's status of the plan. }
+                      title: { type: string, nullable: true }
+                      description: { type: string, nullable: true }
+                      criteria: { type: array, nullable: true, items: { type: object } }
+                  card_description: { type: string, nullable: true }
+                  version:
+                    type: string
+                    nullable: true
+                    description: Names the plan and the card's description as read here.
+                  revisable: { type: boolean }
+                  reason: { type: string, nullable: true, description: Why it is not revisable. }
+        "403": { description: Insufficient scope or project role. }
+        "404": { description: Card absent or outside the caller's visibility. }
+        "409": { description: "`run_not_found` or `investigation_card`." }
+
+  /api/cards/{card_key}/actions/revise-plan:
+    parameters:
+      - { name: card_key, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [Cards]
+      summary: Change a card and its plan that waits for approval (requires `write` and project member access)
+      description: >-
+        Saves the whole new description on the card, and on its linked issue when it has
+        one, and then has PFactory plan it again. The new plan needs a new approval.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [repository_id, run_id, expected_revision, expected_version, description]
+              properties:
+                repository_id: { type: integer, nullable: true }
+                run_id: { type: string }
+                expected_revision: { type: integer }
+                expected_version: { type: string }
+                description: { type: string, description: The whole new card description. }
+      responses:
+        "200":
+          description: What happened. A refusal is a 200 with `outcome` `refused`.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  repository_id: { type: integer, nullable: true }
+                  card_key: { type: string }
+                  stage: { type: string }
+                  run_id: { type: string }
+                  revision: { type: integer, nullable: true }
+                  outcome: { type: string, enum: [revised, refused, card_only, unconfirmed] }
+                  reason: { type: string, nullable: true }
+                  card_updated:
+                    type: boolean
+                    nullable: true
+                    description: Null when it is not known whether the text was saved.
+                  version: { type: string, nullable: true }
+                  detail: { type: string }
+        "403": { description: Insufficient scope or project role. }
+        "404": { description: Card absent or outside the caller's visibility. }
+        "409": { description: "`investigation_card`." }
+
   /api/cards/{card_key}/actions/issue-state:
     parameters:
       - { name: card_key, in: path, required: true, schema: { type: string } }

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 758
 tiers:
   1: "standard - a few lines in one function, with a test; the function guards links from other people"

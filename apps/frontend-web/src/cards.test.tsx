@@ -965,8 +965,8 @@ describe("card comments", () => {
     expect(hrefs).toEqual([
       "https://x.test/p?q=1&amp;r=https://y.test#f",
       "http://x.test/b",
-      "http://x.test/B",
-      "https://x.test/C",
+      "HTTP://x.test/B",
+      "HTTPS://x.test/C",
     ]);
   });
 

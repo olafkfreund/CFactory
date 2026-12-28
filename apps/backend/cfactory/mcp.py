@@ -2229,7 +2229,9 @@ def _tool_call_error(tool_name: str, exc: Exception, rpc_id: Any) -> dict[str, A
     if tool_name in _NOTES_PUBLICATION_NAMES:
         if isinstance(exc, HTTPException):
             raise exc
-        logger.warning("[cfactory-mcp] notes publication setup failed tool=%s", tool_name)
+        logger.warning(
+            "[cfactory-mcp] notes publication setup failed tool=%s", sanitize_log(tool_name)
+        )
     elif isinstance(exc, HTTPException):
         error = _error(-32000, str(exc.detail), rpc_id)
         error["error"]["data"] = {"status": exc.status_code}

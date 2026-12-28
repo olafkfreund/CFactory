@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 723
 author: olafkfreund
 ---
@@ -63,6 +63,8 @@ Read in code on CFactory `dev` (ba34dbb) and PFactory `dev` (f1675aa9), not run.
 - `verify/` is changed only by `factory verify`.
 
 ## Open questions
+
+None. The owner approved the four suggestions below on 2026-12-28.
 
 1. Should one call change both the card and the plan? Suggested: yes. The person
    approves one change, and the build cannot miss it.

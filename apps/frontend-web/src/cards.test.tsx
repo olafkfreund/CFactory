@@ -952,7 +952,7 @@ describe("card comments", () => {
   it("links only http and https addresses, and keeps the address whole", () => {
     const body = [
       "[a](https://x.test/p?q=1&r=https://y.test#f)",
-      "http://x.test/b HTTP://x.test/B",
+      "http://x.test/b [b](HTTP://x.test/B)",
       "[c](HTTPS://x.test/C)",
       "[d](//x.test/d)",
       "[e](data:text/html,https://x.test)",

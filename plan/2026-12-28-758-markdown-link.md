@@ -67,6 +67,11 @@ None yet.
 
 ## Evidence
 
+- 1 red: `npx vitest run src/cards.test.tsx` with the old `Markdown.tsx` → 1 failed, 86 passed
+- 1: `npx vitest run` → 408 passed
+- 1: `npm run typecheck`, `npm run lint`, `npm run build` → passed, 238 warnings of at most 239
+- O2: `npx vitest run src/cards.test.tsx` → passed, part of the 408 above
+
 ## Review triage
 
 - agy-plan r1: 3 findings

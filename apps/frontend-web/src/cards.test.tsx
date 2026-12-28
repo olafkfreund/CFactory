@@ -949,6 +949,27 @@ describe("card comments", () => {
     expect(html).not.toContain("<a ");
   });
 
+  it("links only http and https addresses, and keeps the address whole", () => {
+    const body = [
+      "[a](https://x.test/p?q=1&r=https://y.test#f)",
+      "http://x.test/b [b](HTTP://x.test/B)",
+      "[c](HTTPS://x.test/C)",
+      "[d](//x.test/d)",
+      "[e](data:text/html,https://x.test)",
+      "[f](JavaScript:alert)",
+    ].join(" ");
+    const html = renderToStaticMarkup(
+      <CommentThread comments={[{ ...at(COMMENTS.comments, 0), body }]} />,
+    );
+    const hrefs = [...html.matchAll(/href="([^"]*)"/g)].map((m) => m[1]);
+    expect(hrefs).toEqual([
+      "https://x.test/p?q=1&amp;r=https://y.test#f",
+      "http://x.test/b",
+      "http://x.test/B",
+      "https://x.test/C",
+    ]);
+  });
+
   it("offers the thread collapsed when the card has one", () => {
     const html = renderToStaticMarkup(
       <CardBody card={{ ...CARD, comment_count: 2 }} busy={false} onMutate={() => undefined} />,

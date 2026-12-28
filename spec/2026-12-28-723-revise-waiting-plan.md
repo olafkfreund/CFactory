@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 723
 intent: intent/2026-12-28-723-revise-waiting-plan.md
 ---
@@ -13,20 +13,10 @@ one write in CFactory. Facts below were read in code, not run.
 
 ### PFactory (PFactory#1316)
 
-- The session answer (`_session_dict`) gains `plan_hash`: `plan.compute_hash()` of
-  the current content, the same hash an approval stores.
-- `PlanUpdateBody` of `POST /api/plan/sessions/{id}/process` gains three optional
-  fields:
-  - `text`: parsed with the intake parser (`ingest/channels.py`). It replaces
-    `description`, `criteria` and `raw_text` together. The title, the channel, the
-    trust mark and the repository stay. `text` together with `description` or
-    `criteria` is a 422.
-  - `expected_plan_hash` and `expected_status`. Given without an edit: 422.
-- `update_plan` checks both right after it reads the session and before it writes.
-  It already runs under `_one_action_at_a_time`, the lock approve uses. For another
-  replica the existing conditional save refuses the write (#758, 409).
-- A mismatch answers 409 with `{code: "plan_mismatch", message, status, plan_hash}`.
-- Without the new fields `/process` behaves as today.
+Its own spec has the details. The session answer gains `plan_version`, which changes with
+any edit, approval or new review. `/process` takes `text` with `expected_version`, and
+checks the version and replaces the whole text inside the admitted run. Another version
+answers 409 `plan_mismatch` and changes nothing.
 
 ### CFactory: read
 
@@ -36,8 +26,8 @@ viewer), with `repository_id` and `run_id`. The answer:
 - the attempt: `run_id`, `revision`, stage status;
 - the plan: `status`, `title`, `description`, `criteria`;
 - `card_description`, the text a change is made to;
-- `version`: a SHA-256 over PFactory's `plan_hash` and the card description. It
-  changes when either changes. It is null when PFactory sends no `plan_hash`;
+- `version`: a SHA-256 over PFactory's `plan_version` and the card description. It
+  changes when either changes. It is null when PFactory sends no `plan_version`;
 - `revisable`, and a `reason` when it is false.
 
 ### CFactory: write
@@ -46,31 +36,36 @@ viewer), with `repository_id` and `run_id`. The answer:
 (scope write, role member). Input: `repository_id`, `run_id`, `expected_revision`,
 `expected_version`, `description` (the whole new card description, not blank).
 
-1. Check the attempt as a stop does: current, same revision, stage `dispatched`,
-   PFactory session id known.
+1. **Reserve the attempt** in one locked write, as a stop does: current, same revision,
+   stage `dispatched`, session id known, no other revise running. It raises the revision and
+   leaves a marker that ends after 2 minutes. While it stands, a stop or a second revise is
+   refused with `revise_in_progress`. A stop that came first wins, because the stage is then
+   no longer `dispatched`.
 2. Read the session. Refuse unless its status is `processed` and the version is the
-   expected one. No `plan_hash`: refuse with `pfactory_too_old`.
-3. Change the card through `card_ops.update_card`, so the linked-issue rules, roles
-   and audit stay the same. A new keyword makes it refuse when the card's description
-   is not the one that was read, instead of its usual retry on the changed card.
-4. Send `text = _brief(card)` of the **saved** card with `expected_plan_hash` and
-   `expected_status: "processed"`.
-5. Write an audit entry for the plan call. The card's plan stage stays `dispatched`;
-   later events settle it as today.
+   expected one. No `plan_version`: refuse with `pfactory_too_old`.
+3. Write the description only, not through `update_card`: that also syncs the issue and can
+   start a build of a `ready` card. The role checks and the linked-issue write are the same
+   functions `update_card` uses. The card is written only if its description, issue and
+   repository are still the ones read and the marker is still ours. An equal description
+   writes nothing.
+4. Send `text = _brief(card)` of the **saved** card with the `plan_version` that was read,
+   only while the marker is still ours.
+5. Remove the marker and write an audit entry. The plan stage stays `dispatched`; later
+   events settle it as today.
 
 | Outcome | Meaning | `card_updated` |
 |---|---|---|
-| `revised` | PFactory planned the new text; the answer has the new `version` | true |
-| `refused` | Refused in step 1 or 2, or the card write was refused; `reason` says why | false |
+| `revised` | PFactory planned the new text; the answer has the new `version` and `revision` | true |
+| `refused` | Refused before anything was written; `reason` says why | false |
 | `card_only` | PFactory answered `plan_mismatch`: the plan was approved or changed during the call and was left as it is | true |
-| `unconfirmed` | Time-out, gateway error or any other answer: read the plan again | true |
+| `unconfirmed` | Time-out, gateway error or any other answer: read the plan again | true, or null when the card or issue write itself was unclear |
 
-The one exception to `false`: when the issue body was written and the card then
-changed, `update_card` already says so. That sentence is passed on as `detail`.
+When the issue body was written and the card then changed, the outcome is `unconfirmed` with
+`card_updated: null` and a `detail` that says the issue was written.
 
-A caller that gets `card_only` or `unconfirmed` reads the plan again. If it still
-waits with the old text, the same description can be sent with the new version: the
-card write is then a no-op and only the plan is sent.
+A caller that gets `card_only` or `unconfirmed` reads the plan again. If it still waits with
+the old text, the same description can be sent with the new version and revision; only the
+plan is then sent.
 
 Neither call approves, dispatches a stage or changes an approved plan.
 
@@ -85,7 +80,10 @@ Neither call approves, dispatches a stage or changes an approved plan.
   judge the new plan.
 - **Discard the session and plan again.** It has no check against an approval in
   between that also covers the text, and it loses the session's history.
-- **Check only the text hash.** An approval does not change it.
+- **Write the card through `update_card`** (the first version of this spec). It always
+  writes, and its hooks can create an issue or start a build.
+- **No reservation** (the first version). A stop could win and the card still change, and two
+  revises could leave the card and the plan with different texts.
 - **Wait longer than 10 seconds.** It would hold the request open, and a clear
   `unconfirmed` plus a read covers it.
 
@@ -94,8 +92,9 @@ Neither call approves, dispatches a stage or changes an approved plan.
 - **Changed card, unchanged plan** (`card_only`, `unconfirmed`). If someone approved
   the old plan in that moment, the build gets the new card text. The answer says so
   in words; CFactory cannot undo it safely, because the issue body may be written too.
-- **Reconnaissance** may change `plan_hash` when the repository moved. The caller then
-  gets a refusal and reads again.
+- **An ordinary card edit** during the call is caught before the card write, not after it.
+  The card and the plan then differ, as after any card edit today. The next read shows both.
+- **A killed CFactory** leaves the marker. It ends after 2 minutes.
 - **Deploy order.** CFactory first is safe: every revise answers `pfactory_too_old`.
 - A failed planning run leaves the PFactory session `failed`. It can't be revised;
   the person stops it and plans the card again.
@@ -109,18 +108,17 @@ Neither call approves, dispatches a stage or changes an approved plan.
 
 ## Verification
 
-- O1: route and MCP tests against a fake PFactory; the version changes with the plan
-  and with the card description.
-- O2: a test asserts the text sent equals `_brief` of the saved card, also when the
-  git host normalised the body. A PFactory test asserts description, criteria and
-  `raw_text` are all replaced.
-- O3: a PFactory test asserts no approval is left after a revise; a CFactory test
-  asserts no approve call and no stage dispatch, also for a `ready` card with a tier.
-- O4: PFactory tests for approve, edit and emit between read and write, with one
-  service and with two replicas on a shared store. CFactory tests for a mismatch in
-  step 2 and during step 4.
-- O5: CFactory tests for time-out, 5xx, plain 409 and an unreadable answer: never
-  `revised`.
-- O6: a CFactory test with a session answer without `plan_hash`: nothing is written.
-- After the deploy: revise a disposable card's waiting plan in production, read it
-  back, then approve a second one during the test and see it refused.
+- O1: route and MCP tests against a fake PFactory; the version changes with the plan and
+  with the card description.
+- O2: the text sent equals `_brief` of the saved card, also when the git host normalised the
+  body. PFactory#1316 proves the whole text is replaced.
+- O3: PFactory#1316 proves no approval is left. CFactory tests assert no approve call and no
+  dispatch, also for a `ready` card of a low tier, and that events and polls during a revise
+  move the stage only on a real end.
+- O4: a mismatch in step 2 and in step 4; a stop before and during a revise; two revises with
+  each order of their sends.
+- O5: time-out, 5xx, plain 409, 200 with `success: false`, an unreadable answer, and an issue
+  write with a lost answer: never `revised`.
+- O6: a session answer without `plan_version`: nothing is written.
+- After the deploy: revise a disposable card's waiting plan in production and read it back,
+  then approve a second one after the read and see the revise refused.

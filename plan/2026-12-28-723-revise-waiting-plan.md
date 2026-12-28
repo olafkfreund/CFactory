@@ -25,6 +25,8 @@ files:
   - tests/test_card_plan_revise.py
   - tests/cards_harness.py
   - tests/test_mcp.py
+  - tests/test_mcp_board_tools.py
+  - tests/test_card_pfactory_event.py
   - tests/test_board_parity.py
   - tests/test_card_access.py
   - tests/test_investigation_guards.py
@@ -41,25 +43,26 @@ first. The manager does all steps in order. PR to `dev`.
 **Read:** `GET /api/cards/{card_key}/plan`, `cfactory_get_card_plan` (scope read, role
 viewer). Input `repository_id`, `run_id`. Answer: `run_id`, `revision`, `stage_status`,
 `plan` (`status`, `title`, `description`, `criteria`), `card_description`, `version`,
-`revisable`, `reason`. `version` is a SHA-256 over PFactory's `plan_hash` and the card
-description, null without a `plan_hash`.
+`revisable`, `reason`. `version` is a SHA-256 over PFactory's `plan_version` and the card
+description, null without a `plan_version`.
 
 **Write:** `POST /api/cards/{card_key}/actions/revise-plan`, `cfactory_revise_plan` (scope
 write, role member). Input `repository_id`, `run_id`, `expected_revision`,
 `expected_version`, `description` (the whole new card description, not blank).
 
+The order: reserve the attempt, read the plan, write the description, send the plan,
+remove the reservation.
+
 | Outcome | Meaning | `card_updated` |
 |---|---|---|
-| `revised` | PFactory planned the new text; the answer has the new `version` | true |
-| `refused` | nothing was sent to the plan; `reason` says why | false |
+| `revised` | PFactory planned the new text; the answer has the new `version` and `revision` | true |
+| `refused` | nothing was written; `reason` says why | false |
 | `card_only` | PFactory answered `plan_mismatch`: the plan was left as it was | true |
-| `unconfirmed` | time-out, gateway error or any other answer: read the plan again | true |
+| `unconfirmed` | any other answer: read the plan again | true, null when the card or issue write was unclear |
 
 Refusal reasons: `run_not_found`, `already_terminal`, `revision_mismatch`,
-`not_waiting`, `no_upstream_id`, `plan_unreadable`, `pfactory_too_old`,
-`version_mismatch`, `description_conflict` and the other codes the card write gives.
-When the issue body was written and the card then changed, `detail` passes on that
-sentence of `update_card`.
+`revise_in_progress`, `not_waiting`, `no_upstream_id`, `plan_unreadable`,
+`pfactory_too_old`, `version_mismatch`, `description_conflict`.
 
 Accepted by the owner with the spec: when the old plan is approved between the two writes,
 it stays approved and the build gets the new card text. The answer says so.
@@ -70,61 +73,70 @@ it stays approved and the build gets the new card text. The answer says so.
 |---|---|---|
 | O1 a caller can read the waiting plan, its status and an id of that version | read tests of steps 1 and 3 | pre-merge |
 | O2 card and plan hold the same new text and PFactory plans again | the `_brief` test of step 2, and PFactory#1316 O2 | pre-merge |
-| O3 the new plan waits for its own approval | the no-approve and no-dispatch test of step 2 | pre-merge |
-| O4 a plan approved, emitted or changed after the read is left as it is, with the reason | mismatch tests of step 2, and PFactory#1316 O3 | pre-merge |
-| O5 a partial or unclear result is never called revised | the answer table test of step 1 | pre-merge |
-| O6 an older PFactory means no change and a clear message | the no-`plan_hash` test of step 2 | pre-merge |
+| O3 the new plan waits for its own approval | the no-approve, no-dispatch and event tests of step 2, and PFactory#1316 O2 | pre-merge |
+| O4 a plan approved, emitted or changed after the read is left as it is, with the reason | mismatch, stop and two-revise tests of steps 1 and 2, and PFactory#1316 O3 | pre-merge |
+| O5 a partial or unclear result is never called revised | the answer table of step 1 and the unclear issue write of step 2 | pre-merge |
+| O6 an older PFactory means no change and a clear message | the no-`plan_version` test of step 2 | pre-merge |
 
 ## Steps
 
 Each step starts with its failing test in `tests/test_card_plan_revise.py`, using the fake
 PFactory of `tests/cards_harness.py`. Record the failure before the code.
 
-1. `apps/backend/cfactory/actions.py` and `card_intake.py`: the two PFactory calls.
+1. `apps/backend/cfactory/actions.py` and `card_intake.py`: the reservation and the two
+   PFactory calls.
    - `actions.py` line 84: add `revise_plan` to `ActionKind`, not to `PROPOSERS`.
    - `card_intake.py`, beside `_discard_plan` (line 1701):
-     - `waiting_plan_refusal(entry, repository_id, run_id, revision)`: the reason code or
-       None, using `_find` with its strict types. Only a current attempt in `dispatched`
-       with a session id passes.
+     - `reserve_revise(store, card, ...)`: one `update_stage_runs` write that uses `_find`
+       with its strict types, raises the revision and sets `revising: {id, at}`. A marker
+       older than 120 seconds counts as gone.
+     - `release_revise(store, card, id)`: removes the marker only when it is ours, past
+       `_merge_run`, like `_release_stop`.
+     - `_reserve_stop` (line 1529): a live marker answers `revise_in_progress`.
      - `read_plan(card, entry)`: GET `PF_SESSION` through `execute_action`. A failed call or
        a body without a status is `plan_unreadable`.
-     - `plan_version(plan_hash, description)`: hash a JSON list of the two, so the
-       border between them is part of the hash.
-     - `send_revision(card, entry, plan_hash)`: POST `PF_SESSION_PROCESS` with
-       `text: _brief(card)`, `expected_plan_hash`, `expected_status: "processed"`. Only a 200
-       whose body has status `processed` and a `plan_hash` is `revised`. Only a 409 whose
-       `detail.code` is `plan_mismatch` is `card_only`. All else is `unconfirmed`.
-   - Tests: the refusal table; the answer table (200 with another status, 200 without a
-     hash, string 409, 422, 500, 502, time-out, non-JSON); the version changes with either
-     input and not otherwise.
-   → verify by `PYTHONPATH=apps/backend pytest tests/test_card_plan_revise.py`
+     - `card_plan_version(plan_version, description)`: hash a JSON list of the two.
+     - `send_revision(card, entry, plan_version)`: POST `PF_SESSION_PROCESS` with
+       `text: _brief(card)` and `expected_version`. `revised` needs `relay["ok"]`, status
+       `processed` and a non-empty string `plan_version`. Only a 409 whose `detail.code` is
+       `plan_mismatch` is `card_only`. All else is `unconfirmed`.
+   - Tests: the refusal table; a stop before and during a revise; a second revise; an expired
+     marker; a release that finds another marker or a settled stage; the answer table (200
+     with `success: false`, another status or no version, string 409, 422, 500, 502,
+     time-out, non-JSON).
+   → verify by `PYTHONPATH=apps/backend pytest tests/test_card_plan_revise.py tests/test_card_stage_actions.py`
    Deps: none
-   Traps: quote the session id in the path as `_discard_plan` does. Do not retry a send.
+   Traps: quote the session id in the path as `_discard_plan` does. Do not retry a send. The
+   marker must not reach `history` or the public stage entry.
    Skills: none
 2. `apps/backend/cfactory/card_ops.py`: `get_card_plan` and `revise_card_plan`, beside
    `stop_card_stage` (line 1124).
    - Both use `_stage_card(..., "plan", access, role)`: viewer to read, member to write.
-   - `update_card` (line 633) gets the keyword `expected_description`. When given, and the
-     current card's description differs, or `store.update(expected=current)` finds a changed
-     card, raise `DescriptionNotSavedError("description_conflict", ...)` before the retry
-     path writes. When the issue body was already written, keep the sentence that says so.
-   - `revise_card_plan`: refusal check, read, status `processed`, `plan_hash` present,
-     version, then `update_card` with `CardUpdate(description=...)`, then `send_revision`
-     with the **returned** card, then one audit entry `revise_card_plan` for the plan call
+   - `revise_card_plan`: reserve, read, status `processed`, `plan_version` present, version,
+     description write, send, release (in a `finally`), one audit entry `revise_card_plan`
      with PFactory's status code, `ok` only for `revised`.
-   - Tests: the text sent equals `_brief` of the saved card, also when the git host
-     returned another body; another version, an approved plan or no `plan_hash` leaves the
-     card, the issue and the plan untouched; the card changes between the read and the
-     write: refused, no plan call; `plan_mismatch` during the send gives `card_only`; a
-     second call with the same description and the new version sends the plan and does not
-     change the card; no approve call and no stage dispatch, also for a `ready` card with
-     tier `low`; a viewer, another tenant and a card in another repository are refused; an
-     investigation card is refused.
-   → verify by `PYTHONPATH=apps/backend pytest tests/test_card_plan_revise.py tests/test_card_access.py`
+   - The description write does not call `update_card`. It calls `_prepare_card_patch` and
+     `_push_description` for the roles and the linked issue, then `store.update` with a
+     `prepare` that refuses when the description, issue, repository or marker is not the one
+     read. No `_github`, no `_intake`. An equal description skips all of it, after the role
+     check. `DescriptionNotSavedError` before the issue write is `refused`; an unclear issue
+     write, or a changed card after a written issue, is `unconfirmed` with
+     `card_updated: null`.
+   - Tests: the text sent equals `_brief` of the saved card, also when the git host returned
+     another body; another version, an approved plan or no `plan_version` leaves the card, the
+     issue and the plan untouched; a card changed between the read and the write; a card
+     changed after a good issue write; an accepted issue write with a lost answer; an empty
+     (`None`) stored description; `plan_mismatch` during the send; a repeat with the same
+     description leaves `updated_at` as it was and only sends the plan; no approve call, no
+     issue created and no dispatch for a `ready` card of tier `low`, in tenant and in grants
+     mode; a viewer, another tenant, another repository and an investigation card.
+   - `tests/test_card_pfactory_event.py`: a progress event, a failed end, a real end and a
+     poll delivered while a revise is paused; only the real end advances queued code, and the
+     release does not undo it.
+   → verify by `PYTHONPATH=apps/backend pytest tests/test_card_plan_revise.py tests/test_card_access.py tests/test_card_pfactory_event.py`
    Deps: 1
-   Traps: `update_card` ends in `_intake`, which may dispatch a `ready` card; if the test
-   shows it does, refuse such a card before the write and record it as a deviation. The
-   default path of `update_card` must not change for other callers.
+   Traps: `store.update(expected=...)` compares the whole card, so a stage event would look
+   like a conflict; use `prepare`. `update_card` itself does not change.
    Skills: none
 3. `routes_cards.py` and `mcp.py`: the two routes and tools.
    - Routes beside `stop_card_stage` (line 606), through `_run_identity_call`, body with
@@ -132,6 +144,8 @@ PFactory of `tests/cards_harness.py`. Record the failure before the code.
      a stop; MCP answers the same.
    - `mcp.py`: tool entries by line 536, `TOOL_SCOPES` by 1305, handlers by 1866 and 2009. A
      missing `repository_id` is passed as `""`, never null.
+   - Tests: a reader may use the read and not the write, on REST and MCP. Add the write to the
+     mutation list in `tests/test_mcp_board_tools.py` (line 164).
    - Add both to `BOARD_OPERATIONS` in `tests/test_board_parity.py` (line 112), and to the
      lists in `tests/test_mcp.py` and `tests/test_investigation_guards.py`.
    - Regenerate `apps/frontend-web/src/api-contract.json` with `scripts/dump_api_contract.py`.
@@ -159,7 +173,7 @@ PFactory of `tests/cards_harness.py`. Record the failure before the code.
 
 ## Tests
 
-`PYTHONPATH=apps/backend pytest tests/test_card_plan_revise.py tests/test_mcp.py tests/test_board_parity.py tests/test_card_access.py tests/test_investigation_guards.py tests/test_card_stage_actions.py`,
+`PYTHONPATH=apps/backend pytest tests/test_card_plan_revise.py tests/test_mcp.py tests/test_mcp_board_tools.py tests/test_board_parity.py tests/test_card_access.py tests/test_investigation_guards.py tests/test_card_stage_actions.py tests/test_card_pfactory_event.py`,
 then the whole suite, all pass. `scripts/dump_api_contract.py --check` passes. Ruff and
 `mypy --strict` add no findings on the changed files. `npm run typecheck` and
 `npm run build` pass.
@@ -178,4 +192,11 @@ None yet.
 
 ## Review triage
 
-None yet.
+- codex-plan r1: 7 findings
+- codex-plan r1 F1 [blocker] A stop can win and the revise still writes the card => fixed (spec/2026-12-28-723-revise-waiting-plan.md)
+- codex-plan r1 F2 [blocker] Two revises can leave card and plan with different texts => fixed (spec/2026-12-28-723-revise-waiting-plan.md)
+- codex-plan r1 F3 update_card can sync an issue, start a build and always writes => fixed (spec/2026-12-28-723-revise-waiting-plan.md)
+- codex-plan r1 F4 No test for events and polls during a revise => fixed (plan/2026-12-28-723-revise-waiting-plan.md)
+- codex-plan r1 F5 A partial or unclear issue write is not defined => fixed (spec/2026-12-28-723-revise-waiting-plan.md)
+- codex-plan r1 F6 A 200 with success false would count as revised => fixed (plan/2026-12-28-723-revise-waiting-plan.md)
+- codex-plan r1 F7 Scope tests and the O3 proof are incomplete => fixed (plan/2026-12-28-723-revise-waiting-plan.md)

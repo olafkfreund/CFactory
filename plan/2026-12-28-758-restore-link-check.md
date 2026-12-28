@@ -70,3 +70,5 @@ None yet.
 - O2: `npx vitest run src/cards.test.tsx` → 87 passed; 3 failed with the check removed
 
 ## Review triage
+
+- agy-diff r1: 0 findings

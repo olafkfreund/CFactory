@@ -94,6 +94,8 @@ ActionKind = Literal[
     # #584: stop one exact stage attempt. Built by cfactory.card_intake.stop_stage
     # after the stop is reserved on the card; it has no entry in PROPOSERS either.
     "stop_stage",
+    # #723: send changed text to a waiting plan. Built by cfactory.card_intake too.
+    "revise_plan",
 ]
 
 

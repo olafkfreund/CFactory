@@ -548,6 +548,16 @@ class StopStageBody(BaseModel):
     mark_ended: StrictBool = False  # #696: a person says the run is over
 
 
+class RevisePlanBody(BaseModel):
+    """The attempt and the version that were read, and the whole new text (#723)."""
+
+    repository_id: StrictInt | None  # required; null for a tenant with no repositories
+    run_id: StrictStr
+    expected_revision: StrictInt
+    expected_version: StrictStr
+    description: StrictStr
+
+
 @router.post("/api/cards/{card_key}/actions/plan")
 def plan_card(card_key: str, deps: Annotated[StageActionDeps, Depends()]) -> dict[str, object]:
     """Send this card to PFactory for planning (RFC-0020 §3.7).
@@ -635,6 +645,65 @@ def stop_card_stage(
             run_id=body.run_id,
             expected_revision=body.expected_revision,
             mark_ended=body.mark_ended,
+            transport=deps.transport,
+            access=deps.access,
+        ),
+    )
+
+
+@router.get("/api/cards/{card_key}/plan")
+def get_card_plan(  # noqa: PLR0913 — FastAPI dependencies
+    card_key: str,
+    run_id: str,
+    store: Annotated[CardStore, Depends(authorized_cards_store)],
+    _scope: Annotated[str | None, Depends(require_scope("read"))],
+    access: Annotated[CardAccess, Depends(card_access_dep)],
+    transport: Annotated[httpx.BaseTransport | None, Depends(action_transport_dep)],
+    repository_id: int | None = None,
+) -> dict[str, object]:
+    """Read the plan PFactory made in one plan attempt, and the card text (#723).
+
+    `version` names both texts as read here; `actions/revise-plan` takes it back.
+    `revisable` is false with a `reason` when that call would be refused. 409
+    `run_not_found` when no plan attempt has that identity."""
+    return _run_identity_call(
+        card_key,
+        lambda: card_ops.get_card_plan(
+            store,
+            card_key,
+            repository_id=repository_id,
+            run_id=run_id,
+            transport=transport,
+            access=access,
+        ),
+    )
+
+
+@router.post("/api/cards/{card_key}/actions/revise-plan")
+def revise_card_plan(
+    card_key: str, body: RevisePlanBody, deps: Annotated[StageActionDeps, Depends()]
+) -> dict[str, object]:
+    """Change a card's description and its plan that waits for approval (#723).
+
+    `description` is the whole new text. It is saved on the card, and on the linked
+    issue when there is one, and then planned again; the plan still needs an approval.
+    `run_id`, `expected_revision` and `expected_version` are the ones read from
+    `GET .../plan`. `outcome` is `revised`; `refused` with a `reason` (nothing was
+    written); `card_only` when the plan was approved or changed during the call and was
+    left as it is; or `unconfirmed`: read the plan again. `card_updated` is null when it
+    is not known whether the text was saved.
+    """
+    return _run_identity_call(
+        card_key,
+        lambda: card_ops.revise_card_plan(
+            deps.store,
+            AuditContext(deps.audit, deps.actor),
+            card_key,
+            repository_id=body.repository_id,
+            run_id=body.run_id,
+            expected_revision=body.expected_revision,
+            expected_version=body.expected_version,
+            description=body.description,
             transport=deps.transport,
             access=deps.access,
         ),

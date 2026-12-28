@@ -45,10 +45,17 @@ from .card_intake import (
     AGENTS,
     STOPPED,
     InvestigationCardError,
+    card_plan_version,
     dispatch_stage,
     find_run,
+    holds_revise,
     maybe_dispatch,
     parse_stage,
+    read_plan,
+    release_revise,
+    reserve_revise,
+    revise_blocker,
+    send_revision,
     start_sequence,
     stop_stage,
 )
@@ -73,6 +80,7 @@ from .github_sync import (
 )
 from .grants import Role
 from .issue_import import import_issues
+from .models import Service
 
 logger = logging.getLogger(__name__)
 
@@ -1233,6 +1241,246 @@ def get_card_stage_run(  # noqa: PLR0913 — independent authorization and opera
         "run_id": run_id,
         **{k: entry.get(k) for k in ("revision", "status", "service", "dispatched_at", "detail")},
         "current": current,
+    }
+
+
+def _plan_blocker(session: dict[str, Any] | None) -> str | None:
+    """Why this PFactory session cannot be revised, or None (#723)."""
+    if session is None:
+        return "plan_unreadable"
+    if session.get("status") != "processed":
+        return "not_waiting"
+    return None if card_plan_version(session.get("plan_version"), None) else "pfactory_too_old"
+
+
+def get_card_plan(  # noqa: PLR0913 — independent authorization and operation inputs
+    store: CardStore,
+    card_key: str,
+    *,
+    repository_id: object,
+    run_id: object,
+    transport: httpx.BaseTransport | None = None,
+    access: CardAccess = TENANT_ACCESS,
+) -> dict[str, object]:
+    """The plan of one attempt, the card text it came from, and a ``version`` of both.
+
+    ``revisable`` says whether :func:`revise_card_plan` would take it, else ``reason``.
+    """
+    card, stage = _stage_card(store, card_key, "plan", access, "viewer")
+    found = find_run(card, stage, run_id, repository_id=repository_id)
+    if found is None:
+        raise StageRefusedError("run_not_found", f"{card_key} has no plan run with that identity")
+    entry, _current = found
+    session = read_plan(card, entry, settings=get_settings(), transport=transport)
+    reason = revise_blocker(card, run_id, repository_id) or _plan_blocker(session)
+    text = session.get("plan") if session else None
+    text = text if isinstance(text, dict) else {}
+    return {
+        "repository_id": repository_id,
+        "card_key": card_key,
+        "run_id": run_id,
+        "revision": entry.get("revision"),
+        "stage_status": entry.get("status"),
+        "plan": session
+        and {
+            "status": session.get("status"),
+            **{k: text.get(k) for k in ("title", "description", "criteria")},
+        },
+        "card_description": card.description,
+        "version": card_plan_version(
+            session and session.get("plan_version"), card.description, card.issue_ref
+        ),
+        "revisable": reason is None,
+        "reason": reason,
+    }
+
+
+class _ReviseEndedError(Exception):
+    """A revise that ends before the plan is sent, with its answer (#723)."""
+
+    def __init__(
+        self, outcome: str, reason: str, detail: str | None = None, *, card_updated: bool | None
+    ) -> None:
+        super().__init__(reason)
+        self.answer = {
+            "outcome": outcome,
+            "reason": reason,
+            "detail": detail,
+            "card_updated": card_updated,
+        }
+
+
+def _write_revised_text(  # noqa: PLR0913 — the card, its new text and who may write it
+    store: CardStore,
+    ctx: AuditContext,
+    card: Card,
+    description: str,
+    revise_id: str,
+    *,
+    transport: httpx.BaseTransport | None,
+    access: CardAccess,
+) -> Card:
+    """Save the text on the card and its linked issue, and nothing else (#723).
+
+    Not :func:`update_card`: that also syncs the issue and can start a build.
+    """
+    fields: dict[str, Any] = {"description": description}
+    _prepare_card_patch(store, ctx, card, fields, access, allow_issue_adoption=False)
+    same = ("description", "issue_ref", "repository_id", "issue_create_attempt")
+    written = False
+
+    def check(now: Card | None) -> None:
+        moved = now is None or any(getattr(now, name) != getattr(card, name) for name in same)
+        if now is not None and not moved and holds_revise(now, revise_id):
+            return
+        if written:
+            raise _ReviseEndedError(
+                "unconfirmed",
+                "description_conflict",
+                "the issue body was written, but the card changed meanwhile and was not",
+                card_updated=None,
+            )
+        raise _ReviseEndedError(
+            "refused",
+            "description_conflict",
+            "the card changed meanwhile; read the plan again",
+            card_updated=False,
+        )
+
+    if description == card.description:
+        saved = store.get(card.card_key)
+        check(saved)
+        return saved or card
+    try:
+        push = _push_description(store, ctx, card, fields, transport)
+    except DescriptionNotSavedError as exc:
+        # A conflict is found before the write; any other failure may be a lost answer.
+        if exc.code == "description_conflict":
+            raise _ReviseEndedError("refused", exc.code, exc.message, card_updated=False) from exc
+        raise _ReviseEndedError("unconfirmed", exc.code, exc.message, card_updated=None) from exc
+    if push is not None:
+        fields["description"], written = push["description"], push["written"]
+    updated = store.update(card.card_key, fields, prepare=check)
+    if updated is None:
+        check(None)
+    return updated or card
+
+
+def _revise_held_plan(  # noqa: PLR0913 — the held attempt, the new text and the seams
+    store: CardStore,
+    ctx: AuditContext,
+    card_key: str,
+    held: dict[str, Any],
+    description: str,
+    expected_version: object,
+    *,
+    transport: httpx.BaseTransport | None,
+    access: CardAccess,
+) -> dict[str, Any]:
+    card = store.get(card_key)
+    if card is None:
+        raise CardNotFoundError(card_key)
+    settings, revise_id = get_settings(), held["revising"]["id"]
+    session = read_plan(card, held, settings=settings, transport=transport)
+    reason = _plan_blocker(session)
+    read = session.get("plan_version") if session else None
+    if (
+        reason is None
+        and card_plan_version(read, card.description, card.issue_ref) != expected_version
+    ):
+        reason = "version_mismatch"
+    if reason is not None:
+        raise _ReviseEndedError("refused", reason, card_updated=False)
+    saved = _write_revised_text(
+        store, ctx, card, description, revise_id, transport=transport, access=access
+    )
+    if not holds_revise(saved, revise_id):
+        raise _ReviseEndedError(
+            "unconfirmed", "revise_expired", "the plan was not sent", card_updated=True
+        )
+    sent = send_revision(saved, held, str(read), settings=settings, transport=transport)
+    return {
+        **sent,
+        "card_updated": True,
+        "version": card_plan_version(sent["plan_version"], saved.description, saved.issue_ref),
+    }
+
+
+def revise_card_plan(  # noqa: PLR0913 — the run identity, the version and the new text
+    store: CardStore,
+    ctx: AuditContext,
+    card_key: str,
+    *,
+    repository_id: object,
+    run_id: object,
+    expected_revision: object,
+    expected_version: object,
+    description: object,
+    transport: httpx.BaseTransport | None = None,
+    access: CardAccess = TENANT_ACCESS,
+) -> dict[str, object]:
+    """Change the card's description, then its waiting plan, to one new text (#723).
+
+    The card comes first, because the build and the test get the card's text.
+    ``outcome`` is ``revised``, ``refused`` (nothing was written), ``card_only`` (the
+    plan was approved or changed during the call and was left as it is) or
+    ``unconfirmed`` (read the plan again). Nothing here approves or dispatches.
+    """
+    card, _stage = _stage_card(store, card_key, "plan", access, "member")
+    store = _checked_git(store, access)
+    result: dict[str, Any]
+    revision = None
+    reason: str | None
+    if not isinstance(description, str) or not description.strip():
+        reason, held = "blank_description", None
+    else:
+        reason, held = reserve_revise(
+            store,
+            card,
+            run_id=run_id,
+            expected_revision=expected_revision,
+            repository_id=repository_id,
+        )
+    if held is None:
+        result = {"outcome": "refused", "reason": reason, "card_updated": False}
+    else:
+        revision = held["revision"]
+        try:
+            result = _revise_held_plan(
+                store,
+                ctx,
+                card_key,
+                held,
+                str(description),
+                expected_version,
+                transport=transport,
+                access=access,
+            )
+        except _ReviseEndedError as exc:
+            result = exc.answer
+        finally:
+            release_revise(store, card_key, held["revising"]["id"])
+    if held is not None:  # the hold itself was a write: it raised the revision
+        ctx.audit.record(
+            actor=ctx.actor,
+            kind="revise_card_plan",
+            correlation_key=card.correlation_key or card_key,
+            target_service=Service.PFACTORY.value,
+            endpoint=f"{ctx.endpoint}/{card_key}",
+            status_code=int(result.get("status_code") or 0),
+            ok=result["outcome"] == "revised",
+        )
+    return {
+        "repository_id": repository_id,
+        "card_key": card_key,
+        "stage": "plan",
+        "run_id": run_id,
+        "revision": revision,
+        "outcome": result["outcome"],
+        "reason": result.get("reason"),
+        "card_updated": result["card_updated"],
+        "version": result.get("version"),
+        **({"detail": result["detail"]} if result.get("detail") else {}),
     }
 
 

@@ -73,6 +73,17 @@ MUTATIONS = [
             "expected_revision": 1,
         },
     ),
+    (
+        "cfactory_revise_plan",
+        {
+            "card_key": "FCT-1",
+            "repository_id": None,
+            "run_id": "r-1",
+            "expected_revision": 1,
+            "expected_version": "v",
+            "description": "New",
+        },
+    ),
     ("cfactory_delete_card", {"card_key": "FCT-1"}),
 ]
 

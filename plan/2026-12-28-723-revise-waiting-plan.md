@@ -211,12 +211,15 @@ Revert the PR. No data or schema change. Text already saved on cards and issues 
 - 3: `ruff check` and `mypy --strict` on the changed files → no new findings
 - 3: `npm run typecheck`, `npx vite build` and `npx vitest run` → pass, 407 tests, with the locked packages
 - 4: `python -c "yaml.safe_load(open('openapi.yaml'))"` → loads, 42 paths
-- O1: `pytest tests/test_card_plan_revise.py` → 70 passed, the read tests among them
-- O2: `pytest tests/test_card_plan_revise.py` → 70 passed, the `_brief` tests among them
+- O1: `pytest tests/test_card_plan_revise.py` → 71 passed, the read tests among them
+- O2: `pytest tests/test_card_plan_revise.py` → 71 passed, the `_brief` tests among them
 - O3: `pytest tests/test_card_plan_revise.py tests/test_card_pfactory_event.py` → passed, no approve, dispatch or issue call
-- O4: `pytest tests/test_card_plan_revise.py` → 70 passed, the mismatch, stop and second-revise tests among them
-- O5: `pytest tests/test_card_plan_revise.py` → 70 passed, the answer table and the unclear issue write among them
-- O6: `pytest tests/test_card_plan_revise.py` → 70 passed, `pfactory_too_old` among them
+- O4: `pytest tests/test_card_plan_revise.py` → 71 passed, the mismatch, stop and second-revise tests among them
+- O2: `pytest tests/test_plan_process_expected_version.py` → 62 passed in PFactory at c7018c53; the whole text is replaced and planned again
+- O3: `pytest tests/test_plan_process_expected_version.py` → 62 passed in PFactory at c7018c53; a revised plan has no approval
+- O4: `pytest tests/test_plan_process_expected_version.py` → 62 passed in PFactory at c7018c53; an approved, emitted or changed plan answers 409 and is left as it is
+- O5: `pytest tests/test_card_plan_revise.py` → 71 passed, the answer table and the unclear issue write among them
+- O6: `pytest tests/test_card_plan_revise.py` → 71 passed, `pfactory_too_old` among them
 
 ## Review triage
 
@@ -228,3 +231,12 @@ Revert the PR. No data or schema change. Text already saved on cards and issues 
 - codex-plan r1 F5 A partial or unclear issue write is not defined => fixed (spec/2026-12-28-723-revise-waiting-plan.md)
 - codex-plan r1 F6 A 200 with success false would count as revised => fixed (plan/2026-12-28-723-revise-waiting-plan.md)
 - codex-plan r1 F7 Scope tests and the O3 proof are incomplete => fixed (plan/2026-12-28-723-revise-waiting-plan.md)
+- codex-diff r1: 8 findings
+- codex-diff r1 F1 [blocker] The MCP tool writes without a human click => rejected: the owner approved this MCP write in the spec; it needs a write scope and never approves a plan, like the existing plan, code and stop tools
+- codex-diff r1 F2 [blocker] The MCP plan tools ignore project grants => fixed (8daa361)
+- codex-diff r1 F3 [blocker] The plan tools block the MCP event loop => fixed (8daa361)
+- codex-diff r1 F4 A card deleted after the issue write answers "no card" => fixed (8daa361)
+- codex-diff r1 F5 A failed issue read is reported as an unclear write => rejected: both raise the same error in github_sync.py, which is not in this plan; the answer errs on the safe side and asks to read again
+- codex-diff r1 F6 A refusal after the hold is not audited => fixed (8daa361)
+- codex-diff r1 F7 The reservation is visible in public card responses => rejected: recorded as a deviation; no call takes the id, and stage_runs already shows the stop's own times
+- codex-diff r1 F8 O2 to O4 need PFactory's own evidence => fixed (plan/2026-12-28-723-revise-waiting-plan.md)

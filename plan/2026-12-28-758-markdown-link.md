@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 758
 tiers:
   1: "standard - a few lines in one function, with a test; the function guards links from other people"
@@ -41,7 +41,7 @@ dismissing the alert (it comes back when the line moves, and the owner decides o
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 no alert on the link | the open code scanning alerts of the pull request's ref do not include `Markdown.tsx` | pre-merge |
+| O1 no alert on the link | alert 173 is closed by the first analysis of `dev`, and the ratchet is green | post-merge |
 | O2 the same addresses | `src/cards.test.tsx`, "links only http and https addresses" | pre-merge |
 
 ## Steps
@@ -52,10 +52,14 @@ dismissing the alert (it comes back when the line moves, and the owner decides o
    Traps: the lint warning count may not grow.
    Skills: none
 
+## Post-merge
+
+1. Read alert 173 and the ratchet on `dev`. A pull request analysis proves nothing here: it reports
+   only on changed lines. If the alert is still open, #758 stays open.
+
 ## Tests
 
-The whole frontend suite, typecheck, lint and build. After the merge: alert 173 is closed on `dev` and the
-ratchet is green.
+The whole frontend suite, typecheck, lint and build.
 
 ## Rollback
 

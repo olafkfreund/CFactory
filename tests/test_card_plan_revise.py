@@ -126,6 +126,8 @@ def test_a_second_revise_and_a_stop_wait_for_the_first(client, cards, upstream):
     _, held = _reserve(cards, key)
 
     assert _reserve(cards, key) == ("revise_in_progress", None)
+    run = client.get(f"/api/cards/{key}/stages/plan/runs/{held['run_id']}").json()
+    assert "revising" not in run
     for entry in (before, held):  # whichever revision the person read
         answer = stop(client, key, entry, "plan")
         assert (answer["outcome"], answer["reason"]) == ("refused", "revise_in_progress")
@@ -355,7 +357,8 @@ def test_another_version_changes_nothing(client, cards, audit, upstream, over):
     assert (result["outcome"], result["reason"]) == ("refused", "version_mismatch")
     assert cards.get(key).description == before
     assert PROCESS not in upstream.paths
-    assert not [r for r in audit.list() if r.kind == "revise_card_plan"]
+    (row,) = (r for r in audit.list() if r.kind == "revise_card_plan")
+    assert (row.ok, row.status_code) == (False, 0)  # the hold raised the revision
 
 
 @pytest.mark.parametrize("text", ["", "  \n", None, 5])
@@ -425,6 +428,23 @@ def test_a_card_changed_after_the_issue_write_is_unconfirmed(
     assert "issue body was written" in result["detail"]
     assert cards.get(key).description == "Theirs"
     assert PROCESS not in upstream.paths
+
+
+def test_a_card_deleted_after_the_issue_write_is_unconfirmed(
+    client, cards, audit, upstream, monkeypatch
+):
+    key = _waiting(client, cards, upstream)
+    plan = _read(cards, key, upstream)
+
+    def write(*_args, **_kwargs):
+        cards.delete(key)
+        return {"written": True, "description": NEW}
+
+    _issue(monkeypatch, write)
+    result = _revise(cards, audit, key, upstream, plan)
+    assert (result["outcome"], result["card_updated"]) == ("unconfirmed", None)
+    assert "issue body was written" in result["detail"]
+    assert [r.ok for r in audit.list() if r.kind == "revise_card_plan"] == [False]
 
 
 @pytest.mark.parametrize(

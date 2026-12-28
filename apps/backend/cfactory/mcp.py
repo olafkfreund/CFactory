@@ -60,7 +60,7 @@ from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from . import card_ops, card_scope, git_config_ops, investigations, projects
-from .access import TENANT_ACCESS, CardAccess, card_access_dep
+from .access import TENANT_ACCESS, CardAccess, authorized_cards_store, card_access_dep
 from .api_deps import action_transport_dep, cards_store_dep
 from .audit import get_audit_store
 from .auth import COCKPIT, READ, WRITE, extract_key, get_keystore, secret_matches
@@ -1958,17 +1958,18 @@ def _tool_get_card_stage_run(args: dict[str, Any], ctx: ToolContext) -> Any:
 
 def _tool_get_card_plan(args: dict[str, Any], ctx: ToolContext) -> Any:
     return card_ops.get_card_plan(
-        ctx.cards,
+        authorized_cards_store(ctx.cards, ctx.access),
         args.get("card_key", ""),
         repository_id=args.get("repository_id", ""),
         run_id=args.get("run_id"),
         transport=ctx.transport,
+        access=ctx.access,
     )
 
 
 def _tool_revise_plan(args: dict[str, Any], ctx: ToolContext) -> Any:
     return card_ops.revise_card_plan(
-        ctx.cards,
+        authorized_cards_store(ctx.cards, ctx.access),
         ctx.audit,
         args.get("card_key", ""),
         repository_id=args.get("repository_id", ""),
@@ -1977,6 +1978,7 @@ def _tool_revise_plan(args: dict[str, Any], ctx: ToolContext) -> Any:
         expected_version=args.get("expected_version"),
         description=args.get("description"),
         transport=ctx.transport,
+        access=ctx.access,
     )
 
 
@@ -2330,10 +2332,14 @@ def _tool_call_error(tool_name: str, exc: Exception, rpc_id: Any) -> dict[str, A
     return _error(-32603, "Internal error", rpc_id)
 
 
+# #723: these wait for PFactory, and take the caller's project role as REST does.
+_PLAN_TEXT_NAMES = {"cfactory_get_card_plan", "cfactory_revise_plan"}
+
 # Besides the catalog reads, tools that block for long enough to stall the event loop.
 _THREADED_NAMES = (
     _INVESTIGATION_NAMES
     | _NOTES_PUBLICATION_NAMES
+    | _PLAN_TEXT_NAMES
     | {"cfactory_get_rollups", "cfactory_get_anomalies", "cfactory_add_card_comment"}
 )
 
@@ -2406,7 +2412,7 @@ async def mcp_endpoint(request: Request) -> Response:  # noqa: PLR0911
         try:
             access = (
                 await run_in_threadpool(_catalog_access, request)
-                if catalog_read or admin_tool
+                if catalog_read or admin_tool or tool_name in _PLAN_TEXT_NAMES
                 else TENANT_ACCESS
             )
             if admin_tool:

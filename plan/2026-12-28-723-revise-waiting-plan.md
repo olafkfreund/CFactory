@@ -190,6 +190,11 @@ Revert the PR. No data or schema change. Text already saved on cards and issues 
 - Step 2: a repeat with the same description does change the card's `updated_at`, because
   taking and giving back the reservation writes the stage record. The test shows instead that
   neither the card's text nor the issue is written.
+- Step 1: while a revise runs, `revising` (an id and a time) is visible in the card's
+  `stage_runs`, like the stop's own times are. It is not in `history` or in the answer for one
+  stage run. No call takes the id. Hiding it needs `cards.py`, which is not in `files:`.
+- Step 3: both MCP tools take the caller's project role, as REST does, and run in the thread
+  pool. The older card tools do neither.
 - Step 3: `BOARD_TOOL_MARKERS` in `tests/test_board_parity.py` got `revise_plan`: the tool
   name has none of the older markers.
 

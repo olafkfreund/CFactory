@@ -1199,3 +1199,40 @@ def test_patch_resolves_target_before_card_lock(board, monkeypatch):
     }
     assert any(name == "git_target_for_card" for name, _ in recorded[after_retarget:])
     assert all(held is False for _, held in recorded)
+
+
+def test_the_plan_tools_obey_the_same_grants_over_rest_and_mcp(board):
+    env = board("plan-tools")
+    body = {
+        "run_id": "r-1",
+        "expected_revision": 1,
+        "expected_version": "v",
+        "description": "New",
+    }
+    for project, reads, writes in (
+        ("editable", 409, 200),
+        ("visible", 409, 403),
+        ("private", 404, 404),
+    ):
+        key = env.store.create(
+            CardCreate(title=project, repository_id=env.repos[project]), project_id=project
+        ).card_key
+        names = {"repository_id": env.repos[project], "run_id": "r-1"}
+        read = env.client.get(f"/api/cards/{key}/plan", params=names, headers=_person())
+        write = env.client.post(
+            f"/api/cards/{key}/actions/revise-plan",
+            json={**names, **body},
+            headers=_person(),
+        )
+        assert (read.status_code, write.status_code) == (reads, writes), (read.text, write.text)
+        arguments = {**names, **body, "card_key": key}
+        got = _tool_result(_tool_call(env, "get_card_plan", arguments={**names, "card_key": key}))
+        put = _tool_call(env, "revise_plan", arguments=arguments).json()
+        if project == "private":
+            assert "no card" in got["error"]
+            assert "no card" in json.dumps(put)
+        else:
+            assert got["reason"] == "run_not_found"
+            assert ("run_not_found" in json.dumps(put)) == (project == "editable")
+            assert ("Insufficient project role" in json.dumps(put)) == (project == "visible")
+    assert env.other_requests == []

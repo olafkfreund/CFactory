@@ -1327,9 +1327,9 @@ def _write_revised_text(  # noqa: PLR0913 — the card, its new text and who may
     same = ("description", "issue_ref", "repository_id", "issue_create_attempt")
     written = False
 
-    def check(now: Card) -> None:
-        moved = any(getattr(now, name) != getattr(card, name) for name in same)
-        if not moved and holds_revise(now, revise_id):
+    def check(now: Card | None) -> None:
+        moved = now is None or any(getattr(now, name) != getattr(card, name) for name in same)
+        if now is not None and not moved and holds_revise(now, revise_id):
             return
         if written:
             raise _ReviseEndedError(
@@ -1347,10 +1347,8 @@ def _write_revised_text(  # noqa: PLR0913 — the card, its new text and who may
 
     if description == card.description:
         saved = store.get(card.card_key)
-        if saved is None:
-            raise CardNotFoundError(card.card_key)
         check(saved)
-        return saved
+        return saved or card
     try:
         push = _push_description(store, ctx, card, fields, transport)
     except DescriptionNotSavedError as exc:
@@ -1362,8 +1360,8 @@ def _write_revised_text(  # noqa: PLR0913 — the card, its new text and who may
         fields["description"], written = push["description"], push["written"]
     updated = store.update(card.card_key, fields, prepare=check)
     if updated is None:
-        raise CardNotFoundError(card.card_key)
-    return updated
+        check(None)
+    return updated or card
 
 
 def _revise_held_plan(  # noqa: PLR0913 — the held attempt, the new text and the seams
@@ -1457,7 +1455,7 @@ def revise_card_plan(  # noqa: PLR0913 — the run identity, the version and the
             result = exc.answer
         finally:
             release_revise(store, card_key, held["revising"]["id"])
-    if result["outcome"] != "refused":
+    if held is not None:  # the hold itself was a write: it raised the revision
         ctx.audit.record(
             actor=ctx.actor,
             kind="revise_card_plan",

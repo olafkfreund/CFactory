@@ -82,3 +82,4 @@ None yet.
 - agy-plan r1 F1 A green pull request check does not prove that the old alert is gone => fixed (plan/2026-12-28-758-markdown-link.md)
 - agy-plan r1 F2 No test with a capital HTTP address => fixed (apps/frontend-web/src/cards.test.tsx)
 - agy-plan r1 F3 The build is not in the list of checks => fixed (plan/2026-12-28-758-markdown-link.md)
+- agy-diff r1: 0 findings

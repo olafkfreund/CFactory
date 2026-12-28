@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 763
 intent: intent/2026-12-28-763-card-follows-its-runs.md
 ---

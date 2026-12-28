@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 763
 spec: spec/2026-12-28-763-card-follows-its-runs.md
 tiers:

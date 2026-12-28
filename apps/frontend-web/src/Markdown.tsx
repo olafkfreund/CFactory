@@ -26,7 +26,10 @@ const grp = (m: RegExpExecArray, i: number): string => m[i] ?? "";
 // A URL we are willing to put in an href. Anything else (javascript:, data:, a
 // protocol-relative //host) stays inert text.
 function safeHref(url: string): string | null {
-  return /^https?:\/\//i.test(url) ? url : null;
+  // The fixed start is what CodeQL recognises as safe; a test on `url` alone is not (#758).
+  if (/^https:\/\//i.test(url)) return `https://${url.slice("https://".length)}`;
+  if (/^http:\/\//i.test(url)) return `http://${url.slice("http://".length)}`;
+  return null;
 }
 
 function link(href: string, text: string, key: string): ReactNode {

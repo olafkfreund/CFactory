@@ -195,6 +195,8 @@ Revert the PR. No data or schema change. Text already saved on cards and issues 
   stage run. No call takes the id. Hiding it needs `cards.py`, which is not in `files:`.
 - Step 3: both MCP tools take the caller's project role, as REST does, and run in the thread
   pool. The older card tools do neither.
+- Step 1: `verify/ledger.tsv` and `verify/history.tsv` are changed too and are not in `files:`.
+  Any change to `card_intake.py` makes CI ask for a new run of the card model.
 - Step 3: `BOARD_TOOL_MARKERS` in `tests/test_board_parity.py` got `revise_plan`: the tool
   name has none of the older markers.
 
@@ -202,6 +204,7 @@ Revert the PR. No data or schema change. Text already saved on cards and issues 
 
 - 1 red: `pytest tests/test_card_plan_revise.py` → 40 failed, on the unchanged code
 - 1: `pytest tests/test_card_plan_revise.py tests/test_card_stage_actions.py tests/test_card_stage_rerun.py tests/test_card_stage_discard_status.py` → 206 passed
+- 1: `factory verify run model-cfactory-card-lifecycle` → holds
 - 2 red: `pytest tests/test_card_plan_revise.py` → 27 failed, 40 passed, with dev's `card_ops.py`
 - 2: `pytest tests/test_card_plan_revise.py tests/test_card_pfactory_event.py` → 107 passed
 - 2: `pytest tests/test_card_plan_revise.py` with one guard removed at a time → 4 failed without the check of the card at the write, 2 without the version check, 1 without the stop refusal

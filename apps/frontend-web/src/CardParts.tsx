@@ -598,6 +598,7 @@ export function CardBody({
               {s} · {run.status}
               {run.status === "stopped" && run.marked_ended === true && " · marked ended, not confirmed"}
               {run.reran === true && " · re-ran the earlier snapshot"}
+              {s === "plan" && run.status === "dispatched" && typeof run.detail === "string" && run.detail && ` · ${run.detail}`}
             </span>
           );
         })}

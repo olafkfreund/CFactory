@@ -12,9 +12,10 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from cards_harness import Upstream
+from cards_harness import CONTRACT, Upstream
 from cfactory import card_intake
 from cfactory.adapters.aifactory import AIFactoryAdapter
+from cfactory.adapters.pfactory import PFactoryAdapter
 from cfactory.adapters.tfactory import TFactoryAdapter
 from cfactory.card_intake import (
     AIFACTORY_INTAKE_ENDPOINT,
@@ -150,6 +151,28 @@ def test_the_whole_chain_finishes_the_card(client, cards, upstream):
     assert _entry(cards, key, "test")["upstream_project"] == TF_PROJECT
     # One paid build, one paid verification, and the latter is AIFactory's.
     assert upstream.paths == [PFACTORY_INTAKE_ENDPOINT, AIFACTORY_INTAKE_ENDPOINT]
+
+
+def test_the_owner_only_approves(client, cards, poll, upstream):
+    """Run, then one approval in PFactory: the approved plan is built (#762, #764)."""
+    key = _card(client, tier="hard")["card_key"]
+    act(client, key, "run")
+    assert upstream.payload_for(PFACTORY_INTAKE_ENDPOINT)["process"] is True
+
+    session = {"session_id": SESSION, "correlation_key": ISSUE_KEY}
+    poll(
+        _listing(PFactoryAdapter, {**session, "status": "processed", "board_state": "human_review"})
+    )
+    assert _states(cards, key) == (["dispatched", "queued", "queued"], "in_progress")
+    assert _entry(cards, key, "plan")["detail"] == "waits for your approval"
+
+    poll(_listing(PFactoryAdapter, {**session, "status": "approved", "board_state": "done"}))
+    assert upstream.contract_reads == [f"/api/plan/sessions/{SESSION}/emit-contract"]
+    assert upstream.payload_for(AIFACTORY_INTAKE_ENDPOINT)["contract"] == CONTRACT
+
+    _built(client)
+    _tested(client)
+    assert _states(cards, key) == (["done", "done", "done"], "done")
 
 
 def test_a_failed_verdict_blocks_the_card_and_says_why(client, cards):

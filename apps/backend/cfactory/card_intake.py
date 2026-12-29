@@ -58,6 +58,7 @@ from sqlalchemy.orm import Session
 from . import card_scope
 from .actions import (
     PF_SESSION,
+    PF_SESSION_CONTRACT,
     PF_SESSION_DISCARD,
     PF_SESSION_PROCESS,
     RECOVER_ENDPOINT,
@@ -336,6 +337,7 @@ def prepare_stage(
                 "title": card.title,
                 "category": "software",
                 "channel": "cfactory",
+                "process": True,  # plan it now; the approval stays with a person (#762)
                 "text": _brief(card),
                 **qualified,
             },
@@ -748,6 +750,9 @@ _NO_BUILD_BRANCH = (
     " (the branch of this card's build is unknown, so nothing was sent: the default"
     " branch does not hold the build. Start this test in TFactory with the build's branch)"
 )
+_NO_CONTRACT = (
+    " (nothing was sent: the approved plan could not be read; {}. Press Run to try again)"
+)
 _RERUN_NOTE = "TFactory re-ran the earlier task: its spec and source are those of that run"
 
 
@@ -930,6 +935,39 @@ def _build_branch(
     return f"aifactory/{spec}"
 
 
+def _approved_contract(
+    card: Card, *, settings: Settings, transport: httpx.BaseTransport | None
+) -> tuple[dict[str, Any] | None, str]:
+    """The signed contract of the card's approved plan, or why the build must wait (#764).
+
+    ``(None, "")`` for a card that was never planned: it is built from its own text.
+    """
+    plan = _entry(_runs(card), Stage.PLAN.value)
+    sid = _session_id(plan)
+    if plan.get("status") != DONE or not sid:
+        return None, ""
+    action = PreparedAction(
+        kind="dispatch_card",
+        correlation_key=card.correlation_key or card.card_key,
+        target_service=Service.PFACTORY.value,
+        method="POST",
+        endpoint=PF_SESSION_CONTRACT.format(sid=quote(str(sid), safe="")),
+        payload={"dry_run": True},  # signs it and sends it nowhere
+        rationale=f"Read the approved plan of {card.card_key}",
+    )
+    relay = execute_action(action, settings=settings, transport=transport)
+    body = relay.get("body")
+    if not relay.get("ok") or not isinstance(body, dict):
+        return None, _NO_CONTRACT.format("PFactory did not give it")
+    if body.get("status") not in _PLAN_ACCEPTED:
+        return None, _NO_CONTRACT.format(f"the plan is {body.get('status')}, not approved")
+    result = body.get("contract_result")
+    contract = result.get("contract") if isinstance(result, dict) and result.get("ok") else None
+    if not isinstance(contract, dict) or not contract.get("approval"):
+        return None, _NO_CONTRACT.format("it is not complete or not signed")
+    return contract, ""
+
+
 def _relay_dispatch(  # noqa: PLR0913 — the attempt and the transport settings
     stage: Stage,
     card: Card,
@@ -957,6 +995,13 @@ def _relay_dispatch(  # noqa: PLR0913 — the attempt and the transport settings
             identity["build_ref"] = branch  # ``ref`` is the upstream's own id
         text = str(action.payload.get("spec_text"))
         identity["spec_sha"] = hashlib.sha256(text.encode()).hexdigest()
+    if stage is Stage.CODE:
+        contract, why = _approved_contract(card, settings=settings, transport=transport)
+        if why:
+            return {"ok": False, "status_code": 0}, None, why
+        if contract:
+            payload = {**action.payload, "contract": contract}
+            action = action.model_copy(update={"payload": payload})
     result = execute_action(action, settings=settings, transport=transport)
     if stage is Stage.TEST and result.get("status_code") == 409:  # noqa: PLR2004
         # TFactory still holds the workspace of the stopped attempt.
@@ -3028,6 +3073,34 @@ def _held(
     return bool(result) and now - since >= _POLL_GRACE
 
 
+_WAITS_APPROVAL = "waits for your approval"
+_WAITS_REVISION = "waits for you: the review found problems in the plan"
+
+
+def _note_waiting(store: CardStore, card: Card, entry: dict[str, Any], item: AdapterItem) -> None:
+    """Say on the plan stage that it waits for a person, and for what (#762)."""
+    note = None
+    if item.status == "human_review" and not item.result:
+        blocked = (item.review or {}).get("gates_passed") is False
+        note = _WAITS_REVISION if blocked else _WAITS_APPROVAL
+    if entry.get("detail") == note or entry.get("detail") not in (
+        None,
+        _WAITS_APPROVAL,
+        _WAITS_REVISION,
+    ):
+        return
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        current = _entry(runs, Stage.PLAN.value)
+        same = all(current.get(k) == entry.get(k) for k in ("run_id", "status", "detail"))
+        if not same:
+            return None
+        runs[Stage.PLAN.value] = {**current, "detail": note}
+        return runs, {}
+
+    store.update_stage_runs(card.card_key, mutate)
+
+
 def _find_adopted(
     cards: CardStore,
     card: Card,
@@ -3113,7 +3186,11 @@ def apply_polled(
         view = WorkItem(correlation_key=key).model_copy(update={service.value: state})
         try:
             result = found[0].result if _fresh(entry, found[0]) else None
-            if not _held(store, card, stage, entry, result):
+            if stage is Stage.PLAN:
+                _note_waiting(store, card, entry, found[0])
+            # An approval sends no event, so there is none to wait for (#762).
+            approved = stage is Stage.PLAN and is_done(result)
+            if not approved and not _held(store, card, stage, entry, result):
                 continue
             applied: list[str] = []
             settled = _settle(store, card, view, applied, polled=True)

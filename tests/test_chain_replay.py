@@ -105,27 +105,29 @@ def _tested(client, outcome="success", project=TF_PROJECT, key=BUILD_KEY, **extr
     )
 
 
-def _listing(cls, **row):
+def _listing(cls, *rows):
     adapter = cls("http://upstream.invalid")
-    adapter._get_json = lambda _path: [{"updated_at": _now(1), **row}]
+    now = _now()
+    adapter._get_json = lambda _path: [{"updated_at": now, **row} for row in rows]
     return adapter
 
 
 def _pull_request_open():
     return _listing(
-        AIFactoryAdapter, id=BUILD, status="human_review", reviewReason="awaiting_merge"
+        AIFactoryAdapter,
+        {"id": BUILD, "status": "human_review", "reviewReason": "awaiting_merge"},
     )
 
 
-def _verified(project=TF_PROJECT, key=BUILD_KEY):
-    return _listing(
-        TFactoryAdapter,
-        spec_id=SPEC,
-        project_id=project,
-        status="triaged",
-        outcome="success",
-        correlation_key=key,
-    )
+def _verified(project=TF_PROJECT, key=BUILD_KEY, status="triaged", spec_id=SPEC):
+    row = {
+        "spec_id": spec_id,
+        "project_id": project,
+        "status": status,
+        "outcome": "success",
+        "correlation_key": key,
+    }
+    return _listing(TFactoryAdapter, row)
 
 
 def _states(cards, key):
@@ -161,11 +163,12 @@ def test_polling_alone_finishes_the_card(client, cards, poll, upstream, monkeypa
     """Every event after the plan's is lost, and the test ended before the build settled."""
     monkeypatch.setattr(card_intake, "_POLL_GRACE", timedelta(0))
     key = _planned(client)
+    ended_before_the_card_knew = _verified()
 
     poll(_pull_request_open())
     assert _states(cards, key) == (["done", "done", "dispatched"], "in_progress")
 
-    poll(_verified())
+    poll(ended_before_the_card_knew)
     assert _states(cards, key) == (["done", "done", "done"], "done")
     assert TFACTORY_INTAKE_ENDPOINT not in upstream.paths
 
@@ -244,3 +247,81 @@ def test_a_stop_before_the_run_is_known_reaches_no_other_run(client, cards, upst
 
     assert answer["reason"] == "no_upstream_id"
     assert len(upstream.calls) == sent
+
+
+@pytest.mark.parametrize("action", ["test", "run"])
+def test_a_press_after_the_build_follows_the_started_test(client, cards, upstream, action):
+    """A build sent on its own has no queued test; a press must not pay for a second."""
+    key = _planned(client)
+
+    def forget(runs):
+        runs.pop("test")
+        return runs, {}
+
+    cards.update_stage_runs(key, forget)
+    _built(client)
+    act(client, key, action)
+
+    assert _entry(cards, key, "test")["adopted"] is True
+    assert TFACTORY_INTAKE_ENDPOINT not in upstream.paths
+
+    stop(client, key, _entry(cards, key, "test"), "test", mark_ended=True)
+    aged = {**_entry(cards, key, "test"), "status": "stopped", "stop_relay_at": None}
+    cards.update_stage_runs(key, lambda runs: ({**runs, "test": aged}, {}))
+    act(client, key, "test")
+    assert upstream.paths[-1] == TFACTORY_INTAKE_ENDPOINT  # the person's own run
+
+
+def test_two_cards_on_one_build_get_no_stop_target(client, cards, poll, monkeypatch):
+    monkeypatch.setattr(card_intake, "_POLL_GRACE", timedelta(0))
+    first, second = _planned(client), _card(client, tier="hard")["card_key"]
+    _built(client)
+    copied = cards.get(first).stage_runs
+    cards.update_stage_runs(second, lambda _runs: (copied, {"status": "in_progress"}))
+
+    poll(_verified())
+    _tested(client)
+
+    for key in (first, second):
+        assert _entry(cards, key, "test")["upstream_id"] is None
+        assert _entry(cards, key, "test")["status"] == "dispatched"
+
+
+def test_a_foreign_verdict_on_the_cards_own_key_is_not_taken(client, cards):
+    key = _planned(client)
+    _built(client)
+
+    _tested(client, "human_review", project="other", key=cards.get(key).correlation_key)
+
+    assert _states(cards, key) == (["done", "done", "dispatched"], "in_progress")
+
+
+def test_only_the_adopted_spec_names_the_project(client, cards, poll):
+    key = _planned(client)
+    _built(client)
+
+    poll(_verified(spec_id=BUILD))
+
+    assert _entry(cards, key, "test")["upstream_project"] is None
+
+
+def test_a_failed_verdict_stands_when_the_build_reports_again(client, cards):
+    key = _planned(client)
+    _built(client)
+    _tested(client, "human_review")
+
+    _event(client, "aifactory", cards.get(key).correlation_key, BUILD, "completed", phase="act")
+
+    assert _states(cards, key) == (["done", "done", "failed"], "blocked")
+
+
+def test_a_run_that_comes_late_takes_the_warning_back(client, cards, poll, monkeypatch):
+    monkeypatch.setattr(card_intake, "_ADOPT_WAIT", timedelta(0))
+    key = _planned(client)
+    _built(client)
+    poll(_verified(project="other", key=f"af-other:{SPEC}"))
+    assert "reported no test run" in _entry(cards, key, "test")["detail"]
+
+    poll(_verified(status="generating"))
+
+    assert _entry(cards, key, "test")["detail"] == "started by AIFactory"

@@ -1370,6 +1370,8 @@ def dispatch_stage(  # noqa: PLR0913 — independent dispatch inputs
     refusal = _repository_refusal(card, target) or refuse_reason(card, stage, project_id=project_id)
     if refusal is not None:
         return _refused(refusal, stage)
+    if stage is Stage.TEST and _awaits_handed_over(_runs(card)):
+        return _adopt_test(store, card)
     action = prepare_stage(
         card,
         stage,
@@ -2178,6 +2180,8 @@ def _other_task(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     An attempt with no recorded id cannot be told apart, so it is not one."""
     slice_ = getattr(item, STAGE_SERVICE[stage].value)
     reported = getattr(slice_, "task_id", None)
+    if _unnamed(entry):  # #763: its own report names it first, by the build's key
+        return bool(reported)
     sent = {entry.get("upstream_id"), entry.get("listed_id")} - {None, ""}
     if not sent or not reported:
         return False
@@ -2213,6 +2217,11 @@ def _not_this_cards(item: WorkItem, runs: dict[str, Any], event: CompletionEvent
         update={"task_id": event.task_id, "extra": {"project_id": event.project_id}}
     )
     return _other_task(item.model_copy(update={name: sent_by}), stage, entry)
+
+
+def _reported(item: WorkItem, stage: Stage) -> bool:
+    """Whether the item has any report of the stage's service."""
+    return bool(getattr(item, STAGE_SERVICE[stage].value).status)
 
 
 def _with_status(item: WorkItem, stage: Stage, status: str | None) -> WorkItem:
@@ -2392,8 +2401,6 @@ def _advance(
         )
         return written or card
     nxt = next((s for s in SEQUENCE if states[s] == QUEUED), None)
-    if nxt is Stage.TEST and _entry(runs, Stage.CODE.value).get("hands_over"):
-        card, nxt = _adopt_test(store, card), None
     if nxt is None:
         return card
     result = dispatch_stage(
@@ -2406,25 +2413,54 @@ def _advance(
     return store.get(card.card_key) or card
 
 
+# A build is handed over within minutes of its end; after this the card says it was not.
+_ADOPT_WAIT = timedelta(minutes=15)
+_NOT_STARTED = (
+    "AIFactory reported no test run for this build. Check the hand-over in AIFactory;"
+    " to test it from here, stop this stage and press Test"
+)
+_ADOPTED = "started by AIFactory"
+
+
 def _hands_over(stage: Stage, body: Any) -> bool:
     """Whether the build's intake answer says AIFactory starts its test (#763)."""
     return stage is Stage.CODE and isinstance(body, dict) and body.get("tfactory_handoff") is True
 
 
-def _adopt_test(store: CardStore, card: Card) -> Card:
+def _awaits_handed_over(runs: dict[str, Any]) -> bool:
+    """Whether the test AIFactory starts for the current build is still to be adopted (#763).
+
+    False once this build had a test attempt, an adopted one included: a person who
+    stopped that one and presses Test gets a run of their own.
+    """
+    code, test = _entry(runs, Stage.CODE.value), _entry(runs, Stage.TEST.value)
+    if code.get("status") != DONE or not code.get("hands_over"):
+        return False
+    if test.get("status") == QUEUED and not _still_waits(test):
+        return False  # a send of it may be on its way
+    built = str(code.get("dispatched_at"))
+    attempts = [test, *(h for h in test.get("history") or [] if isinstance(h, dict))]
+    return all(str(a.get("dispatched_at") or "") < built for a in attempts)
+
+
+def _adopt_test(store: CardStore, card: Card) -> dict[str, Any]:
     """Take over the test AIFactory starts for the build it just finished (#763).
 
     A send of our own would be a second paid run. TFactory's project is not known yet,
     so there is no ``upstream_id``: a spec id alone may be another project's run, and a
     stop must not reach that. :func:`_name_adopted` fills both in.
     """
+    adopted = False
 
     def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        nonlocal adopted
         code, test = _entry(runs, Stage.CODE.value), _entry(runs, Stage.TEST.value)
         spec_id = str(code.get("upstream_id") or "").rpartition(":")[2]
-        if code.get("status") != DONE or not _still_waits(test) or not spec_id:
+        if not _awaits_handed_over(runs) or not spec_id:
             return None  # stopped, sent or replaced since it was read
-        adopted = {
+        queued = test.get("status") == QUEUED and test.get("run_id")
+        fields = {
+            "run_id": test["run_id"] if queued else str(uuid4()),
             "service": Service.TFACTORY.value,
             "status": DISPATCHED,
             "adopted": True,
@@ -2436,12 +2472,26 @@ def _adopt_test(store: CardStore, card: Card) -> Card:
             "upstream_id": None,
             "upstream_project": None,
             "repository_id": code.get("repository_id"),
-            "detail": "started by AIFactory",
+            "detail": _ADOPTED,
         }
-        runs[Stage.TEST.value] = _merge_run(test, adopted)
+        merged = _merge_run(test, fields)
+        if merged is None:
+            return None  # a stop is on its way
+        adopted = True
+        runs[Stage.TEST.value] = merged
         return runs, {"status": "in_progress"}
 
-    return store.update_stage_runs(card.card_key, mutate) or store.get(card.card_key) or card
+    store.update_stage_runs(card.card_key, mutate)
+    return {
+        "dispatched": adopted,
+        "ok": adopted,
+        "stage": Stage.TEST.value,
+        "target_service": Service.TFACTORY.value,
+        "status_code": 0,  # nothing was sent
+        "reason": _ADOPTED if adopted else "superseded: the stage changed; read the card again",
+        "correlation_key": card.correlation_key,
+        **({} if adopted else {"unclaimed": True}),  # read by _advance
+    }
 
 
 def _unnamed(entry: dict[str, Any]) -> bool:
@@ -2449,21 +2499,27 @@ def _unnamed(entry: dict[str, Any]) -> bool:
     return bool(entry.get("adopted")) and not entry.get("upstream_project")
 
 
-def _name_adopted(store: CardStore, card: Card, spec_id: str, project: str) -> Card:
-    """Record the TFactory project of an adopted test, seen for the first time (#763).
+def _name_adopted(store: CardStore, card: Card, project: str) -> Card | None:
+    """The card once its adopted test has the TFactory project its run was seen in
+    (#763), or None when the attempt was replaced or named otherwise since it was read.
 
     The revision stays, as in :func:`_held`: a person's stop is not refused for it.
     """
+    seen = _entry(_runs(card), Stage.TEST.value)
 
     def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
         entry = _entry(runs, Stage.TEST.value)
-        if not _unnamed(entry) or entry.get("listed_id") != spec_id:
+        if not _unnamed(entry) or entry.get("run_id") != seen.get("run_id"):
             return None
-        named = {"upstream_id": spec_id, "upstream_project": project}
-        runs[Stage.TEST.value] = {**entry, **named}
+        detail = _ADOPTED if entry.get("detail") == _NOT_STARTED else entry.get("detail")
+        named = {"upstream_id": entry["listed_id"], "upstream_project": project}
+        runs[Stage.TEST.value] = {**entry, **named, "detail": detail}
         return runs, {}
 
-    return store.update_stage_runs(card.card_key, mutate) or store.get(card.card_key) or card
+    after = store.update_stage_runs(card.card_key, mutate) or store.get(card.card_key)
+    entry = _entry(_runs(after), Stage.TEST.value) if after else {}
+    same = entry.get("run_id") == seen.get("run_id") and entry.get("upstream_project") == project
+    return after if same else None
 
 
 def _claim(
@@ -2702,9 +2758,14 @@ def _event_card(  # noqa: PLR0913 — apply_status's own collaborators
     """
     holders = _run_holders(cards, event, settings)
     if event is not None and event.service is Service.TFACTORY and len(holders) == 1:
-        own = cards.scoped(holders[0].tenant_id)
-        holders = [_name_adopted(own, holders[0], event.task_id, str(event.project_id))]
-    keyed = any(c.correlation_key == item.correlation_key for c in holders)
+        [held] = holders
+        if _unnamed(_entry(_runs(held), Stage.TEST.value)):
+            named = _name_adopted(cards.scoped(held.tenant_id), held, str(event.project_id))
+            if named is None:
+                return None  # another attempt now; the poll settles what is left
+            holders = [named]
+    # With a holder on another key too, the key does not break the tie.
+    keyed = bool(holders) and all(c.correlation_key == item.correlation_key for c in holders)
     if event is None or not holders or (keyed and event.service is not Service.PFACTORY):
         return _card_for_event(cards, item.correlation_key, event)
     # #704: the run alone decides, never the key. Two holders: nobody's. A
@@ -2794,6 +2855,9 @@ def apply_status(  # noqa: PLR0913
             elif entry.get("status") in (DONE, FAILED) and _other_task(item, stage, entry):
                 # #737: nor does it move a finished stage; the record stands.
                 seen = _with_status(seen, stage, _RECORD_SLICE[entry["status"]])
+            elif entry.get("status") in (DONE, FAILED) and not _reported(item, stage):
+                # #763: it reported on its own key, so this item does not know of it.
+                seen = _with_status(seen, stage, _RECORD_SLICE[entry["status"]])
         return card_status_for(seen, remaining=owed, refused=_holds_refused(runs, seen))
 
     status = status_for(_runs(advanced))
@@ -2869,6 +2933,11 @@ def _never_sent(attempt: dict[str, Any]) -> bool:
     return not attempt.get("claimed_at") and not attempt.get("dispatched_at")
 
 
+def _by_key(entry: dict[str, Any]) -> str:
+    """What stands in :func:`_claims` for the project of an unnamed adopted test (#763)."""
+    return f"build {entry.get('ref')}"
+
+
 def _claims(
     rows: list[tuple[Card, bool]],
 ) -> dict[tuple[Service, str, str | None], set[tuple[str, str, Stage]]]:
@@ -2894,10 +2963,10 @@ def _claims(
                 ):
                     attempts = []
                 attempts += [a for a in history if a.get("dispatched_at")]
-                # #763: an adopted run is claimed by its build's key until it has a project.
-                attempts = [a for a in attempts if not _unnamed(a)]
             for attempt in attempts:
                 project = attempt.get("upstream_project") if service is Service.TFACTORY else None
+                if _unnamed(attempt):
+                    project = _by_key(attempt)
                 for i in _listed_ids(card, stage, attempt):
                     owners = claims.setdefault((service, i, project), set())
                     owners.add((card.tenant_id, card.card_key, stage))
@@ -2938,24 +3007,29 @@ def _held(
     return bool(result) and now - since >= _POLL_GRACE
 
 
-# A build is handed over within minutes of its end; after this the card says it was not.
-_ADOPT_WAIT = timedelta(minutes=15)
-_NOT_STARTED = (
-    "AIFactory reported no test run for this build. Check the hand-over in AIFactory;"
-    " to test it from here, stop this stage and press Test"
-)
-
-
 def _find_adopted(
-    cards: CardStore, card: Card, entry: dict[str, Any], found: list[AdapterItem]
+    cards: CardStore,
+    card: Card,
+    entry: dict[str, Any],
+    found: list[AdapterItem],
+    claims: dict[tuple[Service, str, str | None], set[tuple[str, str, Stage]]],
 ) -> Card:
     """The card, with the project of an adopted test once the list shows its run (#763)."""
     if not _unnamed(entry):
         return card
-    store = cards.scoped(card.tenant_id)
-    projects = {i.listed_project for i in found if i.correlation_key == entry.get("ref")}
-    if len(projects) == 1 and (project := projects.pop()):
-        return _name_adopted(store, card, str(entry["listed_id"]), project)
+    store, spec_id = cards.scoped(card.tenant_id), str(entry["listed_id"])
+    projects = {
+        i.listed_project
+        for i in found
+        if i.task_id == spec_id and i.correlation_key == entry.get("ref") and i.listed_project
+    }
+    if projects:
+        owners: set[tuple[str, str, Stage]] = set()
+        for project in (*projects, None, _by_key(entry)):
+            owners |= claims.get((Service.TFACTORY, spec_id, project), set())
+        if len(projects) > 1 or owners - {(card.tenant_id, card.card_key, Stage.TEST)}:
+            return card  # another card's attempt may own it
+        return _name_adopted(store, card, str(projects.pop())) or card
     waited = datetime.now(UTC) - datetime.fromisoformat(entry["adopted_at"])
     if waited < _ADOPT_WAIT or entry.get("detail") == _NOT_STARTED:
         return card
@@ -2999,7 +3073,7 @@ def apply_polled(
         project = None
         if service is Service.TFACTORY:
             # Only the row of the project the attempt was sent to can be its result.
-            card = _find_adopted(cards, card, entry, found)  # noqa: PLW2901
+            card = _find_adopted(cards, card, entry, found, claims)  # noqa: PLW2901
             entry = _entry(_runs(card), stage.value)  # noqa: PLW2901
             project = entry.get("upstream_project")
             if not project:

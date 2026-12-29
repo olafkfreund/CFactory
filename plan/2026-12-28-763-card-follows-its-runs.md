@@ -72,10 +72,44 @@ Revert the pull request. The new fields on stage records are ignored by the old 
 
 ## Deviations
 
-None yet.
+- Steps 3 and 4: the adoption sits in `dispatch_stage`, not in `_advance`, so a press of Run
+  or Test after the build follows AIFactory's run too. Only a build that already had a test
+  attempt gets a run of its own (review r1 F1).
+- Step 2: two holders that both sit on the event's key are still told apart by the existing
+  key rules, not refused, because the existing card tests rely on it.
+- `tests/test_card_pfactory_event.py` changes in two lines: the store method was renamed.
+- `verify/ledger.tsv` and `verify/history.tsv` change: the card model covers these files.
+- TFactory #2019 was found on the way and is released before this too: its list said
+  `success` for a run that needs a person.
 
 ## Evidence
 
 - 1 red: `pytest tests/test_chain_replay.py` → 6 failed: done, dispatched, queued, as on the live card
 
+- 2 red: `pytest tests/test_chain_replay.py` → 6 failed: code stays dispatched
+- 3 red: `pytest tests/test_chain_replay.py` → 6 failed: test stays queued
+- 4 red: `pytest tests/test_chain_replay.py` → test_polling_alone_finishes_the_card failed
+- 1: `pytest tests/test_chain_replay.py` → 16 passed
+- 2: `pytest tests/test_chain_replay.py tests/test_card_pfactory_event.py` → passed
+- 3: `pytest tests/test_chain_replay.py -k press` → 2 passed
+- 4: `pytest tests/test_chain_replay.py -k "polling or late or never_came"` → 3 passed
+- O1: tests/test_chain_replay.py
+- O2: tests/test_chain_replay.py
+- O3: tests/test_chain_replay.py
+- O4: tests/test_chain_replay.py
+- O5: tests/test_chain_replay.py
+- O6: tests/test_chain_replay.py
+
 ## Review triage
+
+- codex-diff r1: 10 findings
+- codex-diff r1 F1 [blocker] a press of Run or Test could send a second paid run => fixed (tests/test_chain_replay.py)
+- codex-diff r1 F2 [blocker] two cards could get the same stop target from the poll => fixed (tests/test_chain_replay.py)
+- codex-diff r1 F3 [blocker] a key match broke a tie between holders => fixed (apps/backend/cfactory/card_intake.py)
+- codex-diff r1 F4 [blocker] a foreign verdict on the card's own key was taken => fixed (tests/test_chain_replay.py)
+- codex-diff r1 F5 [blocker] the attempt could change between lookup and settling => fixed (apps/backend/cfactory/card_intake.py)
+- codex-diff r1 F6 [blocker] a failed verdict was overwritten by a later build report => fixed (tests/test_chain_replay.py)
+- codex-diff r1 F7 a row with another id could name the project => fixed (tests/test_chain_replay.py)
+- codex-diff r1 F8 the missing-run notice stayed after the run was found => fixed (tests/test_chain_replay.py)
+- codex-diff r1 F9 the polling test used a time after the adoption => fixed (tests/test_chain_replay.py)
+- codex-diff r1 F10 an existing test changed outside the listed files => fixed (plan/2026-12-28-763-card-follows-its-runs.md)

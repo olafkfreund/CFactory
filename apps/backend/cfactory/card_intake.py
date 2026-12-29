@@ -2221,9 +2221,12 @@ def _not_this_cards(item: WorkItem, runs: dict[str, Any], event: CompletionEvent
 
 def _ended_elsewhere(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     """A finished run that reported on its own key, so ``item`` does not know of it
-    (#763). A refused send has no run, so no ``dispatched_at``."""
-    ended = entry.get("status") in (DONE, FAILED) and entry.get("dispatched_at")
-    return bool(ended) and not getattr(item, STAGE_SERVICE[stage].value).status
+    (#763). A refused send has no run, so no ``dispatched_at``. An adopted test always
+    counts as one: the item may still hold a verdict from before its late failure."""
+    if entry.get("status") not in (DONE, FAILED) or not entry.get("dispatched_at"):
+        return False
+    known = getattr(item, STAGE_SERVICE[stage].value).status
+    return bool(entry.get("adopted")) or not known
 
 
 def _with_status(item: WorkItem, stage: Stage, status: str | None) -> WorkItem:
@@ -2452,13 +2455,14 @@ def _adopt_test(store: CardStore, card: Card) -> dict[str, Any]:
     so there is no ``upstream_id``: a spec id alone may be another project's run, and a
     stop must not reach that. :func:`_name_adopted` fills both in.
     """
-    adopted = False
+    adopted, seen = False, _entry(_runs(card), Stage.TEST.value)
 
     def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
         nonlocal adopted
         code, test = _entry(runs, Stage.CODE.value), _entry(runs, Stage.TEST.value)
         spec_id = str(code.get("upstream_id") or "").rpartition(":")[2]
-        if not _awaits_handed_over(runs) or not spec_id:
+        same = all(test.get(k) == seen.get(k) for k in ("run_id", "status"))
+        if not same or not _awaits_handed_over(runs) or not spec_id:
             return None  # stopped, sent or replaced since it was read
         queued = test.get("status") == QUEUED and test.get("run_id")
         fields = {
@@ -2692,18 +2696,30 @@ def _run_holders(
     holders = cards.list_by_stage_run(stage.value, event.task_id)
     if stage is not Stage.TEST:
         return holders
-    # A TFactory id repeats across its projects: the project decides, or the build's
-    # key until the project of an adopted test is known.
-    return [
-        card
-        for card in holders
-        if event.project_id
-        and (
-            entry["ref"] == event.correlation_key
-            if _unnamed(entry := _entry(_runs(card), stage.value))
-            else entry.get("upstream_project") == event.project_id
-        )
-    ]
+    return [card for card in holders if _holds_test(_entry(_runs(card), stage.value), event)]
+
+
+def _holds_test(entry: dict[str, Any], event: CompletionEvent) -> bool:
+    """Whether a test attempt with the event's id is the event's run.
+
+    A TFactory id repeats across its projects: the project decides, or the build's key
+    until the project of an adopted test is known (#763).
+    """
+    if not event.project_id or (entry.get("adopted") and entry["listed_id"] != event.task_id):
+        return False
+    if _unnamed(entry):
+        return bool(entry["ref"] == event.correlation_key) and _sent_since(event, entry)
+    return bool(entry.get("upstream_project") == event.project_id)
+
+
+def _sent_since(event: CompletionEvent, entry: dict[str, Any]) -> bool:
+    """Whether this very report is from after the attempt was sent, not a late one
+    of an earlier run with the same id (#700, #763)."""
+    try:
+        sent = datetime.fromisoformat(str(entry.get("dispatched_at")))
+    except ValueError:
+        return False
+    return event.updated_at is not None and event.updated_at >= sent
 
 
 def _settle_by_run(  # noqa: PLR0913 — apply_status's own collaborators
@@ -2726,11 +2742,10 @@ def _settle_by_run(  # noqa: PLR0913 — apply_status's own collaborators
     stage, name = STAGE_FOR_SERVICE[event.service.value], event.service.value
     extra = {"outcome": event.outcome, "halt_reason": event.halt_reason}
     state = ServiceState(task_id=event.task_id, status=event.status, extra=extra)
-    view = WorkItem(correlation_key=item.correlation_key, timeline=item.timeline)
-    view = view.model_copy(update={name: state})
+    view = WorkItem(correlation_key=item.correlation_key).model_copy(update={name: state})
     entry = _entry(_runs(card), stage.value)
-    if entry.get("reran") and not _reported_since(view, stage, entry):
-        return  # an earlier run of the same id (#700)
+    if (entry.get("reran") or entry.get("adopted")) and not _sent_since(event, entry):
+        return
     applied: list[str] = []
     late_fail = event if _verify_failed(event) else None
     # ``polled``: the view holds one stage, so the status comes from the records.
@@ -2897,10 +2912,12 @@ _POLL_GRACE = timedelta(minutes=10)
 def _listed_ids(card: Card, stage: Stage, entry: dict[str, Any]) -> set[str]:
     """Every id the upstream list may show this attempt under."""
     ids = {entry.get(k) for k in ("listed_id", "upstream_id", "ref")}
+    if entry.get("adopted"):  # #763: its ``ref`` is the build's key, not a test's id
+        return {str(entry["listed_id"])}
     # Attempts older than ``listed_id``: their key is ``af-``/``pf-`` plus the id.
     ref = str(entry.get("ref") or "")
     ids |= {ref.removeprefix("af-"), ref.removeprefix("pf-")}
-    if STAGE_SERVICE[stage] is Service.TFACTORY and not entry.get("adopted"):
+    if STAGE_SERVICE[stage] is Service.TFACTORY:
         ids.add(card.card_key)  # sent as the ``spec_id``
     return {str(i) for i in ids if i}
 
@@ -3022,7 +3039,7 @@ def _find_adopted(
     projects = {
         i.listed_project
         for i in found
-        if i.task_id == spec_id and i.correlation_key == entry.get("ref") and i.listed_project
+        if i.correlation_key == entry.get("ref") and i.listed_project and _fresh(entry, i)
     }
     if projects:
         owners: set[tuple[str, str, Stage]] = set()

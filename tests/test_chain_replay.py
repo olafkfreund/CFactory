@@ -65,7 +65,7 @@ def _now(minutes: int = 0) -> str:
     return (datetime.now(UTC) + timedelta(minutes=minutes)).isoformat()
 
 
-def _event(client, service, key, task_id, status, **extra):
+def _event(client, service, key, task_id, status, **extra):  # noqa: PLR0913 — one per field
     body = {
         "correlation_key": key,
         "service": service,
@@ -325,3 +325,62 @@ def test_a_run_that_comes_late_takes_the_warning_back(client, cards, poll, monke
     poll(_verified(status="generating"))
 
     assert _entry(cards, key, "test")["detail"] == "started by AIFactory"
+
+
+def test_a_late_failure_outlives_an_older_success_on_the_cards_key(client, cards):
+    key = _planned(client)
+    _built(client)
+    _tested(client)
+    own = cards.get(key).correlation_key
+    _tested(client, key=own)
+    _tested(client, "human_review")
+    assert _states(cards, key) == (["done", "done", "failed"], "blocked")
+
+    _event(client, "aifactory", own, BUILD, "completed", phase="act")
+
+    assert _states(cards, key) == (["done", "done", "failed"], "blocked")
+
+
+def test_a_run_named_like_the_build_is_not_the_test(client, cards, poll, monkeypatch):
+    monkeypatch.setattr(card_intake, "_POLL_GRACE", timedelta(0))
+    key = _planned(client)
+    _built(client)
+    verdict = {"phase": "triager_complete", "project_id": TF_PROJECT, "outcome": "human_review"}
+
+    _event(client, "tfactory", BUILD_KEY, BUILD_KEY, "triaged", **verdict)
+    assert _entry(cards, key, "test")["upstream_project"] is None
+
+    poll(_verified(status="generating"))
+    poll(_verified(spec_id=BUILD_KEY))
+    assert _states(cards, key) == (["done", "done", "dispatched"], "in_progress")
+
+
+def test_a_report_from_before_this_build_names_and_settles_nothing(client, cards, poll):
+    old_row = _verified(project="old")
+    before = _now()
+    key = _planned(client)
+    _built(client)
+
+    poll(old_row)
+    _tested(client, "human_review", project="old", updated_at=before)
+    assert _entry(cards, key, "test")["upstream_project"] is None
+
+    poll(_verified(status="generating"))
+    _tested(client, "human_review", updated_at=before)
+    assert _states(cards, key) == (["done", "done", "dispatched"], "in_progress")
+
+
+def test_a_test_stopped_meanwhile_is_not_started_again(client, cards):
+    key = _planned(client)
+    _built(client)
+    waiting = cards.get(key)
+    queued = {"status": "queued", "run_id": "r1", "revision": 1}
+
+    def rewind(status):
+        return lambda runs: ({**runs, "test": {**queued, "status": status}}, {})
+
+    waiting = cards.update_stage_runs(key, rewind("queued"))
+    cards.update_stage_runs(key, rewind("stopped"))
+
+    assert card_intake._adopt_test(cards, waiting)["dispatched"] is False
+    assert _entry(cards, key, "test")["status"] == "stopped"

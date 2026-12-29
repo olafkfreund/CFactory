@@ -89,7 +89,7 @@ Revert the pull request. The new fields on stage records are ignored by the old 
 - 2 red: `pytest tests/test_chain_replay.py` → 6 failed: code stays dispatched
 - 3 red: `pytest tests/test_chain_replay.py` → 6 failed: test stays queued
 - 4 red: `pytest tests/test_chain_replay.py` → test_polling_alone_finishes_the_card failed
-- 1: `pytest tests/test_chain_replay.py` → 16 passed
+- 1: `pytest tests/test_chain_replay.py` → 20 passed
 - 2: `pytest tests/test_chain_replay.py tests/test_card_pfactory_event.py` → passed
 - 3: `pytest tests/test_chain_replay.py -k press` → 2 passed
 - 4: `pytest tests/test_chain_replay.py -k "polling or late or never_came"` → 3 passed
@@ -113,3 +113,9 @@ Revert the pull request. The new fields on stage records are ignored by the old 
 - codex-diff r1 F8 the missing-run notice stayed after the run was found => fixed (tests/test_chain_replay.py)
 - codex-diff r1 F9 the polling test used a time after the adoption => fixed (tests/test_chain_replay.py)
 - codex-diff r1 F10 an existing test changed outside the listed files => fixed (plan/2026-12-28-763-card-follows-its-runs.md)
+- codex-diff r2: 5 findings
+- codex-diff r2 F1 [blocker] an older success on the card's key hid a late failure => fixed (tests/test_chain_replay.py)
+- codex-diff r2 F2 [blocker] the build's key counted as a test's id => fixed (tests/test_chain_replay.py)
+- codex-diff r2 F3 [blocker] a late report from before a re-run could settle it => fixed (tests/test_chain_replay.py)
+- codex-diff r2 F4 [blocker] an old listing could name the project of the current run => fixed (tests/test_chain_replay.py)
+- codex-diff r2 F5 a queued test stopped meanwhile was started again => fixed (tests/test_chain_replay.py)

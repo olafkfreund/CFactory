@@ -3077,6 +3077,12 @@ _WAITS_APPROVAL = "waits for your approval"
 _WAITS_REVISION = "waits for you: the review found problems in the plan"
 
 
+def _plan_ended(store: CardStore, card: Card, entry: dict[str, Any], item: AdapterItem) -> bool:
+    """Whether the plan is approved: that sends no event, so there is none to wait for (#762)."""
+    _note_waiting(store, card, entry, item)
+    return is_done(item.result)
+
+
 def _note_waiting(store: CardStore, card: Card, entry: dict[str, Any], item: AdapterItem) -> None:
     """Say on the plan stage that it waits for a person, and for what (#762)."""
     note = None
@@ -3186,11 +3192,8 @@ def apply_polled(
         view = WorkItem(correlation_key=key).model_copy(update={service.value: state})
         try:
             result = found[0].result if _fresh(entry, found[0]) else None
-            if stage is Stage.PLAN:
-                _note_waiting(store, card, entry, found[0])
-            # An approval sends no event, so there is none to wait for (#762).
-            approved = stage is Stage.PLAN and is_done(result)
-            if not approved and not _held(store, card, stage, entry, result):
+            planned = stage is Stage.PLAN and _plan_ended(store, card, entry, found[0])
+            if not planned and not _held(store, card, stage, entry, result):
                 continue
             applied: list[str] = []
             settled = _settle(store, card, view, applied, polled=True)

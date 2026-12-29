@@ -936,7 +936,11 @@ def _build_branch(
 
 
 def _approved_contract(
-    card: Card, *, settings: Settings, transport: httpx.BaseTransport | None
+    card: Card,
+    repository_id: int | None,
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
 ) -> tuple[dict[str, Any] | None, str]:
     """The signed contract of the card's approved plan, or why the build must wait (#764).
 
@@ -944,8 +948,12 @@ def _approved_contract(
     """
     plan = _entry(_runs(card), Stage.PLAN.value)
     sid = _session_id(plan)
-    if plan.get("status") != DONE or not sid:
+    if plan.get("status") != DONE:
         return None, ""
+    moved = plan.get("repository_id", repository_id) != repository_id
+    if moved or not sid:
+        why = "it was made for another repository" if moved else "its session is not on record"
+        return None, _NO_CONTRACT.format(why)
     action = PreparedAction(
         kind="dispatch_card",
         correlation_key=card.correlation_key or card.card_key,
@@ -968,6 +976,24 @@ def _approved_contract(
     return contract, ""
 
 
+def _with_contract(
+    action: PreparedAction,
+    card: Card,
+    repository_id: int | None,
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> tuple[PreparedAction, str]:
+    """A build with the approved plan's contract, or why it must not be sent (#764)."""
+    if action.target_service != Service.AIFACTORY.value:
+        return action, ""
+    contract, why = _approved_contract(card, repository_id, settings=settings, transport=transport)
+    if contract:
+        payload = {**action.payload, "contract": contract}
+        action = action.model_copy(update={"payload": payload})
+    return action, why
+
+
 def _relay_dispatch(  # noqa: PLR0913 — the attempt and the transport settings
     stage: Stage,
     card: Card,
@@ -975,12 +1001,15 @@ def _relay_dispatch(  # noqa: PLR0913 — the attempt and the transport settings
     action: PreparedAction,
     identity: dict[str, Any],
     *,
+    refused: str,
     settings: Settings,
     transport: httpx.BaseTransport | None,
 ) -> tuple[dict[str, Any], str | None, str]:
-    """Send ``action``; a test also records the card text it was sent with, and a
-    409 is answered by :func:`_send_again` (#700). Returns as that does. A card
+    """Send ``action``, unless it is ``refused``; a test also records the card text it
+    was sent with, and a 409 is answered by :func:`_send_again` (#700). Returns as that does. A card
     whose code stage was sent is tested on that build's branch, or not at all (#717)."""
+    if refused:
+        return {"ok": False, "status_code": 0}, None, refused
     if stage is Stage.TEST:
         code = _entry(_runs(card), Stage.CODE.value)
         if code.get("dispatched_at") or code.get("upstream_id"):  # CFactory sent a build
@@ -995,13 +1024,6 @@ def _relay_dispatch(  # noqa: PLR0913 — the attempt and the transport settings
             identity["build_ref"] = branch  # ``ref`` is the upstream's own id
         text = str(action.payload.get("spec_text"))
         identity["spec_sha"] = hashlib.sha256(text.encode()).hexdigest()
-    if stage is Stage.CODE:
-        contract, why = _approved_contract(card, settings=settings, transport=transport)
-        if why:
-            return {"ok": False, "status_code": 0}, None, why
-        if contract:
-            payload = {**action.payload, "contract": contract}
-            action = action.model_copy(update={"payload": payload})
     result = execute_action(action, settings=settings, transport=transport)
     if stage is Stage.TEST and result.get("status_code") == 409:  # noqa: PLR2004
         # TFactory still holds the workspace of the stopped attempt.
@@ -1147,6 +1169,10 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             "status_code": 0,
             "reason": "superseded: the stage is being stopped",
         }
+    # Read before the claim: the claim leaves time for one request only (#673, #764).
+    action, no_contract = _with_contract(
+        action, card, repository_id, settings=settings, transport=transport
+    )
     claimed = _claim(store, card, stage, {"service": action.target_service, **identity}, advancing)
     if isinstance(claimed, dict):
         refused = {**claimed, "target_service": action.target_service}
@@ -1166,15 +1192,21 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             "reason": "the stage was claimed too long ago to send safely",
         }
     result, note, why = _relay_dispatch(
-        stage, card, entry, action, identity, settings=settings, transport=transport
+        stage,
+        card,
+        entry,
+        action,
+        identity,
+        refused=no_contract,
+        settings=settings,
+        transport=transport,
     )
     if not result.get("ok"):
         # Fail-safe and truthful: a card that could NOT enter the factory must
         # not sit in `ready` looking dispatched. It is blocked with the reason on
         # the record, and the audit entry the caller writes carries the upstream
         # status.
-        reason = f"dispatch failed: HTTP {result.get('status_code', 0)}"
-        reason += why
+        reason = f"dispatch failed: HTTP {result.get('status_code', 0)}{why}"
         if agent:
             result["agent"] = agent
             reason += _agent_refusal(result)
@@ -3073,7 +3105,7 @@ def _held(
     return bool(result) and now - since >= _POLL_GRACE
 
 
-_WAITS_APPROVAL = "waits for your approval"
+_WAITS_APPROVAL = "waits for you: read and approve the plan"
 _WAITS_REVISION = "waits for you: the review found problems in the plan"
 
 

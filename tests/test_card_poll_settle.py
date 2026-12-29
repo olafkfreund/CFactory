@@ -216,7 +216,7 @@ def test_a_plan_says_what_it_waits_for(client, cards, upstream, poll):
         return _entry(cards, key, "plan").get("detail")
 
     assert detail("processing", "in_progress") is None
-    assert detail("processed", "human_review", gates_passed=True) == "waits for your approval"
+    assert detail("processed", "human_review", gates_passed=True) == "waits for you: read and approve the plan"
     assert "found problems" in detail("processed", "human_review", gates_passed=False)
     assert detail("processing", "in_progress") is None
     entry = _entry(cards, key, "plan")

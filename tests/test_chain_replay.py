@@ -164,7 +164,7 @@ def test_the_owner_only_approves(client, cards, poll, upstream):
         _listing(PFactoryAdapter, {**session, "status": "processed", "board_state": "human_review"})
     )
     assert _states(cards, key) == (["dispatched", "queued", "queued"], "in_progress")
-    assert _entry(cards, key, "plan")["detail"] == "waits for your approval"
+    assert _entry(cards, key, "plan")["detail"] == "waits for you: read and approve the plan"
 
     poll(_listing(PFactoryAdapter, {**session, "status": "approved", "board_state": "done"}))
     assert upstream.contract_reads == [f"/api/plan/sessions/{SESSION}/emit-contract"]

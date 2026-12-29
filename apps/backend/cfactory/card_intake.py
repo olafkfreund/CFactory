@@ -2219,9 +2219,11 @@ def _not_this_cards(item: WorkItem, runs: dict[str, Any], event: CompletionEvent
     return _other_task(item.model_copy(update={name: sent_by}), stage, entry)
 
 
-def _reported(item: WorkItem, stage: Stage) -> bool:
-    """Whether the item has any report of the stage's service."""
-    return bool(getattr(item, STAGE_SERVICE[stage].value).status)
+def _ended_elsewhere(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
+    """A finished run that reported on its own key, so ``item`` does not know of it
+    (#763). A refused send has no run, so no ``dispatched_at``."""
+    ended = entry.get("status") in (DONE, FAILED) and entry.get("dispatched_at")
+    return bool(ended) and not getattr(item, STAGE_SERVICE[stage].value).status
 
 
 def _with_status(item: WorkItem, stage: Stage, status: str | None) -> WorkItem:
@@ -2855,8 +2857,7 @@ def apply_status(  # noqa: PLR0913
             elif entry.get("status") in (DONE, FAILED) and _other_task(item, stage, entry):
                 # #737: nor does it move a finished stage; the record stands.
                 seen = _with_status(seen, stage, _RECORD_SLICE[entry["status"]])
-            elif entry.get("status") in (DONE, FAILED) and not _reported(item, stage):
-                # #763: it reported on its own key, so this item does not know of it.
+            elif _ended_elsewhere(item, stage, entry):
                 seen = _with_status(seen, stage, _RECORD_SLICE[entry["status"]])
         return card_status_for(seen, remaining=owed, refused=_holds_refused(runs, seen))
 

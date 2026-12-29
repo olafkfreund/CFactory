@@ -376,7 +376,6 @@ def test_a_report_from_before_this_build_names_and_settles_nothing(client, cards
 def test_a_test_stopped_meanwhile_is_not_started_again(client, cards):
     key = _planned(client)
     _built(client)
-    waiting = cards.get(key)
     queued = {"status": "queued", "run_id": "r1", "revision": 1}
 
     def rewind(status):

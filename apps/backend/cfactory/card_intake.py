@@ -58,6 +58,7 @@ from sqlalchemy.orm import Session
 from . import card_scope
 from .actions import (
     PF_SESSION,
+    PF_SESSION_CONTRACT,
     PF_SESSION_DISCARD,
     PF_SESSION_PROCESS,
     RECOVER_ENDPOINT,
@@ -336,6 +337,7 @@ def prepare_stage(
                 "title": card.title,
                 "category": "software",
                 "channel": "cfactory",
+                "process": True,  # plan it now; the approval stays with a person (#762)
                 "text": _brief(card),
                 **qualified,
             },
@@ -748,6 +750,9 @@ _NO_BUILD_BRANCH = (
     " (the branch of this card's build is unknown, so nothing was sent: the default"
     " branch does not hold the build. Start this test in TFactory with the build's branch)"
 )
+_NO_CONTRACT = (
+    " (nothing was sent: the approved plan could not be read; {}. Press Run to try again)"
+)
 _RERUN_NOTE = "TFactory re-ran the earlier task: its spec and source are those of that run"
 
 
@@ -930,6 +935,65 @@ def _build_branch(
     return f"aifactory/{spec}"
 
 
+def _approved_contract(
+    card: Card,
+    repository_id: int | None,
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """The signed contract of the card's approved plan, or why the build must wait (#764).
+
+    ``(None, "")`` for a card that was never planned: it is built from its own text.
+    """
+    plan = _entry(_runs(card), Stage.PLAN.value)
+    sid = _session_id(plan)
+    if plan.get("status") != DONE:
+        return None, ""
+    moved = plan.get("repository_id", repository_id) != repository_id
+    if moved or not sid:
+        why = "it was made for another repository" if moved else "its session is not on record"
+        return None, _NO_CONTRACT.format(why)
+    action = PreparedAction(
+        kind="dispatch_card",
+        correlation_key=card.correlation_key or card.card_key,
+        target_service=Service.PFACTORY.value,
+        method="POST",
+        endpoint=PF_SESSION_CONTRACT.format(sid=quote(str(sid), safe="")),
+        payload={"dry_run": True},  # signs it and sends it nowhere
+        rationale=f"Read the approved plan of {card.card_key}",
+    )
+    relay = execute_action(action, settings=settings, transport=transport)
+    body = relay.get("body")
+    if not relay.get("ok") or not isinstance(body, dict):
+        return None, _NO_CONTRACT.format("PFactory did not give it")
+    if body.get("status") not in _PLAN_ACCEPTED:
+        return None, _NO_CONTRACT.format(f"the plan is {body.get('status')}, not approved")
+    result = body.get("contract_result")
+    contract = result.get("contract") if isinstance(result, dict) and result.get("ok") else None
+    if not isinstance(contract, dict) or not contract.get("approval"):
+        return None, _NO_CONTRACT.format("it is not complete or not signed")
+    return contract, ""
+
+
+def _with_contract(
+    action: PreparedAction,
+    card: Card,
+    repository_id: int | None,
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> tuple[PreparedAction, str]:
+    """A build with the approved plan's contract, or why it must not be sent (#764)."""
+    if action.target_service != Service.AIFACTORY.value:
+        return action, ""
+    contract, why = _approved_contract(card, repository_id, settings=settings, transport=transport)
+    if contract:
+        payload = {**action.payload, "contract": contract}
+        action = action.model_copy(update={"payload": payload})
+    return action, why
+
+
 def _relay_dispatch(  # noqa: PLR0913 — the attempt and the transport settings
     stage: Stage,
     card: Card,
@@ -937,12 +1001,15 @@ def _relay_dispatch(  # noqa: PLR0913 — the attempt and the transport settings
     action: PreparedAction,
     identity: dict[str, Any],
     *,
+    refused: str,
     settings: Settings,
     transport: httpx.BaseTransport | None,
 ) -> tuple[dict[str, Any], str | None, str]:
-    """Send ``action``; a test also records the card text it was sent with, and a
-    409 is answered by :func:`_send_again` (#700). Returns as that does. A card
+    """Send ``action``, unless it is ``refused``; a test also records the card text it
+    was sent with, and a 409 is answered by :func:`_send_again` (#700). Returns as that does. A card
     whose code stage was sent is tested on that build's branch, or not at all (#717)."""
+    if refused:
+        return {"ok": False, "status_code": 0}, None, refused
     if stage is Stage.TEST:
         code = _entry(_runs(card), Stage.CODE.value)
         if code.get("dispatched_at") or code.get("upstream_id"):  # CFactory sent a build
@@ -1102,6 +1169,10 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             "status_code": 0,
             "reason": "superseded: the stage is being stopped",
         }
+    # Read before the claim: the claim leaves time for one request only (#673, #764).
+    action, no_contract = _with_contract(
+        action, card, repository_id, settings=settings, transport=transport
+    )
     claimed = _claim(store, card, stage, {"service": action.target_service, **identity}, advancing)
     if isinstance(claimed, dict):
         refused = {**claimed, "target_service": action.target_service}
@@ -1121,15 +1192,21 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             "reason": "the stage was claimed too long ago to send safely",
         }
     result, note, why = _relay_dispatch(
-        stage, card, entry, action, identity, settings=settings, transport=transport
+        stage,
+        card,
+        entry,
+        action,
+        identity,
+        refused=no_contract,
+        settings=settings,
+        transport=transport,
     )
     if not result.get("ok"):
         # Fail-safe and truthful: a card that could NOT enter the factory must
         # not sit in `ready` looking dispatched. It is blocked with the reason on
         # the record, and the audit entry the caller writes carries the upstream
         # status.
-        reason = f"dispatch failed: HTTP {result.get('status_code', 0)}"
-        reason += why
+        reason = f"dispatch failed: HTTP {result.get('status_code', 0)}{why}"
         if agent:
             result["agent"] = agent
             reason += _agent_refusal(result)
@@ -1189,6 +1266,8 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
                 "listed_id": _listed_id(body),
                 "upstream_project": project,
                 "detail": note,
+                # #763: AIFactory starts the test of this build itself.
+                **({"hands_over": True} if _hands_over(stage, body) else {}),
                 **identity,
             }
         },
@@ -1368,6 +1447,8 @@ def dispatch_stage(  # noqa: PLR0913 — independent dispatch inputs
     refusal = _repository_refusal(card, target) or refuse_reason(card, stage, project_id=project_id)
     if refusal is not None:
         return _refused(refusal, stage)
+    if stage is Stage.TEST and _awaits_handed_over(_runs(card)):
+        return _adopt_test(store, card)
     action = prepare_stage(
         card,
         stage,
@@ -2176,6 +2257,8 @@ def _other_task(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     An attempt with no recorded id cannot be told apart, so it is not one."""
     slice_ = getattr(item, STAGE_SERVICE[stage].value)
     reported = getattr(slice_, "task_id", None)
+    if _unnamed(entry):  # #763: its own report names it first, by the build's key
+        return bool(reported)
     sent = {entry.get("upstream_id"), entry.get("listed_id")} - {None, ""}
     if not sent or not reported:
         return False
@@ -2213,6 +2296,17 @@ def _not_this_cards(item: WorkItem, runs: dict[str, Any], event: CompletionEvent
     return _other_task(item.model_copy(update={name: sent_by}), stage, entry)
 
 
+def _ended_elsewhere(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
+    """A finished run that reported on its own key, so ``item`` does not know of it
+    (#763). A refused send has no run, so no ``dispatched_at``. A test with its own key
+    always counts as one: the item may hold a verdict from before its late failure."""
+    if entry.get("status") not in (DONE, FAILED) or not entry.get("dispatched_at"):
+        return False
+    if stage is Stage.TEST and entry.get("ref") not in (None, item.correlation_key):
+        return True
+    return not getattr(item, STAGE_SERVICE[stage].value).status
+
+
 def _with_status(item: WorkItem, stage: Stage, status: str | None) -> WorkItem:
     """``item`` with the stage's slice reading ``status``."""
     name = STAGE_SERVICE[stage].value
@@ -2237,7 +2331,7 @@ def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     a re-run keeps its task id, and a discarded plan session still reports."""
     if _other_task(item, stage, entry):
         return True
-    if entry.get("reran"):
+    if entry.get("reran") or entry.get("adopted"):
         return not _reported_since(item, stage, entry)
     if stage is not Stage.PLAN:
         return False
@@ -2255,14 +2349,73 @@ def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     return bool(earlier) and item.pfactory.task_id in earlier
 
 
-def _late_failure(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
-    """#716: TFactory's failure event about this attempt, after a poll settled it."""
+def _late_result(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
+    """TFactory's verdict about this attempt, after another one settled it.
+
+    A failure may follow a poll that read ``done`` (#716), but not a success that is
+    newer. A success may follow a failure when TFactory tests the same task again
+    (#767): it names the project, because a task id repeats across projects, and is
+    newer. A newer failure of a failed test moves the time a success has to beat.
+    """
+    if event is None or event.task_id not in (entry.get("upstream_id"), entry.get("listed_id")):
+        return False
+    status, timed = entry.get("status"), bool(entry.get("verdict_at"))
+    if is_failure_or_stuck(event.status):
+        if event.project_id not in (None, entry.get("upstream_project")):
+            return False
+        if status == DONE:
+            return _verify_failed(event) and (not timed or _newer(event, entry))
+        # A test that failed before the time was kept gets it from its next failure.
+        return status == FAILED and (_newer if timed else _sent_since)(event, entry)
     return (
-        event is not None
-        and entry.get("status") == DONE
-        and event.task_id in (entry.get("upstream_id"), entry.get("listed_id"))
-        and event.project_id in (None, entry.get("upstream_project"))
+        status == FAILED
+        and event.project_id is not None
+        and event.project_id == entry.get("upstream_project")
+        and _sent_since(event, entry)
+        and not event.untimed  # the time of arrival is not the time of the test
+        and _newer(event, entry)
     )
+
+
+def _newer(event: CompletionEvent, entry: dict[str, Any]) -> bool:
+    """Whether ``event`` is from after the verdict that settled the test."""
+    try:
+        settled = datetime.fromisoformat(str(entry.get("verdict_at")))
+    except ValueError:
+        return False
+    return event.updated_at is not None and event.updated_at > settled
+
+
+def _verdict_at(
+    stage: Stage, status: str, late: CompletionEvent | None, polled_at: datetime | None
+) -> dict[str, Any]:
+    """The time of the verdict on a test, for :func:`_newer`.
+
+    A polled success has none: the verdict itself may still correct it (#716).
+    """
+    if stage is not Stage.TEST:
+        return {}
+    at = late.updated_at if late is not None else None
+    if status == FAILED:
+        at = at or polled_at or datetime.now(UTC)
+    elif late is not None and late.untimed:
+        at = None
+    return {"verdict_at": at.isoformat() if at else None}
+
+
+def _test_stays_failed(item: WorkItem, entry: dict[str, Any]) -> bool:
+    """The item reads done from a result that is older than the failure (#767)."""
+    if entry.get("status") != FAILED or not is_done(item.tfactory.status or ""):
+        return False
+    results = [
+        e
+        for e in item.timeline
+        if e.service is Service.TFACTORY
+        and is_done(e.status)
+        and e.phase not in ("worker", "worker_progress")
+        and e.task_id == item.tfactory.task_id
+    ]
+    return bool(entry.get("verdict_at")) and not any(_newer(e, entry) for e in results)
 
 
 def _other_tasks_test(item: WorkItem, entry: dict[str, Any]) -> bool:
@@ -2296,7 +2449,8 @@ def _settle(  # noqa: PLR0913 — independent write options
     *,
     polled: bool = False,
     correlation_key: str | None = None,
-    late_fail: CompletionEvent | None = None,
+    late: CompletionEvent | None = None,
+    polled_at: datetime | None = None,
 ) -> Card:
     """Move every in-flight stage record to its terminal state from the timeline.
 
@@ -2338,7 +2492,7 @@ def _settle(  # noqa: PLR0913 — independent write options
                     update = {"status": STOPPED, "detail": detail, "ended": status}
                     card_fields = {"status": "blocked"}
             elif entry.get("status") != DISPATCHED and not (
-                stage is Stage.TEST and _late_failure(late_fail, entry)
+                stage is Stage.TEST and _late_result(late, entry)
             ):
                 continue
             elif is_failure_or_stuck(status):
@@ -2348,6 +2502,7 @@ def _settle(  # noqa: PLR0913 — independent write options
             elif is_done(status):
                 update = {"status": DONE, "detail": status}
             if update:
+                update |= _verdict_at(stage, update["status"], late, polled_at)
                 runs[stage.value] = _merge_run(entry, update)
                 changed = True
                 if applied is not None:
@@ -2400,6 +2555,116 @@ def _advance(
     if on_dispatch is not None:
         on_dispatch(card.card_key, {**result, "tenant_id": card.tenant_id})  # #679: its owner
     return store.get(card.card_key) or card
+
+
+# A build is handed over within minutes of its end; after this the card says it was not.
+_ADOPT_WAIT = timedelta(minutes=15)
+_NOT_STARTED = (
+    "AIFactory reported no test run for this build. Check the hand-over in AIFactory;"
+    " to test it from here, stop this stage and press Test"
+)
+_ADOPTED = "started by AIFactory"
+
+
+def _hands_over(stage: Stage, body: Any) -> bool:
+    """Whether the build's intake answer says AIFactory starts its test (#763)."""
+    return stage is Stage.CODE and isinstance(body, dict) and body.get("tfactory_handoff") is True
+
+
+def _awaits_handed_over(runs: dict[str, Any]) -> bool:
+    """Whether the test AIFactory starts for the current build is still to be adopted (#763).
+
+    False once this build had a test attempt, an adopted one included: a person who
+    stopped that one and presses Test gets a run of their own.
+    """
+    code, test = _entry(runs, Stage.CODE.value), _entry(runs, Stage.TEST.value)
+    if code.get("status") != DONE or not code.get("hands_over"):
+        return False
+    if test.get("status") == QUEUED and not _still_waits(test):
+        return False  # a send of it may be on its way
+    built = str(code.get("dispatched_at"))
+    attempts = [test, *(h for h in test.get("history") or [] if isinstance(h, dict))]
+    return all(str(a.get("dispatched_at") or "") < built for a in attempts)
+
+
+def _adopt_test(store: CardStore, card: Card) -> dict[str, Any]:
+    """Take over the test AIFactory starts for the build it just finished (#763).
+
+    A send of our own would be a second paid run. TFactory's project is not known yet,
+    so there is no ``upstream_id``: a spec id alone may be another project's run, and a
+    stop must not reach that. :func:`_name_adopted` fills both in.
+    """
+    adopted, seen = False, _entry(_runs(card), Stage.TEST.value)
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        nonlocal adopted
+        code, test = _entry(runs, Stage.CODE.value), _entry(runs, Stage.TEST.value)
+        spec_id = str(code.get("upstream_id") or "").rpartition(":")[2]
+        same = all(test.get(k) == seen.get(k) for k in ("run_id", "status"))
+        if not same or not _awaits_handed_over(runs) or not spec_id:
+            return None  # stopped, sent or replaced since it was read
+        queued = test.get("status") == QUEUED and test.get("run_id")
+        fields = {
+            "run_id": test["run_id"] if queued else str(uuid4()),
+            "service": Service.TFACTORY.value,
+            "status": DISPATCHED,
+            "adopted": True,
+            "adopted_at": datetime.now(UTC).isoformat(),
+            # The run may have ended before the card learned of the build.
+            "dispatched_at": code.get("dispatched_at"),
+            "ref": code.get("ref"),
+            "listed_id": spec_id,
+            "upstream_id": None,
+            "upstream_project": None,
+            "repository_id": code.get("repository_id"),
+            "detail": _ADOPTED,
+        }
+        merged = _merge_run(test, fields)
+        if merged is None:
+            return None  # a stop is on its way
+        adopted = True
+        runs[Stage.TEST.value] = merged
+        return runs, {"status": "in_progress"}
+
+    store.update_stage_runs(card.card_key, mutate)
+    return {
+        "dispatched": adopted,
+        "ok": adopted,
+        "stage": Stage.TEST.value,
+        "target_service": Service.TFACTORY.value,
+        "status_code": 0,  # nothing was sent
+        "reason": _ADOPTED if adopted else "superseded: the stage changed; read the card again",
+        "correlation_key": card.correlation_key,
+        **({} if adopted else {"unclaimed": True}),  # read by _advance
+    }
+
+
+def _unnamed(entry: dict[str, Any]) -> bool:
+    """An adopted test whose TFactory project is not known yet (#763)."""
+    return bool(entry.get("adopted")) and not entry.get("upstream_project")
+
+
+def _name_adopted(store: CardStore, card: Card, project: str) -> Card | None:
+    """The card once its adopted test has the TFactory project its run was seen in
+    (#763), or None when the attempt was replaced or named otherwise since it was read.
+
+    The revision stays, as in :func:`_held`: a person's stop is not refused for it.
+    """
+    seen = _entry(_runs(card), Stage.TEST.value)
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        entry = _entry(runs, Stage.TEST.value)
+        if not _unnamed(entry) or entry.get("run_id") != seen.get("run_id"):
+            return None
+        detail = _ADOPTED if entry.get("detail") == _NOT_STARTED else entry.get("detail")
+        named = {"upstream_id": entry["listed_id"], "upstream_project": project}
+        runs[Stage.TEST.value] = {**entry, **named, "detail": detail}
+        return runs, {}
+
+    after = store.update_stage_runs(card.card_key, mutate) or store.get(card.card_key)
+    entry = _entry(_runs(after), Stage.TEST.value) if after else {}
+    same = entry.get("run_id") == seen.get("run_id") and entry.get("upstream_project") == project
+    return after if same else None
 
 
 def _claim(
@@ -2556,45 +2821,135 @@ def _card_for_event(cards: CardStore, key: str, event: CompletionEvent | None) -
     return None
 
 
-def _plan_holders(
+def _run_holders(
     cards: CardStore, event: CompletionEvent | None, settings: Settings | None
 ) -> list[Card]:
-    """The cards of the event's tenant that hold its PFactory session (#704)."""
-    if event is None or event.service is not Service.PFACTORY:
+    """The cards of the event's tenant that hold its run (#704, #763)."""
+    stage = STAGE_FOR_SERVICE.get(event.service.value) if event else None
+    if event is None or stage is None or not event.task_id:
         return []
     # The relay socket without an org binding passes an unscoped store: never search
     # across tenants. It becomes ``default``; a scoped store is unchanged.
     if (settings or get_settings()).multi_tenant:
         cards = cards.scoped(cards.tenant)
-    return cards.list_by_plan_session(event.task_id)
+    holders = cards.list_by_stage_run(stage.value, event.task_id)
+    if stage is not Stage.TEST:
+        return holders
+    return [card for card in holders if _holds_test(_entry(_runs(card), stage.value), event)]
 
 
-def _settle_by_session(  # noqa: PLR0913 — apply_status's own collaborators
+def _holds_test(entry: dict[str, Any], event: CompletionEvent) -> bool:
+    """Whether a test attempt with the event's id is the event's run.
+
+    A TFactory id repeats across its projects: the project decides, or the build's key
+    until the project of an adopted test is known (#763).
+    """
+    if not event.project_id or (entry.get("adopted") and entry["listed_id"] != event.task_id):
+        return False
+    if _unnamed(entry):
+        return bool(entry["ref"] == event.correlation_key) and _sent_since(event, entry)
+    return bool(entry.get("upstream_project") == event.project_id)
+
+
+def _sent_since(event: CompletionEvent, entry: dict[str, Any]) -> bool:
+    """Whether this very report is from after the attempt was sent, not a late one
+    of an earlier run with the same id (#700, #763)."""
+    try:
+        sent = datetime.fromisoformat(str(entry.get("dispatched_at")))
+    except ValueError:
+        return False
+    return event.updated_at is not None and event.updated_at >= sent
+
+
+def _settle_by_run(  # noqa: PLR0913 — apply_status's own collaborators
     cards: CardStore,
     card: Card,
-    key: str,
+    item: WorkItem,
     event: CompletionEvent,
     *,
     settings: Settings | None,
     transport: httpx.BaseTransport | None,
     on_dispatch: Callable[[str, dict[str, Any]], None] | None,
 ) -> None:
-    """Settle the plan stage of the card that sent the event's session (#704).
+    """Settle the stage of the card that sent the event's run (#704, #763).
 
-    For a card not joined on the event's key (``pf-<session>`` or ``repo#n``).
+    For a card not joined on the event's key: every service names a run by its own.
     """
     if event.phase in ("worker", "worker_progress"):
         return
+    if event.service is Service.TFACTORY and is_done(event.status) and not event.outcome:
+        return  # #763: a live message without the verdict; the event or the poll has it
     store = cards.scoped(card.tenant_id)
-    state = ServiceState(task_id=event.task_id, status=event.status)
-    view = WorkItem(correlation_key=key).model_copy(update={"pfactory": state})
+    stage, name = STAGE_FOR_SERVICE[event.service.value], event.service.value
+    extra = {"outcome": event.outcome, "halt_reason": event.halt_reason}
+    state = ServiceState(task_id=event.task_id, status=event.status, extra=extra)
+    view = WorkItem(correlation_key=item.correlation_key).model_copy(update={name: state})
+    entry = _entry(_runs(card), stage.value)
+    if (entry.get("reran") or entry.get("adopted")) and not _sent_since(event, entry):
+        return
     applied: list[str] = []
     # ``polled``: the view holds one stage, so the status comes from the records.
-    settled = _settle(store, card, view, applied, polled=True)
-    if Stage.PLAN.value not in applied:
+    settled = _settle(store, card, view, applied, polled=True, late=_verdict(event))
+    if stage.value not in applied:
         return
     _advance(store, settled, settings=settings, transport=transport, on_dispatch=on_dispatch)
     _write_polled_status(store, settled)
+
+
+def _verify_failed(event: CompletionEvent) -> bool:
+    return event.service is Service.TFACTORY and event.status.startswith("verify_failed")
+
+
+def _verdict(event: CompletionEvent | None) -> CompletionEvent | None:
+    """``event`` when it is TFactory's result: a failure, or an outcome ``success``."""
+    if event is None or event.service is not Service.TFACTORY:
+        return None
+    if event.phase in ("worker", "worker_progress"):
+        return None  # one worker's end is no verdict
+    passed = is_done(event.status) and event.outcome == "success"
+    return event if passed or is_failure_or_stuck(event.status) else None
+
+
+def _event_card(  # noqa: PLR0913 — apply_status's own collaborators
+    cards: CardStore,
+    item: WorkItem,
+    event: CompletionEvent | None,
+    *,
+    settings: Settings | None,
+    transport: httpx.BaseTransport | None,
+    on_dispatch: Callable[[str, dict[str, Any]], None] | None,
+) -> Card | None:
+    """The card :func:`apply_status` settles against the key's item, or None.
+
+    A card that sent the run but is joined on another key is settled here.
+    """
+    holders = _run_holders(cards, event, settings)
+    if event is not None and event.service is Service.TFACTORY and len(holders) == 1:
+        [held] = holders
+        if _unnamed(_entry(_runs(held), Stage.TEST.value)):
+            named = _name_adopted(cards.scoped(held.tenant_id), held, str(event.project_id))
+            if named is None:
+                return None  # another attempt now; the poll settles what is left
+            holders = [named]
+    # With a holder on another key too, the key does not break the tie.
+    keyed = bool(holders) and all(c.correlation_key == item.correlation_key for c in holders)
+    if event is None or not holders or (keyed and event.service is not Service.PFACTORY):
+        return _card_for_event(cards, item.correlation_key, event)
+    # #704: the run alone decides, never the key. Two holders: nobody's. A
+    # deleted holder counts, and the store refuses to write it.
+    card = holders[0] if len(holders) == 1 else None
+    if card is not None and card.correlation_key != item.correlation_key:
+        _settle_by_run(
+            cards,
+            card,
+            item,
+            event,
+            settings=settings,
+            transport=transport,
+            on_dispatch=on_dispatch,
+        )
+        return None  # settled from its own view; the key's item is not its
+    return card
 
 
 def apply_status(  # noqa: PLR0913
@@ -2618,38 +2973,16 @@ def apply_status(  # noqa: PLR0913
     share the key (``_card_for_event``); the card is then settled against its own
     scoped view of the item, never the runs of another repository's card.
     """
-    holders = _plan_holders(cards, event, settings)
-    if event is None or not holders:
-        card = _card_for_event(cards, item.correlation_key, event)
-    else:
-        # #704: the session alone decides, never the key. Two holders: nobody's. A
-        # deleted holder counts, and the store refuses to write it.
-        card = holders[0] if len(holders) == 1 else None
-        if card is not None and card.correlation_key != item.correlation_key:
-            _settle_by_session(
-                cards,
-                card,
-                item.correlation_key,
-                event,
-                settings=settings,
-                transport=transport,
-                on_dispatch=on_dispatch,
-            )
-            card = None  # settled from its own view; the key's item is not its
+    card = _event_card(
+        cards, item, event, settings=settings, transport=transport, on_dispatch=on_dispatch
+    )
     if card is None or card.is_investigation:
         return None
     item = card_scope.scoped_item(cards, card, item)[0]  # unscoped: every claimant
     # #684: card keys repeat across tenants. Every read and write below is the card's tenant's.
     cards = cards.scoped(card.tenant_id)
     key = item.correlation_key
-    late_fail = (
-        event
-        if event is not None
-        and event.service == Service.TFACTORY
-        and event.status.startswith("verify_failed")
-        else None
-    )
-    settled = _settle(cards, card, item, correlation_key=key, late_fail=late_fail)
+    settled = _settle(cards, card, item, correlation_key=key, late=_verdict(event))
     if settled.correlation_key != key:
         return None  # re-keyed since it was read: the event is no longer about it (#662)
     if event is not None:
@@ -2682,11 +3015,15 @@ def apply_status(  # noqa: PLR0913
             if ended or (entry.get("status") == DISPATCHED and _stale(item, stage, entry)):
                 # #700: an earlier run's result must not block or finish the card.
                 seen = _with_status(seen, stage, None if ended else "running")
+            elif stage is Stage.TEST and _test_stays_failed(item, entry):
+                seen = _with_status(seen, stage, _RECORD_SLICE[FAILED])
             elif stage is Stage.TEST and _other_tasks_test(item, entry):
                 # #716: another task on the key does not move a done test.
                 seen = _with_status(seen, stage, _RECORD_SLICE[DONE])
             elif entry.get("status") in (DONE, FAILED) and _other_task(item, stage, entry):
                 # #737: nor does it move a finished stage; the record stands.
+                seen = _with_status(seen, stage, _RECORD_SLICE[entry["status"]])
+            elif _ended_elsewhere(item, stage, entry):
                 seen = _with_status(seen, stage, _RECORD_SLICE[entry["status"]])
         return card_status_for(seen, remaining=owed, refused=_holds_refused(runs, seen))
 
@@ -2726,6 +3063,8 @@ _POLL_GRACE = timedelta(minutes=10)
 def _listed_ids(card: Card, stage: Stage, entry: dict[str, Any]) -> set[str]:
     """Every id the upstream list may show this attempt under."""
     ids = {entry.get(k) for k in ("listed_id", "upstream_id", "ref")}
+    if entry.get("adopted"):  # #763: its ``ref`` is the build's key, not a test's id
+        return {str(entry["listed_id"])}
     # Attempts older than ``listed_id``: their key is ``af-``/``pf-`` plus the id.
     ref = str(entry.get("ref") or "")
     ids |= {ref.removeprefix("af-"), ref.removeprefix("pf-")}
@@ -2738,12 +3077,20 @@ def _fresh(entry: dict[str, Any], item: AdapterItem) -> bool:
     """Whether the listed result is from this attempt, not an earlier run of the id."""
     if item.service is Service.PFACTORY:
         return True  # every ingest is a new session id
+    at = _result_time(item)
     try:
-        at = datetime.fromisoformat(item.result_at or "")
         sent = datetime.fromisoformat(str(entry.get("dispatched_at")))
     except ValueError:
         return False
-    return (at if at.tzinfo else at.replace(tzinfo=UTC)) > sent
+    return at is not None and at > sent
+
+
+def _result_time(item: AdapterItem) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(item.result_at or "")
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=UTC)
 
 
 def _in_flight(cards: list[Card]) -> list[tuple[Card, Stage, dict[str, Any], set[str]]]:
@@ -2761,6 +3108,11 @@ def _never_sent(attempt: dict[str, Any]) -> bool:
     if attempt.get("status") not in (QUEUED, STOPPED):
         return False
     return not attempt.get("claimed_at") and not attempt.get("dispatched_at")
+
+
+def _by_key(entry: dict[str, Any]) -> str:
+    """What stands in :func:`_claims` for the project of an unnamed adopted test (#763)."""
+    return f"build {entry.get('ref')}"
 
 
 def _claims(
@@ -2790,6 +3142,8 @@ def _claims(
                 attempts += [a for a in history if a.get("dispatched_at")]
             for attempt in attempts:
                 project = attempt.get("upstream_project") if service is Service.TFACTORY else None
+                if _unnamed(attempt):
+                    project = _by_key(attempt)
                 for i in _listed_ids(card, stage, attempt):
                     owners = claims.setdefault((service, i, project), set())
                     owners.add((card.tenant_id, card.card_key, stage))
@@ -2830,6 +3184,77 @@ def _held(
     return bool(result) and now - since >= _POLL_GRACE
 
 
+_WAITS_APPROVAL = "waits for you: read and approve the plan"
+_WAITS_REVISION = "waits for you: the review found problems in the plan"
+
+
+def _plan_ended(store: CardStore, card: Card, entry: dict[str, Any], item: AdapterItem) -> bool:
+    """Whether the plan is approved: that sends no event, so there is none to wait for (#762)."""
+    _note_waiting(store, card, entry, item)
+    return is_done(item.result)
+
+
+def _note_waiting(store: CardStore, card: Card, entry: dict[str, Any], item: AdapterItem) -> None:
+    """Say on the plan stage that it waits for a person, and for what (#762)."""
+    note = None
+    if item.status == "human_review" and not item.result:
+        blocked = (item.review or {}).get("gates_passed") is False
+        note = _WAITS_REVISION if blocked else _WAITS_APPROVAL
+    if entry.get("detail") == note or entry.get("detail") not in (
+        None,
+        _WAITS_APPROVAL,
+        _WAITS_REVISION,
+    ):
+        return
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        current = _entry(runs, Stage.PLAN.value)
+        same = all(current.get(k) == entry.get(k) for k in ("run_id", "status", "detail"))
+        if not same:
+            return None
+        runs[Stage.PLAN.value] = {**current, "detail": note}
+        return runs, {}
+
+    store.update_stage_runs(card.card_key, mutate)
+
+
+def _find_adopted(
+    cards: CardStore,
+    card: Card,
+    entry: dict[str, Any],
+    found: list[AdapterItem],
+    claims: dict[tuple[Service, str, str | None], set[tuple[str, str, Stage]]],
+) -> Card:
+    """The card, with the project of an adopted test once the list shows its run (#763)."""
+    if not _unnamed(entry):
+        return card
+    store, spec_id = cards.scoped(card.tenant_id), str(entry["listed_id"])
+    projects = {
+        i.listed_project
+        for i in found
+        if i.correlation_key == entry.get("ref") and i.listed_project and _fresh(entry, i)
+    }
+    if projects:
+        owners: set[tuple[str, str, Stage]] = set()
+        for project in (*projects, None, _by_key(entry)):
+            owners |= claims.get((Service.TFACTORY, spec_id, project), set())
+        if len(projects) > 1 or owners - {(card.tenant_id, card.card_key, Stage.TEST)}:
+            return card  # another card's attempt may own it
+        return _name_adopted(store, card, str(projects.pop())) or card
+    waited = datetime.now(UTC) - datetime.fromisoformat(entry["adopted_at"])
+    if waited < _ADOPT_WAIT or entry.get("detail") == _NOT_STARTED:
+        return card
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        current = _entry(runs, Stage.TEST.value)
+        if current.get("status") != DISPATCHED or not _unnamed(current):
+            return None
+        runs[Stage.TEST.value] = {**current, "detail": _NOT_STARTED}
+        return runs, {}
+
+    return store.update_stage_runs(card.card_key, mutate) or card
+
+
 def apply_polled(
     cards: CardStore,
     items: list[AdapterItem],
@@ -2859,6 +3284,8 @@ def apply_polled(
         project = None
         if service is Service.TFACTORY:
             # Only the row of the project the attempt was sent to can be its result.
+            card = _find_adopted(cards, card, entry, found, claims)  # noqa: PLW2901
+            entry = _entry(_runs(card), stage.value)  # noqa: PLW2901
             project = entry.get("upstream_project")
             if not project:
                 continue
@@ -2876,10 +3303,13 @@ def apply_polled(
         view = WorkItem(correlation_key=key).model_copy(update={service.value: state})
         try:
             result = found[0].result if _fresh(entry, found[0]) else None
-            if not _held(store, card, stage, entry, result):
+            planned = stage is Stage.PLAN and _plan_ended(store, card, entry, found[0])
+            if not planned and not _held(store, card, stage, entry, result):
                 continue
             applied: list[str] = []
-            settled = _settle(store, card, view, applied, polled=True)
+            settled = _settle(
+                store, card, view, applied, polled=True, polled_at=_result_time(found[0])
+            )
             if stage.value not in applied:
                 continue  # an event or a stop got there first; its verdict stands
             if "listed_id" in entry:

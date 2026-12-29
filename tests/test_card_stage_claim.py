@@ -35,7 +35,8 @@ def client_with_hook(monkeypatch, request):
     plain = up.transport().handler
 
     def handler(req: httpx.Request) -> httpx.Response:
-        if slot:
+        # Reading the approved plan is not a send: it comes before the claim (#764).
+        if slot and not req.url.path.endswith("/emit-contract"):
             slot.pop()()
         return plain(req)
 

@@ -36,6 +36,11 @@ log = logging.getLogger("cfactory.upstream_ws")
 _DISCARD_ALERT_AFTER = 5
 
 
+def _text(data: dict[str, Any], *keys: str) -> str | None:
+    value = first(data, *keys)
+    return value if isinstance(value, str) else None
+
+
 def parse_upstream_message(service: Service, raw: str | bytes) -> CompletionEvent | None:
     """Best-effort parse of a service's live message into a CompletionEvent."""
     try:
@@ -84,7 +89,7 @@ def parse_upstream_message(service: Service, raw: str | bytes) -> CompletionEven
     if key is None or task_id is None or status is None:
         return None
 
-    raw_ts = first(data, "updated_at", "payload.updated_at", "payload.updatedAt")
+    raw_ts = first(data, "updated_at", "time", "payload.updated_at", "payload.updatedAt")
     try:
         ts = datetime.fromisoformat(raw_ts) if isinstance(raw_ts, str) else datetime.now(UTC)
     except ValueError:
@@ -111,6 +116,9 @@ def parse_upstream_message(service: Service, raw: str | bytes) -> CompletionEven
         status=str(status),
         phase=first(data, "phase", "payload.phase"),
         updated_at=ts,
+        # #763: without them a TFactory verdict that needs a person reads as passed.
+        outcome=_text(data, "outcome", "payload.outcome"),
+        halt_reason=_text(data, "halt_reason", "payload.halt_reason"),
         review=review,
         repo=first(data, "repo", "correlation.repo", "payload.repo", "payload.correlation.repo"),
     )

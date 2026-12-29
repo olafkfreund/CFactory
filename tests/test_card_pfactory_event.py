@@ -256,7 +256,7 @@ def test_a_deleted_claimant_still_claims_the_session(cards):
     cards.delete("FCT-1")
     _apply(cards)
 
-    deleted = cards.list_by_plan_session("001-a")
+    deleted = cards.list_by_stage_run("plan", "001-a")
     assert [c.stage_runs["plan"]["status"] for c in deleted] == ["dispatched", "dispatched"]
 
 
@@ -359,7 +359,7 @@ def test_a_deleted_card_on_the_events_key_is_not_written(cards):
 
     _deliver(cards)
 
-    [deleted] = cards.list_by_plan_session("001-a")
+    [deleted] = cards.list_by_stage_run("plan", "001-a")
     assert deleted.stage_runs["plan"]["status"] == "dispatched"
 
 

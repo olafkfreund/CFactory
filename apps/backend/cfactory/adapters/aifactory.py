@@ -81,7 +81,12 @@ class AIFactoryAdapter(BaseHTTPAdapter):
         result = status if status and is_terminal(status) else None
         if status == "human_review":
             # A finished build is listed for review; the reason has the outcome.
-            result = {"completed": "completed", "errors": "failed"}.get(str(reason))
+            # #763: ``awaiting_merge`` is a finished build whose pull request is open.
+            result = {
+                "completed": "completed",
+                "awaiting_merge": "completed",
+                "errors": "failed",
+            }.get(str(reason))
         return AdapterItem(
             result=result,
             result_at=first(row, "updated_at", "updatedAt"),

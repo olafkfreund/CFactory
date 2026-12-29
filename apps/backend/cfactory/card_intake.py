@@ -1189,6 +1189,8 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
                 "listed_id": _listed_id(body),
                 "upstream_project": project,
                 "detail": note,
+                # #763: AIFactory starts the test of this build itself.
+                **({"hands_over": True} if _hands_over(stage, body) else {}),
                 **identity,
             }
         },
@@ -2390,6 +2392,8 @@ def _advance(
         )
         return written or card
     nxt = next((s for s in SEQUENCE if states[s] == QUEUED), None)
+    if nxt is Stage.TEST and _entry(runs, Stage.CODE.value).get("hands_over"):
+        card, nxt = _adopt_test(store, card), None
     if nxt is None:
         return card
     result = dispatch_stage(
@@ -2400,6 +2404,66 @@ def _advance(
     if on_dispatch is not None:
         on_dispatch(card.card_key, {**result, "tenant_id": card.tenant_id})  # #679: its owner
     return store.get(card.card_key) or card
+
+
+def _hands_over(stage: Stage, body: Any) -> bool:
+    """Whether the build's intake answer says AIFactory starts its test (#763)."""
+    return stage is Stage.CODE and isinstance(body, dict) and body.get("tfactory_handoff") is True
+
+
+def _adopt_test(store: CardStore, card: Card) -> Card:
+    """Take over the test AIFactory starts for the build it just finished (#763).
+
+    A send of our own would be a second paid run. TFactory's project is not known yet,
+    so there is no ``upstream_id``: a spec id alone may be another project's run, and a
+    stop must not reach that. :func:`_name_adopted` fills both in.
+    """
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        code, test = _entry(runs, Stage.CODE.value), _entry(runs, Stage.TEST.value)
+        spec_id = str(code.get("upstream_id") or "").rpartition(":")[2]
+        if code.get("status") != DONE or not _still_waits(test) or not spec_id:
+            return None  # stopped, sent or replaced since it was read
+        adopted = {
+            "service": Service.TFACTORY.value,
+            "status": DISPATCHED,
+            "adopted": True,
+            "adopted_at": datetime.now(UTC).isoformat(),
+            # The run may have ended before the card learned of the build.
+            "dispatched_at": code.get("dispatched_at"),
+            "ref": code.get("ref"),
+            "listed_id": spec_id,
+            "upstream_id": None,
+            "upstream_project": None,
+            "repository_id": code.get("repository_id"),
+            "detail": "started by AIFactory",
+        }
+        runs[Stage.TEST.value] = _merge_run(test, adopted)
+        return runs, {"status": "in_progress"}
+
+    return store.update_stage_runs(card.card_key, mutate) or store.get(card.card_key) or card
+
+
+def _unnamed(entry: dict[str, Any]) -> bool:
+    """An adopted test whose TFactory project is not known yet (#763)."""
+    return bool(entry.get("adopted")) and not entry.get("upstream_project")
+
+
+def _name_adopted(store: CardStore, card: Card, spec_id: str, project: str) -> Card:
+    """Record the TFactory project of an adopted test, seen for the first time (#763).
+
+    The revision stays, as in :func:`_held`: a person's stop is not refused for it.
+    """
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        entry = _entry(runs, Stage.TEST.value)
+        if not _unnamed(entry) or entry.get("listed_id") != spec_id:
+            return None
+        named = {"upstream_id": spec_id, "upstream_project": project}
+        runs[Stage.TEST.value] = {**entry, **named}
+        return runs, {}
+
+    return store.update_stage_runs(card.card_key, mutate) or store.get(card.card_key) or card
 
 
 def _claim(
@@ -2556,45 +2620,108 @@ def _card_for_event(cards: CardStore, key: str, event: CompletionEvent | None) -
     return None
 
 
-def _plan_holders(
+def _run_holders(
     cards: CardStore, event: CompletionEvent | None, settings: Settings | None
 ) -> list[Card]:
-    """The cards of the event's tenant that hold its PFactory session (#704)."""
-    if event is None or event.service is not Service.PFACTORY:
+    """The cards of the event's tenant that hold its run (#704, #763)."""
+    stage = STAGE_FOR_SERVICE.get(event.service.value) if event else None
+    if event is None or stage is None or not event.task_id:
         return []
     # The relay socket without an org binding passes an unscoped store: never search
     # across tenants. It becomes ``default``; a scoped store is unchanged.
     if (settings or get_settings()).multi_tenant:
         cards = cards.scoped(cards.tenant)
-    return cards.list_by_plan_session(event.task_id)
+    holders = cards.list_by_stage_run(stage.value, event.task_id)
+    if stage is not Stage.TEST:
+        return holders
+    # A TFactory id repeats across its projects: the project decides, or the build's
+    # key until the project of an adopted test is known.
+    return [
+        card
+        for card in holders
+        if event.project_id
+        and (
+            entry["ref"] == event.correlation_key
+            if _unnamed(entry := _entry(_runs(card), stage.value))
+            else entry.get("upstream_project") == event.project_id
+        )
+    ]
 
 
-def _settle_by_session(  # noqa: PLR0913 — apply_status's own collaborators
+def _settle_by_run(  # noqa: PLR0913 — apply_status's own collaborators
     cards: CardStore,
     card: Card,
-    key: str,
+    item: WorkItem,
     event: CompletionEvent,
     *,
     settings: Settings | None,
     transport: httpx.BaseTransport | None,
     on_dispatch: Callable[[str, dict[str, Any]], None] | None,
 ) -> None:
-    """Settle the plan stage of the card that sent the event's session (#704).
+    """Settle the stage of the card that sent the event's run (#704, #763).
 
-    For a card not joined on the event's key (``pf-<session>`` or ``repo#n``).
+    For a card not joined on the event's key: every service names a run by its own.
     """
     if event.phase in ("worker", "worker_progress"):
         return
     store = cards.scoped(card.tenant_id)
-    state = ServiceState(task_id=event.task_id, status=event.status)
-    view = WorkItem(correlation_key=key).model_copy(update={"pfactory": state})
+    stage, name = STAGE_FOR_SERVICE[event.service.value], event.service.value
+    extra = {"outcome": event.outcome, "halt_reason": event.halt_reason}
+    state = ServiceState(task_id=event.task_id, status=event.status, extra=extra)
+    view = WorkItem(correlation_key=item.correlation_key, timeline=item.timeline)
+    view = view.model_copy(update={name: state})
+    entry = _entry(_runs(card), stage.value)
+    if entry.get("reran") and not _reported_since(view, stage, entry):
+        return  # an earlier run of the same id (#700)
     applied: list[str] = []
+    late_fail = event if _verify_failed(event) else None
     # ``polled``: the view holds one stage, so the status comes from the records.
-    settled = _settle(store, card, view, applied, polled=True)
-    if Stage.PLAN.value not in applied:
+    settled = _settle(store, card, view, applied, polled=True, late_fail=late_fail)
+    if stage.value not in applied:
         return
     _advance(store, settled, settings=settings, transport=transport, on_dispatch=on_dispatch)
     _write_polled_status(store, settled)
+
+
+def _verify_failed(event: CompletionEvent) -> bool:
+    return event.service is Service.TFACTORY and event.status.startswith("verify_failed")
+
+
+def _event_card(  # noqa: PLR0913 — apply_status's own collaborators
+    cards: CardStore,
+    item: WorkItem,
+    event: CompletionEvent | None,
+    *,
+    settings: Settings | None,
+    transport: httpx.BaseTransport | None,
+    on_dispatch: Callable[[str, dict[str, Any]], None] | None,
+) -> Card | None:
+    """The card :func:`apply_status` settles against the key's item, or None.
+
+    A card that sent the run but is joined on another key is settled here.
+    """
+    holders = _run_holders(cards, event, settings)
+    if event is not None and event.service is Service.TFACTORY and len(holders) == 1:
+        own = cards.scoped(holders[0].tenant_id)
+        holders = [_name_adopted(own, holders[0], event.task_id, str(event.project_id))]
+    keyed = any(c.correlation_key == item.correlation_key for c in holders)
+    if event is None or not holders or (keyed and event.service is not Service.PFACTORY):
+        return _card_for_event(cards, item.correlation_key, event)
+    # #704: the run alone decides, never the key. Two holders: nobody's. A
+    # deleted holder counts, and the store refuses to write it.
+    card = holders[0] if len(holders) == 1 else None
+    if card is not None and card.correlation_key != item.correlation_key:
+        _settle_by_run(
+            cards,
+            card,
+            item,
+            event,
+            settings=settings,
+            transport=transport,
+            on_dispatch=on_dispatch,
+        )
+        return None  # settled from its own view; the key's item is not its
+    return card
 
 
 def apply_status(  # noqa: PLR0913
@@ -2618,37 +2745,16 @@ def apply_status(  # noqa: PLR0913
     share the key (``_card_for_event``); the card is then settled against its own
     scoped view of the item, never the runs of another repository's card.
     """
-    holders = _plan_holders(cards, event, settings)
-    if event is None or not holders:
-        card = _card_for_event(cards, item.correlation_key, event)
-    else:
-        # #704: the session alone decides, never the key. Two holders: nobody's. A
-        # deleted holder counts, and the store refuses to write it.
-        card = holders[0] if len(holders) == 1 else None
-        if card is not None and card.correlation_key != item.correlation_key:
-            _settle_by_session(
-                cards,
-                card,
-                item.correlation_key,
-                event,
-                settings=settings,
-                transport=transport,
-                on_dispatch=on_dispatch,
-            )
-            card = None  # settled from its own view; the key's item is not its
+    card = _event_card(
+        cards, item, event, settings=settings, transport=transport, on_dispatch=on_dispatch
+    )
     if card is None or card.is_investigation:
         return None
     item = card_scope.scoped_item(cards, card, item)[0]  # unscoped: every claimant
     # #684: card keys repeat across tenants. Every read and write below is the card's tenant's.
     cards = cards.scoped(card.tenant_id)
     key = item.correlation_key
-    late_fail = (
-        event
-        if event is not None
-        and event.service == Service.TFACTORY
-        and event.status.startswith("verify_failed")
-        else None
-    )
+    late_fail = event if event is not None and _verify_failed(event) else None
     settled = _settle(cards, card, item, correlation_key=key, late_fail=late_fail)
     if settled.correlation_key != key:
         return None  # re-keyed since it was read: the event is no longer about it (#662)
@@ -2729,7 +2835,7 @@ def _listed_ids(card: Card, stage: Stage, entry: dict[str, Any]) -> set[str]:
     # Attempts older than ``listed_id``: their key is ``af-``/``pf-`` plus the id.
     ref = str(entry.get("ref") or "")
     ids |= {ref.removeprefix("af-"), ref.removeprefix("pf-")}
-    if STAGE_SERVICE[stage] is Service.TFACTORY:
+    if STAGE_SERVICE[stage] is Service.TFACTORY and not entry.get("adopted"):
         ids.add(card.card_key)  # sent as the ``spec_id``
     return {str(i) for i in ids if i}
 
@@ -2788,6 +2894,8 @@ def _claims(
                 ):
                     attempts = []
                 attempts += [a for a in history if a.get("dispatched_at")]
+                # #763: an adopted run is claimed by its build's key until it has a project.
+                attempts = [a for a in attempts if not _unnamed(a)]
             for attempt in attempts:
                 project = attempt.get("upstream_project") if service is Service.TFACTORY else None
                 for i in _listed_ids(card, stage, attempt):
@@ -2830,6 +2938,38 @@ def _held(
     return bool(result) and now - since >= _POLL_GRACE
 
 
+# A build is handed over within minutes of its end; after this the card says it was not.
+_ADOPT_WAIT = timedelta(minutes=15)
+_NOT_STARTED = (
+    "AIFactory reported no test run for this build. Check the hand-over in AIFactory;"
+    " to test it from here, stop this stage and press Test"
+)
+
+
+def _find_adopted(
+    cards: CardStore, card: Card, entry: dict[str, Any], found: list[AdapterItem]
+) -> Card:
+    """The card, with the project of an adopted test once the list shows its run (#763)."""
+    if not _unnamed(entry):
+        return card
+    store = cards.scoped(card.tenant_id)
+    projects = {i.listed_project for i in found if i.correlation_key == entry.get("ref")}
+    if len(projects) == 1 and (project := projects.pop()):
+        return _name_adopted(store, card, str(entry["listed_id"]), project)
+    waited = datetime.now(UTC) - datetime.fromisoformat(entry["adopted_at"])
+    if waited < _ADOPT_WAIT or entry.get("detail") == _NOT_STARTED:
+        return card
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        current = _entry(runs, Stage.TEST.value)
+        if current.get("status") != DISPATCHED or not _unnamed(current):
+            return None
+        runs[Stage.TEST.value] = {**current, "detail": _NOT_STARTED}
+        return runs, {}
+
+    return store.update_stage_runs(card.card_key, mutate) or card
+
+
 def apply_polled(
     cards: CardStore,
     items: list[AdapterItem],
@@ -2859,6 +2999,8 @@ def apply_polled(
         project = None
         if service is Service.TFACTORY:
             # Only the row of the project the attempt was sent to can be its result.
+            card = _find_adopted(cards, card, entry, found)  # noqa: PLW2901
+            entry = _entry(_runs(card), stage.value)  # noqa: PLW2901
             project = entry.get("upstream_project")
             if not project:
                 continue

@@ -176,8 +176,10 @@ def _af(status, reason=None, at=None):
     )
 
 
-def _planned(status="emitted"):
-    return _listing(PFactoryAdapter, session_id="task-7", status=status, board_state="done")
+def _planned(status="emitted", board_state="done", **row):
+    return _listing(
+        PFactoryAdapter, session_id="task-7", status=status, board_state=board_state, **row
+    )
 
 
 def test_a_polled_result_dispatches_the_next_stage_once(client, cards, upstream, poll):
@@ -193,12 +195,32 @@ def test_a_polled_result_dispatches_the_next_stage_once(client, cards, upstream,
     assert len(upstream.calls) == 2
 
 
-def test_an_approved_plan_is_not_yet_a_result(client, cards, upstream, poll):
+def test_an_approval_starts_the_build_at_once(client, cards, upstream, poll, monkeypatch):
+    monkeypatch.setattr(card_intake, "_POLL_GRACE", timedelta(minutes=10))
     key = _running(client)
 
-    poll(_planned("approved"))
+    for _ in range(2):
+        poll(_planned("approved"))
 
-    assert _entry(cards, key, "plan")["status"] == "dispatched"
+    assert _entry(cards, key, "plan")["status"] == "done"
+    assert _entry(cards, key, "code")["status"] == "dispatched"
+    assert len(upstream.calls) == 2
+
+
+def test_a_plan_says_what_it_waits_for(client, cards, upstream, poll):
+    key = _running(client)
+    revision = _entry(cards, key, "plan").get("revision")
+
+    def detail(status, column, **row):
+        poll(_planned(status, column, **row))
+        return _entry(cards, key, "plan").get("detail")
+
+    assert detail("processing", "in_progress") is None
+    assert detail("processed", "human_review", gates_passed=True) == "waits for you: read and approve the plan"
+    assert "found problems" in detail("processed", "human_review", gates_passed=False)
+    assert detail("processing", "in_progress") is None
+    entry = _entry(cards, key, "plan")
+    assert (entry["status"], entry.get("revision")) == ("dispatched", revision)
     assert len(upstream.calls) == 1
 
 

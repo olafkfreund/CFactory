@@ -39,9 +39,13 @@ class PFactoryAdapter(BaseHTTPAdapter):
             gates_passed = first(row, "gates_passed")
             review = {"gates_passed": False} if gates_passed is False else None
 
-        # The session status, not the board column: ``approved`` shows as done
-        # there, but only ``emitted`` sends a completion event.
-        ended = {"emitted": "completed", "failed": "failed", "rejected": "rejected"}
+        # An approval ends the planning (#762). It sends no completion event.
+        ended = {
+            "approved": "completed",
+            "emitted": "completed",
+            "failed": "failed",
+            "rejected": "rejected",
+        }
         return AdapterItem(
             result=ended.get(str(first(row, "status"))),
             correlation_key=str(first(row, "correlation_key", "correlationKey") or task_id),

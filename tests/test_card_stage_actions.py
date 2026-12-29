@@ -762,7 +762,11 @@ def test_the_dispatch_time_repository_is_recorded(client, cards, upstream):
     act(client, key, "run")
     assert _entry(cards, key)["repository_id"] == one, "the tenant default at queue time"
 
-    cards.update(key, {"repository_id": two})
+    def moved(runs):  # the plan too, or its approval is not good for the new one (#764)
+        runs["plan"]["repository_id"] = two
+        return runs, {"repository_id": two}
+
+    cards.update_stage_runs(key, moved)
     complete(client, "pfactory", "ev-plan")  # advances: code is dispatched now
     assert _entry(cards, key)["status"] == "dispatched"
     assert _entry(cards, key)["repository_id"] == two

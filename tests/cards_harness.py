@@ -26,6 +26,8 @@ from cfactory.api_deps import action_transport_dep  # isort: skip
 
 # What PFactory answers for a session, both on ingest and on GET: its dumped
 # ``PlanSession``, which names ``session_id`` and no ``task_id``.
+CONTRACT = {"feature": "x", "approval": {"signature": "s"}}
+PF_CONTRACT_ANSWER = {"status": "approved", "contract_result": {"ok": True, "contract": CONTRACT}}
 PF_SESSION_ANSWER = {"session_id": "task-7", "status": "ingested"}
 
 
@@ -45,6 +47,7 @@ class Upstream:
         self.canned = body is None
         self.overrides: dict[str, tuple[int, dict]] = {}
         self.calls: list[tuple[str, dict]] = []
+        self.contract_reads: list[str] = []  # of an approved plan; starts nothing (#764)
 
     @property
     def paths(self) -> list[str]:
@@ -57,6 +60,10 @@ class Upstream:
     def transport(self) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path
+            if path.endswith("/emit-contract"):
+                self.contract_reads.append(path)
+                code, body = self.overrides.get(path, (200, PF_CONTRACT_ANSWER))
+                return httpx.Response(code, json=body)
             self.calls.append((path, json.loads(request.content or b"{}")))
             pfactory = self.canned and path.startswith("/api/plan/sessions")
             answer = PF_SESSION_ANSWER if pfactory else self.body

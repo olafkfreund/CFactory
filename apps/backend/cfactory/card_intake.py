@@ -2349,13 +2349,25 @@ def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     return bool(earlier) and item.pfactory.task_id in earlier
 
 
-def _late_failure(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
-    """#716: TFactory's failure event about this attempt, after a poll settled it."""
+def _late_result(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
+    """TFactory's verdict about this attempt, after the opposite one settled it.
+
+    A failure may follow a poll that read ``done`` (#716). A success may follow when
+    TFactory tests the same task again (#767): it names the project, because a task id
+    repeats across projects, and it is newer than the failure.
+    """
+    if event is None or event.task_id not in (entry.get("upstream_id"), entry.get("listed_id")):
+        return False
+    if _verify_failed(event):
+        projects = (None, entry.get("upstream_project"))
+        return entry.get("status") == DONE and event.project_id in projects
     return (
-        event is not None
-        and entry.get("status") == DONE
-        and event.task_id in (entry.get("upstream_id"), entry.get("listed_id"))
-        and event.project_id in (None, entry.get("upstream_project"))
+        entry.get("status") == FAILED
+        and event.project_id is not None
+        and event.project_id == entry.get("upstream_project")
+        and _sent_since(event, entry)
+        and event.updated_at is not None
+        and event.updated_at.isoformat() > str(entry.get("failed_at") or "")
     )
 
 
@@ -2390,7 +2402,7 @@ def _settle(  # noqa: PLR0913 — independent write options
     *,
     polled: bool = False,
     correlation_key: str | None = None,
-    late_fail: CompletionEvent | None = None,
+    late: CompletionEvent | None = None,
 ) -> Card:
     """Move every in-flight stage record to its terminal state from the timeline.
 
@@ -2400,6 +2412,9 @@ def _settle(  # noqa: PLR0913 — independent write options
     ``polled`` sets the card status in the same write (:func:`_polled_status`).
     """
     seen = _runs(card)
+    # When TFactory reported the failure: _late_result takes only a newer success.
+    reported = late.updated_at if late is not None else None
+    failed_at = {"failed_at": reported.isoformat()} if reported else {}
 
     def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
         # Decided on the row's CURRENT records, under the lock: a stop reserved
@@ -2432,13 +2447,14 @@ def _settle(  # noqa: PLR0913 — independent write options
                     update = {"status": STOPPED, "detail": detail, "ended": status}
                     card_fields = {"status": "blocked"}
             elif entry.get("status") != DISPATCHED and not (
-                stage is Stage.TEST and _late_failure(late_fail, entry)
+                stage is Stage.TEST and _late_result(late, entry)
             ):
                 continue
             elif is_failure_or_stuck(status):
                 extra = getattr(item, STAGE_SERVICE[stage].value).extra
                 reason = extra.get("halt_reason") if extra.get("outcome") else None
                 update = {"status": FAILED, "detail": f"{status}: {reason}" if reason else status}
+                update |= failed_at if stage is Stage.TEST else {}
             elif is_done(status):
                 update = {"status": DONE, "detail": status}
             if update:
@@ -2827,9 +2843,8 @@ def _settle_by_run(  # noqa: PLR0913 — apply_status's own collaborators
     if (entry.get("reran") or entry.get("adopted")) and not _sent_since(event, entry):
         return
     applied: list[str] = []
-    late_fail = event if _verify_failed(event) else None
     # ``polled``: the view holds one stage, so the status comes from the records.
-    settled = _settle(store, card, view, applied, polled=True, late_fail=late_fail)
+    settled = _settle(store, card, view, applied, polled=True, late=_verdict(event))
     if stage.value not in applied:
         return
     _advance(store, settled, settings=settings, transport=transport, on_dispatch=on_dispatch)
@@ -2838,6 +2853,14 @@ def _settle_by_run(  # noqa: PLR0913 — apply_status's own collaborators
 
 def _verify_failed(event: CompletionEvent) -> bool:
     return event.service is Service.TFACTORY and event.status.startswith("verify_failed")
+
+
+def _verdict(event: CompletionEvent | None) -> CompletionEvent | None:
+    """``event`` when it is TFactory's verdict: a failure, or an outcome ``success``."""
+    if event is None or event.service is not Service.TFACTORY:
+        return None
+    passed = is_done(event.status) and event.outcome == "success"
+    return event if passed or _verify_failed(event) else None
 
 
 def _event_card(  # noqa: PLR0913 — apply_status's own collaborators
@@ -2912,8 +2935,7 @@ def apply_status(  # noqa: PLR0913
     # #684: card keys repeat across tenants. Every read and write below is the card's tenant's.
     cards = cards.scoped(card.tenant_id)
     key = item.correlation_key
-    late_fail = event if event is not None and _verify_failed(event) else None
-    settled = _settle(cards, card, item, correlation_key=key, late_fail=late_fail)
+    settled = _settle(cards, card, item, correlation_key=key, late=_verdict(event))
     if settled.correlation_key != key:
         return None  # re-keyed since it was read: the event is no longer about it (#662)
     if event is not None:

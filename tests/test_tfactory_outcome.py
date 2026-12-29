@@ -265,3 +265,57 @@ def test_another_projects_failed_verify_is_not_held(client, cards, items):
     )
 
     assert items.get("task-7").tfactory.status == "triaged"
+
+
+FAILED_AT, AGAIN_AT = "2030-01-01T10:00:00+00:00", "2030-01-01T11:00:00+00:00"
+
+
+def _failed(client, cards):
+    key = _testing(client, cards)
+    _send(
+        client,
+        outcome="failure",
+        halt_reason=REASON,
+        project_id=TF_PROJECT,
+        updated_at=FAILED_AT,
+    )
+    assert _state(cards, key) == ("failed", "blocked")
+    return key
+
+
+def _again(client, **extra):
+    body = {"outcome": "success", "project_id": TF_PROJECT, "updated_at": AGAIN_AT, **extra}
+    _send(client, event_id="ev-again", **body)
+
+
+def test_a_later_success_of_the_same_task_finishes_a_failed_test(client, cards):
+    """#767: the stage and the card say the same."""
+    key = _failed(client, cards)
+
+    _again(client)
+
+    assert _state(cards, key) == ("done", "done")
+    assert REASON not in _entry(cards, key, "test")["detail"]
+    # And a failure after that counts again.
+    later = "2030-01-01T12:00:00+00:00"
+    _send(client, event_id="ev-3", outcome="failure", project_id=TF_PROJECT, updated_at=later)
+    assert _state(cards, key) == ("failed", "blocked")
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"task_id": "task-8"},
+        {"project_id": "other-project"},
+        {"project_id": None},
+        {"outcome": "human_review"},
+        {"outcome": None},
+        {"updated_at": "2030-01-01T09:00:00+00:00"},
+    ],
+)
+def test_no_other_result_finishes_a_failed_test(client, cards, other):
+    key = _failed(client, cards)
+
+    _again(client, **other)
+
+    assert _state(cards, key)[0] == "failed"

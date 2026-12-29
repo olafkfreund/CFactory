@@ -283,9 +283,9 @@ def _failed(client, cards):
     return key
 
 
-def _again(client, **extra):
+def _again(client, event_id="ev-again", **extra):
     body = {"outcome": "success", "project_id": TF_PROJECT, "updated_at": AGAIN_AT, **extra}
-    _send(client, event_id="ev-again", **body)
+    _send(client, event_id=event_id, **body)
 
 
 def test_a_later_success_of_the_same_task_finishes_a_failed_test(client, cards):
@@ -311,6 +311,9 @@ def test_a_later_success_of_the_same_task_finishes_a_failed_test(client, cards):
         {"outcome": "human_review"},
         {"outcome": None},
         {"updated_at": "2030-01-01T09:00:00+00:00"},
+        {"updated_at": "2030-01-01T10:30:00+01:00"},  # 09:30 UTC
+        {"updated_at": None},  # the time of arrival is not the time of the test
+        {"phase": "worker", "status": "completed"},
     ],
 )
 def test_no_other_result_finishes_a_failed_test(client, cards, other):
@@ -319,3 +322,25 @@ def test_no_other_result_finishes_a_failed_test(client, cards, other):
     _again(client, **other)
 
     assert _state(cards, key)[0] == "failed"
+
+
+def test_a_success_has_to_beat_the_newest_failure(client, cards):
+    key = _failed(client, cards)
+    noon = "2030-01-01T12:00:00+00:00"
+    _send(client, event_id="ev-2", outcome="failure", project_id=TF_PROJECT, updated_at=noon)
+
+    assert _entry(cards, key, "test")["failed_at"] == noon
+    _again(client)  # 11:00
+    assert _state(cards, key) == ("failed", "blocked")
+
+
+def test_a_success_from_before_a_polled_failure_changes_nothing(client, cards, poll):
+    key = _testing(client, cards)
+    poll(_row("failure"))
+    assert _state(cards, key) == ("failed", "blocked")
+    entry = _entry(cards, key, "test")
+
+    _again(client, updated_at=entry["dispatched_at"])
+    assert _state(cards, key) == ("failed", "blocked")
+    _again(client, event_id="ev-new")
+    assert _state(cards, key) == ("done", "done")

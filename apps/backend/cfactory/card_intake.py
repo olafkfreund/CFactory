@@ -2350,25 +2350,45 @@ def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
 
 
 def _late_result(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
-    """TFactory's verdict about this attempt, after the opposite one settled it.
+    """TFactory's verdict about this attempt, after another one settled it.
 
-    A failure may follow a poll that read ``done`` (#716). A success may follow when
-    TFactory tests the same task again (#767): it names the project, because a task id
-    repeats across projects, and it is newer than the failure.
+    A failure may follow a poll that read ``done`` (#716). A success may follow a
+    failure when TFactory tests the same task again (#767): it names the project,
+    because a task id repeats across projects, and is newer than the failure. A newer
+    failure of a failed test moves the time that a success has to beat.
     """
     if event is None or event.task_id not in (entry.get("upstream_id"), entry.get("listed_id")):
         return False
     if _verify_failed(event):
         projects = (None, entry.get("upstream_project"))
-        return entry.get("status") == DONE and event.project_id in projects
+        return event.project_id in projects and (
+            entry.get("status") == DONE or (entry.get("status") == FAILED and _newer(event, entry))
+        )
     return (
         entry.get("status") == FAILED
         and event.project_id is not None
         and event.project_id == entry.get("upstream_project")
         and _sent_since(event, entry)
-        and event.updated_at is not None
-        and event.updated_at.isoformat() > str(entry.get("failed_at") or "")
+        and not event.untimed  # the time of arrival is not the time of the test
+        and _newer(event, entry)
     )
+
+
+def _newer(event: CompletionEvent, entry: dict[str, Any]) -> bool:
+    """Whether ``event`` is from after the failure that settled the test."""
+    try:
+        failed = datetime.fromisoformat(str(entry.get("failed_at")))
+    except ValueError:
+        return False
+    return event.updated_at is not None and event.updated_at > failed
+
+
+def _test_stays_failed(item: WorkItem, entry: dict[str, Any]) -> bool:
+    """The item reads done from a result that is older than the failure (#767)."""
+    if entry.get("status") != FAILED or not is_done(item.tfactory.status or ""):
+        return False
+    results = [e for e in item.timeline if e.service is Service.TFACTORY and is_done(e.status)]
+    return bool(entry.get("failed_at")) and not any(_newer(e, entry) for e in results)
 
 
 def _other_tasks_test(item: WorkItem, entry: dict[str, Any]) -> bool:
@@ -2412,9 +2432,9 @@ def _settle(  # noqa: PLR0913 — independent write options
     ``polled`` sets the card status in the same write (:func:`_polled_status`).
     """
     seen = _runs(card)
-    # When TFactory reported the failure: _late_result takes only a newer success.
+    # When the test failed, for _newer. A poll names no time: then it is now.
     reported = late.updated_at if late is not None else None
-    failed_at = {"failed_at": reported.isoformat()} if reported else {}
+    failed_at = {"failed_at": (reported or datetime.now(UTC)).isoformat()}
 
     def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
         # Decided on the row's CURRENT records, under the lock: a stop reserved
@@ -2859,6 +2879,8 @@ def _verdict(event: CompletionEvent | None) -> CompletionEvent | None:
     """``event`` when it is TFactory's verdict: a failure, or an outcome ``success``."""
     if event is None or event.service is not Service.TFACTORY:
         return None
+    if event.phase in ("worker", "worker_progress"):
+        return None  # one worker's end is no verdict
     passed = is_done(event.status) and event.outcome == "success"
     return event if passed or _verify_failed(event) else None
 
@@ -2968,6 +2990,8 @@ def apply_status(  # noqa: PLR0913
             if ended or (entry.get("status") == DISPATCHED and _stale(item, stage, entry)):
                 # #700: an earlier run's result must not block or finish the card.
                 seen = _with_status(seen, stage, None if ended else "running")
+            elif stage is Stage.TEST and _test_stays_failed(item, entry):
+                seen = _with_status(seen, stage, _RECORD_SLICE[FAILED])
             elif stage is Stage.TEST and _other_tasks_test(item, entry):
                 # #716: another task on the key does not move a done test.
                 seen = _with_status(seen, stage, _RECORD_SLICE[DONE])

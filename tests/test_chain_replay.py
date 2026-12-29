@@ -8,6 +8,7 @@ key, AIFactory opens the pull request and starts TFactory itself. No model, no n
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -20,6 +21,8 @@ from cfactory.card_intake import (
     PFACTORY_INTAKE_ENDPOINT,
     TFACTORY_INTAKE_ENDPOINT,
 )
+from cfactory.models import Service, WorkItem
+from cfactory.upstream_ws import parse_upstream_message
 from test_card_poll_settle import poll  # noqa: F401 — fixture
 from test_card_stage_actions import (  # noqa: F401 — fixtures
     _card,
@@ -384,3 +387,57 @@ def test_a_test_stopped_meanwhile_is_not_started_again(client, cards):
 
     assert card_intake._adopt_test(cards, waiting)["dispatched"] is False
     assert _entry(cards, key, "test")["status"] == "stopped"
+
+
+def test_a_live_message_settles_only_with_its_verdict(client, cards):
+    key = _planned(client)
+    _built(client)
+
+    def relayed(**extra):
+        body = {
+            "correlation_key": BUILD_KEY,
+            "task_id": SPEC,
+            "project_id": TF_PROJECT,
+            "status": "triaged",
+            "time": _now(),
+            **extra,
+        }
+        event = parse_upstream_message(Service.TFACTORY, json.dumps(body))
+        item = WorkItem(correlation_key=BUILD_KEY)
+        card_intake.apply_status(cards, item, event=event)
+
+    relayed()
+    assert _entry(cards, key, "test")["status"] == "dispatched"
+
+    relayed(outcome="human_review", halt_reason="dependency_review: not pinned")
+    assert _states(cards, key) == (["done", "done", "failed"], "blocked")
+    assert "not pinned" in _entry(cards, key, "test")["detail"]
+
+
+def test_an_old_verdict_on_a_shared_key_does_not_finish_the_test(client, cards, poll):
+    before = _now()
+    key = _planned(client)
+    cards.update_stage_runs(key, lambda runs: (runs, {"correlation_key": BUILD_KEY}))
+    _built(client)
+    poll(_verified(status="generating"))
+    assert _entry(cards, key, "test")["upstream_project"] == TF_PROJECT
+
+    _tested(client, updated_at=before)
+
+    assert _states(cards, key) == (["done", "done", "dispatched"], "in_progress")
+
+
+def test_a_late_failure_stands_for_a_test_the_card_sent(client, cards, upstream):
+    code, body = upstream.overrides[AIFACTORY_INTAKE_ENDPOINT]
+    upstream.overrides[AIFACTORY_INTAKE_ENDPOINT] = (code, {**body, "tfactory_handoff": False})
+    answer = {"task_id": SPEC, "workspace_project_id": TF_PROJECT, "correlation_key": "tf-own"}
+    upstream.overrides[TFACTORY_INTAKE_ENDPOINT] = (200, answer)
+    key = _planned(client)
+    _built(client)
+    own = cards.get(key).correlation_key
+    _tested(client, key=own)
+    _tested(client, "human_review", key="tf-own")
+
+    _event(client, "aifactory", own, BUILD, "completed", phase="act")
+
+    assert _states(cards, key) == (["done", "done", "failed"], "blocked")

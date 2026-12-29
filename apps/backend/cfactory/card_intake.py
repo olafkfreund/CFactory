@@ -2221,12 +2221,13 @@ def _not_this_cards(item: WorkItem, runs: dict[str, Any], event: CompletionEvent
 
 def _ended_elsewhere(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     """A finished run that reported on its own key, so ``item`` does not know of it
-    (#763). A refused send has no run, so no ``dispatched_at``. An adopted test always
-    counts as one: the item may still hold a verdict from before its late failure."""
+    (#763). A refused send has no run, so no ``dispatched_at``. A test with its own key
+    always counts as one: the item may hold a verdict from before its late failure."""
     if entry.get("status") not in (DONE, FAILED) or not entry.get("dispatched_at"):
         return False
-    known = getattr(item, STAGE_SERVICE[stage].value).status
-    return bool(entry.get("adopted")) or not known
+    if stage is Stage.TEST and entry.get("ref") not in (None, item.correlation_key):
+        return True
+    return not getattr(item, STAGE_SERVICE[stage].value).status
 
 
 def _with_status(item: WorkItem, stage: Stage, status: str | None) -> WorkItem:
@@ -2253,7 +2254,7 @@ def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     a re-run keeps its task id, and a discarded plan session still reports."""
     if _other_task(item, stage, entry):
         return True
-    if entry.get("reran"):
+    if entry.get("reran") or entry.get("adopted"):
         return not _reported_since(item, stage, entry)
     if stage is not Stage.PLAN:
         return False
@@ -2738,6 +2739,8 @@ def _settle_by_run(  # noqa: PLR0913 — apply_status's own collaborators
     """
     if event.phase in ("worker", "worker_progress"):
         return
+    if event.service is Service.TFACTORY and is_done(event.status) and not event.outcome:
+        return  # #763: a live message without the verdict; the event or the poll has it
     store = cards.scoped(card.tenant_id)
     stage, name = STAGE_FOR_SERVICE[event.service.value], event.service.value
     extra = {"outcome": event.outcome, "halt_reason": event.halt_reason}

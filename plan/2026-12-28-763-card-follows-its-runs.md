@@ -78,6 +78,7 @@ Revert the pull request. The new fields on stage records are ignored by the old 
 - Step 2: two holders that both sit on the event's key are still told apart by the existing
   key rules, not refused, because the existing card tests rely on it.
 - `tests/test_card_pfactory_event.py` changes in two lines: the store method was renamed.
+- `upstream_ws.py` changes: the live feed dropped a verdict's outcome (review r3 F2).
 - `verify/ledger.tsv` and `verify/history.tsv` change: the card model covers these files.
 - TFactory #2019 was found on the way and is released before this too: its list said
   `success` for a run that needs a person.
@@ -89,7 +90,7 @@ Revert the pull request. The new fields on stage records are ignored by the old 
 - 2 red: `pytest tests/test_chain_replay.py` → 6 failed: code stays dispatched
 - 3 red: `pytest tests/test_chain_replay.py` → 6 failed: test stays queued
 - 4 red: `pytest tests/test_chain_replay.py` → test_polling_alone_finishes_the_card failed
-- 1: `pytest tests/test_chain_replay.py` → 20 passed
+- 1: `pytest tests/test_chain_replay.py` → 23 passed
 - 2: `pytest tests/test_chain_replay.py tests/test_card_pfactory_event.py` → passed
 - 3: `pytest tests/test_chain_replay.py -k press` → 2 passed
 - 4: `pytest tests/test_chain_replay.py -k "polling or late or never_came"` → 3 passed
@@ -119,3 +120,8 @@ Revert the pull request. The new fields on stage records are ignored by the old 
 - codex-diff r2 F3 [blocker] a late report from before a re-run could settle it => fixed (tests/test_chain_replay.py)
 - codex-diff r2 F4 [blocker] an old listing could name the project of the current run => fixed (tests/test_chain_replay.py)
 - codex-diff r2 F5 a queued test stopped meanwhile was started again => fixed (tests/test_chain_replay.py)
+- codex-diff r3: 4 findings
+- codex-diff r3 F1 [blocker] an old verdict on the card's own key could finish the test => fixed (tests/test_chain_replay.py)
+- codex-diff r3 F2 [blocker] the live feed dropped the outcome, so a failure read as a pass => fixed (apps/backend/cfactory/upstream_ws.py)
+- codex-diff r3 F3 [blocker] a late failure was lost for a test the card sent itself => fixed (tests/test_chain_replay.py)
+- codex-diff r3 F4 an event without a time counts as new => rejected: every TFactory completion event carries `time` (`cloudevents_fields`)

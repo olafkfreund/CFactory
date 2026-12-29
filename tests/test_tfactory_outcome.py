@@ -265,3 +265,133 @@ def test_another_projects_failed_verify_is_not_held(client, cards, items):
     )
 
     assert items.get("task-7").tfactory.status == "triaged"
+
+
+FAILED_AT, AGAIN_AT = "2030-01-01T10:00:00+00:00", "2030-01-01T11:00:00+00:00"
+
+
+def _failed(client, cards):
+    key = _testing(client, cards)
+    _send(
+        client,
+        outcome="failure",
+        halt_reason=REASON,
+        project_id=TF_PROJECT,
+        updated_at=FAILED_AT,
+    )
+    assert _state(cards, key) == ("failed", "blocked")
+    return key
+
+
+def _again(client, event_id="ev-again", **extra):
+    body = {"outcome": "success", "project_id": TF_PROJECT, "updated_at": AGAIN_AT, **extra}
+    _send(client, event_id=event_id, **body)
+
+
+def test_a_later_success_of_the_same_task_finishes_a_failed_test(client, cards):
+    """#767: the stage and the card say the same."""
+    key = _failed(client, cards)
+
+    _again(client)
+
+    assert _state(cards, key) == ("done", "done")
+    assert REASON not in _entry(cards, key, "test")["detail"]
+    # And a failure after that counts again.
+    later = "2030-01-01T12:00:00+00:00"
+    _send(client, event_id="ev-3", outcome="failure", project_id=TF_PROJECT, updated_at=later)
+    assert _state(cards, key) == ("failed", "blocked")
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"task_id": "task-8"},
+        {"project_id": "other-project"},
+        {"project_id": None},
+        {"outcome": "human_review"},
+        {"outcome": None},
+        {"updated_at": "2030-01-01T09:00:00+00:00"},
+        {"updated_at": "2030-01-01T10:30:00+01:00"},  # 09:30 UTC
+        {"updated_at": None},  # the time of arrival is not the time of the test
+        {"phase": "worker", "status": "completed"},
+    ],
+)
+def test_no_other_result_finishes_a_failed_test(client, cards, other):
+    key = _failed(client, cards)
+
+    _again(client, **other)
+
+    assert _state(cards, key)[0] == "failed"
+
+
+def test_a_success_has_to_beat_the_newest_failure(client, cards):
+    key = _failed(client, cards)
+    noon = "2030-01-01T12:00:00+00:00"
+    _send(client, event_id="ev-2", outcome="failure", project_id=TF_PROJECT, updated_at=noon)
+
+    assert _entry(cards, key, "test")["verdict_at"] == noon
+    _again(client)  # 11:00
+    assert _state(cards, key) == ("failed", "blocked")
+
+
+def test_a_success_has_to_beat_the_time_of_a_polled_failure(client, cards, poll):
+    key = _testing(client, cards)
+    poll(_row("failure", at=FAILED_AT))
+    assert _state(cards, key) == ("failed", "blocked")
+    assert _entry(cards, key, "test")["verdict_at"] == FAILED_AT
+
+    _again(client, updated_at="2030-01-01T09:59:00+00:00")
+    assert _state(cards, key) == ("failed", "blocked")
+    _again(client, event_id="ev-new", updated_at="2030-01-01T10:01:00+00:00")
+    assert _state(cards, key) == ("done", "done")
+
+
+def test_a_run_that_broke_off_counts_with_its_own_time(client, cards):
+    key = _testing(client, cards)
+    noon = "2030-01-01T12:00:00+00:00"
+    for number, at in enumerate((FAILED_AT, noon)):
+        _send(
+            client,
+            status="triager_failed",
+            event_id=f"ev-{number}",
+            outcome="failure",
+            project_id=TF_PROJECT,
+            updated_at=at,
+        )
+        assert _entry(cards, key, "test")["verdict_at"] == at
+    _again(client)  # 11:00
+    assert _state(cards, key) == ("failed", "blocked")
+
+
+def test_another_tasks_end_does_not_finish_a_failed_test(client, cards):
+    key = _failed(client, cards)
+    _again(client, event_id="ev-other", task_id="task-8")
+    _again(client, updated_at="2030-01-01T09:59:00+00:00")
+    assert _state(cards, key)[0] == "failed"
+    assert cards.get(key).status != "done"
+
+
+def test_an_older_failure_does_not_undo_a_newer_success(client, cards):
+    key = _failed(client, cards)
+    _again(client, updated_at="2030-01-01T12:00:00+00:00")
+    assert _state(cards, key) == ("done", "done")
+
+    late = {"outcome": "failure", "project_id": TF_PROJECT, "updated_at": AGAIN_AT}
+    _send(client, event_id="ev-late", correlation_key="tf-own-key", **late)
+    assert _state(cards, key) == ("done", "done")
+
+
+def test_a_test_that_failed_before_the_time_was_kept_can_still_recover(client, cards):
+    key = _failed(client, cards)
+
+    def forget(runs):
+        runs["test"].pop("verdict_at")
+        return runs, {}
+
+    cards.update_stage_runs(key, forget)
+    _again(client)
+    assert _state(cards, key)[0] == "failed"
+    noon = "2030-01-01T12:00:00+00:00"
+    _send(client, event_id="ev-2", outcome="failure", project_id=TF_PROJECT, updated_at=noon)
+    _again(client, event_id="ev-3", updated_at="2030-01-01T13:00:00+00:00")
+    assert _state(cards, key) == ("done", "done")

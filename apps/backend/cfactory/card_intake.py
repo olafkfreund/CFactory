@@ -2349,14 +2349,73 @@ def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     return bool(earlier) and item.pfactory.task_id in earlier
 
 
-def _late_failure(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
-    """#716: TFactory's failure event about this attempt, after a poll settled it."""
+def _late_result(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
+    """TFactory's verdict about this attempt, after another one settled it.
+
+    A failure may follow a poll that read ``done`` (#716), but not a success that is
+    newer. A success may follow a failure when TFactory tests the same task again
+    (#767): it names the project, because a task id repeats across projects, and is
+    newer. A newer failure of a failed test moves the time a success has to beat.
+    """
+    if event is None or event.task_id not in (entry.get("upstream_id"), entry.get("listed_id")):
+        return False
+    status, timed = entry.get("status"), bool(entry.get("verdict_at"))
+    if is_failure_or_stuck(event.status):
+        if event.project_id not in (None, entry.get("upstream_project")):
+            return False
+        if status == DONE:
+            return _verify_failed(event) and (not timed or _newer(event, entry))
+        # A test that failed before the time was kept gets it from its next failure.
+        return status == FAILED and (_newer if timed else _sent_since)(event, entry)
     return (
-        event is not None
-        and entry.get("status") == DONE
-        and event.task_id in (entry.get("upstream_id"), entry.get("listed_id"))
-        and event.project_id in (None, entry.get("upstream_project"))
+        status == FAILED
+        and event.project_id is not None
+        and event.project_id == entry.get("upstream_project")
+        and _sent_since(event, entry)
+        and not event.untimed  # the time of arrival is not the time of the test
+        and _newer(event, entry)
     )
+
+
+def _newer(event: CompletionEvent, entry: dict[str, Any]) -> bool:
+    """Whether ``event`` is from after the verdict that settled the test."""
+    try:
+        settled = datetime.fromisoformat(str(entry.get("verdict_at")))
+    except ValueError:
+        return False
+    return event.updated_at is not None and event.updated_at > settled
+
+
+def _verdict_at(
+    stage: Stage, status: str, late: CompletionEvent | None, polled_at: datetime | None
+) -> dict[str, Any]:
+    """The time of the verdict on a test, for :func:`_newer`.
+
+    A polled success has none: the verdict itself may still correct it (#716).
+    """
+    if stage is not Stage.TEST:
+        return {}
+    at = late.updated_at if late is not None else None
+    if status == FAILED:
+        at = at or polled_at or datetime.now(UTC)
+    elif late is not None and late.untimed:
+        at = None
+    return {"verdict_at": at.isoformat() if at else None}
+
+
+def _test_stays_failed(item: WorkItem, entry: dict[str, Any]) -> bool:
+    """The item reads done from a result that is older than the failure (#767)."""
+    if entry.get("status") != FAILED or not is_done(item.tfactory.status or ""):
+        return False
+    results = [
+        e
+        for e in item.timeline
+        if e.service is Service.TFACTORY
+        and is_done(e.status)
+        and e.phase not in ("worker", "worker_progress")
+        and e.task_id == item.tfactory.task_id
+    ]
+    return bool(entry.get("verdict_at")) and not any(_newer(e, entry) for e in results)
 
 
 def _other_tasks_test(item: WorkItem, entry: dict[str, Any]) -> bool:
@@ -2390,7 +2449,8 @@ def _settle(  # noqa: PLR0913 — independent write options
     *,
     polled: bool = False,
     correlation_key: str | None = None,
-    late_fail: CompletionEvent | None = None,
+    late: CompletionEvent | None = None,
+    polled_at: datetime | None = None,
 ) -> Card:
     """Move every in-flight stage record to its terminal state from the timeline.
 
@@ -2432,7 +2492,7 @@ def _settle(  # noqa: PLR0913 — independent write options
                     update = {"status": STOPPED, "detail": detail, "ended": status}
                     card_fields = {"status": "blocked"}
             elif entry.get("status") != DISPATCHED and not (
-                stage is Stage.TEST and _late_failure(late_fail, entry)
+                stage is Stage.TEST and _late_result(late, entry)
             ):
                 continue
             elif is_failure_or_stuck(status):
@@ -2442,6 +2502,7 @@ def _settle(  # noqa: PLR0913 — independent write options
             elif is_done(status):
                 update = {"status": DONE, "detail": status}
             if update:
+                update |= _verdict_at(stage, update["status"], late, polled_at)
                 runs[stage.value] = _merge_run(entry, update)
                 changed = True
                 if applied is not None:
@@ -2827,9 +2888,8 @@ def _settle_by_run(  # noqa: PLR0913 — apply_status's own collaborators
     if (entry.get("reran") or entry.get("adopted")) and not _sent_since(event, entry):
         return
     applied: list[str] = []
-    late_fail = event if _verify_failed(event) else None
     # ``polled``: the view holds one stage, so the status comes from the records.
-    settled = _settle(store, card, view, applied, polled=True, late_fail=late_fail)
+    settled = _settle(store, card, view, applied, polled=True, late=_verdict(event))
     if stage.value not in applied:
         return
     _advance(store, settled, settings=settings, transport=transport, on_dispatch=on_dispatch)
@@ -2838,6 +2898,16 @@ def _settle_by_run(  # noqa: PLR0913 — apply_status's own collaborators
 
 def _verify_failed(event: CompletionEvent) -> bool:
     return event.service is Service.TFACTORY and event.status.startswith("verify_failed")
+
+
+def _verdict(event: CompletionEvent | None) -> CompletionEvent | None:
+    """``event`` when it is TFactory's result: a failure, or an outcome ``success``."""
+    if event is None or event.service is not Service.TFACTORY:
+        return None
+    if event.phase in ("worker", "worker_progress"):
+        return None  # one worker's end is no verdict
+    passed = is_done(event.status) and event.outcome == "success"
+    return event if passed or is_failure_or_stuck(event.status) else None
 
 
 def _event_card(  # noqa: PLR0913 — apply_status's own collaborators
@@ -2912,8 +2982,7 @@ def apply_status(  # noqa: PLR0913
     # #684: card keys repeat across tenants. Every read and write below is the card's tenant's.
     cards = cards.scoped(card.tenant_id)
     key = item.correlation_key
-    late_fail = event if event is not None and _verify_failed(event) else None
-    settled = _settle(cards, card, item, correlation_key=key, late_fail=late_fail)
+    settled = _settle(cards, card, item, correlation_key=key, late=_verdict(event))
     if settled.correlation_key != key:
         return None  # re-keyed since it was read: the event is no longer about it (#662)
     if event is not None:
@@ -2946,6 +3015,8 @@ def apply_status(  # noqa: PLR0913
             if ended or (entry.get("status") == DISPATCHED and _stale(item, stage, entry)):
                 # #700: an earlier run's result must not block or finish the card.
                 seen = _with_status(seen, stage, None if ended else "running")
+            elif stage is Stage.TEST and _test_stays_failed(item, entry):
+                seen = _with_status(seen, stage, _RECORD_SLICE[FAILED])
             elif stage is Stage.TEST and _other_tasks_test(item, entry):
                 # #716: another task on the key does not move a done test.
                 seen = _with_status(seen, stage, _RECORD_SLICE[DONE])
@@ -3006,12 +3077,20 @@ def _fresh(entry: dict[str, Any], item: AdapterItem) -> bool:
     """Whether the listed result is from this attempt, not an earlier run of the id."""
     if item.service is Service.PFACTORY:
         return True  # every ingest is a new session id
+    at = _result_time(item)
     try:
-        at = datetime.fromisoformat(item.result_at or "")
         sent = datetime.fromisoformat(str(entry.get("dispatched_at")))
     except ValueError:
         return False
-    return (at if at.tzinfo else at.replace(tzinfo=UTC)) > sent
+    return at is not None and at > sent
+
+
+def _result_time(item: AdapterItem) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(item.result_at or "")
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=UTC)
 
 
 def _in_flight(cards: list[Card]) -> list[tuple[Card, Stage, dict[str, Any], set[str]]]:
@@ -3228,7 +3307,9 @@ def apply_polled(
             if not planned and not _held(store, card, stage, entry, result):
                 continue
             applied: list[str] = []
-            settled = _settle(store, card, view, applied, polled=True)
+            settled = _settle(
+                store, card, view, applied, polled=True, polled_at=_result_time(found[0])
+            )
             if stage.value not in applied:
                 continue  # an event or a stop got there first; its verdict stands
             if "listed_id" in entry:

@@ -1,6 +1,6 @@
 # CFactory
 
-**Keeps the board and runs the plan, code and test stages of each card.**
+**Keeps the board and sends each card to planning, coding and testing in the other services.**
 
 [Docs](https://cfactory.freundcloud.com/) · [Service page](https://factory.freundcloud.com/cfactory/) · [Get started](https://factory.freundcloud.com/run-locally/)
 
@@ -9,8 +9,8 @@
 <sub>From the run of 30 December 2026: the card at the end, blocked in the test stage.</sub>
 
 **In:** cards you create or import from an issue tracker, and the progress the other services report.<br>
-**Out:** a board with the state of each card, its stage attempts, their cost and the actions you can take.<br>
-**A person decides:** what **Needs you** shows, such as approving a plan or a blocked card. The copilot only prepares an action; a person confirms it.
+**Out:** a board with the state of each card, its stage attempts, the tokens it used and the actions you can take.<br>
+**A person decides:** what **Needs you** shows, such as approving a plan, or recovering a failed task. The copilot only prepares an action; a person confirms it.
 
 ## Part of Factory
 
@@ -22,7 +22,7 @@ not.
 | Service | Its job |
 |---|---|
 | [PFactory](https://github.com/olafkfreund/PFactory) | Plans. Turns a brief into a plan with tasks, reviews it and waits for a person to approve. |
-| [AIFactory](https://github.com/olafkfreund/AIFactory) | Codes. Builds the approved plan on its own branch and opens a pull request. |
+| [AIFactory](https://github.com/olafkfreund/AIFactory) | Codes. Builds the approved plan on its own branch and can open a pull request. |
 | [TFactory](https://github.com/olafkfreund/TFactory) | Tests. Writes and runs its own tests against the build, apart from the coder. |
 | **CFactory** | The cockpit. A board of cards; each card shows its plan, code and test stage. |
 | [RFactory](https://github.com/olafkfreund/RFactory) | The voice way in. A bot that joins team calls and runs standups from the board. |

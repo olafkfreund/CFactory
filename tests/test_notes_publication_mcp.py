@@ -101,7 +101,7 @@ class FakeNotesPublicationService:
             raise self.__class__.next_error
         if self.__class__.entered is not None and self.__class__.release is not None:
             self.__class__.entered.set()
-            self.__class__.release.wait(5)
+            self.__class__.release.wait(30)
 
     def destination(self, args: dict[str, Any]) -> dict[str, Any]:
         self._record("destination", args)
@@ -690,6 +690,7 @@ def test_notes_publication_runs_in_threadpool(env):
             try:
                 listed = await asyncio.wait_for(call("tools/list", {}), timeout=20)
                 assert listed.status_code == 200
+                assert not slow.done()  # answered while the slow call was still running
             finally:
                 release.set()
             finished = await asyncio.wait_for(slow, timeout=20)

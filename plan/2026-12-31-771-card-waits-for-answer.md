@@ -12,6 +12,7 @@ files:
   - apps/backend/cfactory/card_intake.py
   - tests/test_card_poll_settle.py
   - apps/frontend-web/src/CardParts.tsx
+  - apps/frontend-web/src/api.ts
   - apps/frontend-web/src/cardStop.test.tsx
   - verify/*
 dependencies: []
@@ -29,15 +30,17 @@ for more than 90 minutes and nobody could see it on the board.
 - **O1.** While the build waits for an answer, also after the question expired, the code stage says
   "waits for you: answer the coder's question in AIFactory".
 - **O2.** The note goes away when the build resumes. It never changes the stage's status or starts a stage.
-- **O3.** The board shows the note on the code chip. Other details of a running code stage stay in the tooltip.
+- **O3.** The board shows the note on the code chip while the stage runs.
 
 ## Design
 
-`_note_waiting` already does this for the plan stage on each poll. It takes the stage as an argument, and for
-the code stage it uses `item.review_reason == "needs_input"`, which AIFactory keeps until the answer. A row from
-before this attempt was sent is not used (`_fresh`). It still replaces only its own notes.
+The poll that already reads the build writes the note: `human_review` with `review_reason == "needs_input"`, which
+AIFactory keeps until the answer. A row from before this attempt was sent is not used (`_fresh`).
 
-Rejected: reading the question's text onto the card. The work item already shows it.
+The note has its own field, `waits_for`. The stage's `detail` can already hold a warning, for example that the
+chosen agent was not honoured, and must not be replaced.
+
+Rejected: the `detail` text, as the plan stage does, for that reason. Rejected: reading the question's text onto the card. The work item already shows it.
 
 ## Done when
 
@@ -45,15 +48,15 @@ Rejected: reading the question's text onto the card. The work item already shows
 |---|---|---|
 | O1 the code stage says what it waits for | `tests/test_card_poll_settle.py` | pre-merge |
 | O2 the note goes away and changes nothing else | `tests/test_card_poll_settle.py` | pre-merge |
-| O3 the chip shows only a waiting note | `apps/frontend-web/src/cardStop.test.tsx` | pre-merge |
+| O3 the chip shows the note only while the stage runs | `apps/frontend-web/src/cardStop.test.tsx` | pre-merge |
 
 ## Steps
 
-1. `card_intake.py`: `_note_waiting` for the plan and code stages, called from `apply_polled` → verify by `pytest tests/test_card_poll_settle.py tests/test_chain_replay.py tests/test_card_lifecycle_model.py`
+1. `card_intake.py`: a new `_note_question` for the code stage, called from `apply_polled` → verify by `pytest tests/test_card_poll_settle.py tests/test_chain_replay.py tests/test_card_lifecycle_model.py`
    Deps: none
-   Traps: a stage that is `stopping` keeps the detail of its stop. The card model gate: run `factory verify run model-cfactory-card-lifecycle` after the code commit.
+   Traps: the card model gate: run `factory verify run model-cfactory-card-lifecycle` after the code commit.
    Skills: none
-2. `CardParts.tsx`: show the detail of a running code stage when it starts with "waits for you:" → verify by `npx vitest run src/cardStop.test.tsx`
+2. `CardParts.tsx`: show `waits_for` of a running stage → verify by `npx vitest run src/cardStop.test.tsx`
    Deps: 1
    Traps: none
    Skills: none
@@ -73,3 +76,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 4 findings
+- codex-plan r1 F1 [blocker] a warning in the detail hides the note => fixed (apps/backend/cfactory/card_intake.py)
+- codex-plan r1 F2 [blocker] a row without an update time never shows the note => rejected: AIFactory writes the time with the pause (seen on the real paused task), and results already need it
+- codex-plan r1 F3 a reason that outlives the pause keeps the note => fixed (apps/backend/cfactory/card_intake.py)
+- codex-plan r1 F4 a failed note write skips the result of that poll => rejected: both writes go to the same row, and the next poll repeats them

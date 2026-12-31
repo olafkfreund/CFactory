@@ -1,17 +1,42 @@
 # CFactory
-CFactory — the agentic control-tower cockpit over the PARR pipeline. One pane of glass + LLM copilot across PFactory, AIFactory and TFactory. Ports 3110/3111.
 
-Recently shipped:
+**Keeps the board and sends each card to planning, coding and testing in the other services.**
 
-- **Live execution diagram** — an animated dependency-graph in the task-detail drawer that draws whichever PARR stage is furthest along (test, else code, else plan) from a shared `graph` field on `GET /api/workitems/{key}/process`. Done nodes turn green with a robot stamp, active nodes pulse cyan, failed shake red, stalled pulse amber; the edge the work is flowing along animates with marching dashes, and each node carries a live mm:ss timer.
-- **Per-task cost and tokens** — a "Cost & tokens by task" panel in Mission Control plus a live cost/token stamp on running task cards, sourced from CFactory's own `/api/tokens` event store.
-- **Per-worker observability** — per-worker / per-provider cost and token attribution, drilled down from `GET /api/tokens/by_worker`.
-- **Requirement-to-test traceability** — a Traceability panel renders the `verification.traceability[]` matrix as an **acceptance-criterion x test x VAL x verdict** table: one row per AC showing its covering test(s), the Verification Assurance Level reached, and the pass/fail/not_run verdict. An AC with no covering test is flagged as a gap, not left blank. Backed additively on `GET /api/workitems/{key}/process` (RFC-0015).
-- **Readable plan artifacts** — the human-readable spec / plan / tasks Markdown PFactory emits is shown as tabbed docs in the task drawer, so reviewers read the plan as prose rather than raw structures.
-- **Cost estimate vs actual + routing rationale** — for one task, the pre-execution `cost_estimate_usd` and routing class/rationale (RFC-0014) shown next to the actual rolled-up spend, with estimate-vs-actual variance. A real `$` figure appears only for **metered** billing; subscription and local runs report tokens and time, never a notional dollar amount.
-- **Running cost, not terminal-gated** — the cockpit records usage from any completion event that carries it, including the **non-terminal** snapshots PFactory and AIFactory emit, so a plan parked awaiting approval or a build still in flight reports what it has spent so far instead of showing `$0`.
-- **Human-in-the-loop actions** — the copilot never writes to an upstream on its own. It *prepares* an action — Approve plan, Approve review (accept code, open PR, then merge), Reject review, Recover, or Remove a failed task — and every write waits for an explicit human click, then is audited. Remove works on a failed task; plan-stage tasks have no delete endpoint, so Remove is disabled there.
-- **Self-cleaning board** — stuck and stalled cards no longer linger as phantom "running" tasks. A stage an upstream reports as `stalled` is filtered out of the live feed and pruned from the board, and a silent *running* frontier that goes past the stall deadline is age-pruned each poll cycle. A parked `*_review` or queued frontier legitimately waiting on a human is never pruned.
-- **LIVE AGENTS across all three stages** — the panel unions AIFactory rmux sessions (streamable, with a console) and TFactory verify sessions (informational rows), so an active verify no longer reads as "idle". The empty state is honest instead of overclaiming.
+[Docs](https://cfactory.freundcloud.com/) · [Service page](https://factory.freundcloud.com/cfactory/) · [Get started](https://factory.freundcloud.com/run-locally/)
+
+<img src="https://factory.freundcloud.com/assets/showcase/cfactory-board.webp" alt="The CFactory planning board with a blocked card that shows its three stages" width="880">
+
+<sub>From the run of 30 December 2026: the card at the end, blocked in the test stage.</sub>
+
+**In:** cards you create or import from an issue tracker, and the progress the other services report.<br>
+**Out:** a board with the state of each card, its stage attempts, the tokens it used and the actions you can take.<br>
+**A person decides:** what **Needs you** shows, such as approving a plan, or recovering a failed task. The copilot only prepares an action; a person confirms it.
+
+## Part of Factory
+
+[Factory](https://factory.freundcloud.com/) is an open, self-hosted pipeline that takes a card on a board through a
+reviewed plan, code and independently run tests, with a person approving at the gates.
+[One run](https://factory.freundcloud.com/one-run/) follows a real card from start to end, with what worked and what did
+not.
+
+| Service | Its job |
+|---|---|
+| [PFactory](https://github.com/olafkfreund/PFactory) | Plans. Turns a brief into a plan with tasks, reviews it and waits for a person to approve. |
+| [AIFactory](https://github.com/olafkfreund/AIFactory) | Codes. Builds the approved plan on its own branch and can open a pull request. |
+| [TFactory](https://github.com/olafkfreund/TFactory) | Tests. Writes and runs its own tests against the build, apart from the coder. |
+| **CFactory** | The cockpit. A board of cards; each card shows its plan, code and test stage. |
+| [RFactory](https://github.com/olafkfreund/RFactory) | The voice way in. A bot that joins team calls and runs standups from the board. |
+
+## Run it
+
+```bash
+nix develop
+just bootstrap && just ui-install
+just run    # API on :3111, on every network interface; use it only on a network you trust
+just ui     # cockpit on http://localhost:3110, in a second shell
+```
+
+[Get started](https://factory.freundcloud.com/run-locally/) shows how to connect the other services and how to listen on
+this machine only.
 
 See the [architecture docs](docs/architecture.md) and the [environment reference](docs/dev/environment-reference.md) for details, or the live cockpit docs at <https://cfactory.freundcloud.com>.

@@ -3186,6 +3186,7 @@ def _held(
 
 _WAITS_APPROVAL = "waits for you: read and approve the plan"
 _WAITS_REVISION = "waits for you: the review found problems in the plan"
+_WAITS_ANSWER = "waits for you: answer the coder's question in AIFactory"
 
 
 def _plan_ended(store: CardStore, card: Card, entry: dict[str, Any], item: AdapterItem) -> bool:
@@ -3213,6 +3214,28 @@ def _note_waiting(store: CardStore, card: Card, entry: dict[str, Any], item: Ada
         if not same:
             return None
         runs[Stage.PLAN.value] = {**current, "detail": note}
+        return runs, {}
+
+    store.update_stage_runs(card.card_key, mutate)
+
+
+def _note_question(
+    store: CardStore, card: Card, stage: Stage, entry: dict[str, Any], item: AdapterItem
+) -> None:
+    """Say on the code stage that its build waits for an answer (#771)."""
+    if stage is not Stage.CODE or not _fresh(entry, item):
+        return
+    paused = item.status == "human_review" and item.review_reason == "needs_input"
+    # Its own field: the detail may hold a warning about the dispatch.
+    note = _WAITS_ANSWER if paused else None
+    if entry.get("waits_for") == note:
+        return
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        current = _entry(runs, stage.value)
+        if any(current.get(k) != entry.get(k) for k in ("run_id", "status")):
+            return None
+        runs[stage.value] = {**current, "waits_for": note}
         return runs, {}
 
     store.update_stage_runs(card.card_key, mutate)
@@ -3302,6 +3325,7 @@ def apply_polled(
         key = card.correlation_key or card.card_key
         view = WorkItem(correlation_key=key).model_copy(update={service.value: state})
         try:
+            _note_question(store, card, stage, entry, found[0])
             result = found[0].result if _fresh(entry, found[0]) else None
             planned = stage is Stage.PLAN and _plan_ended(store, card, entry, found[0])
             if not planned and not _held(store, card, stage, entry, result):

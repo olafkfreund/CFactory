@@ -224,6 +224,33 @@ def test_a_plan_says_what_it_waits_for(client, cards, upstream, poll):
     assert len(upstream.calls) == 1
 
 
+@pytest.mark.parametrize("detail", [None, "the agent was not honoured"])
+def test_a_build_says_that_it_waits_for_an_answer(client, cards, upstream, poll, detail):
+    key, _ = _coded(client, cards)
+    cards.update_stage_runs(key, lambda r: ({**r, "code": {**r["code"], "detail": detail}}, {}))
+    before, calls = _entry(cards, key, "code"), len(upstream.calls)
+
+    def waits_for(*row, **at):
+        poll(_af(*row, **at))
+        entry = _entry(cards, key, "code")
+        assert {**entry, "waits_for": None} == {**before, "waits_for": None}
+        return entry.get("waits_for")
+
+    asks = ("human_review", "needs_input")
+    old = "2026-01-01T00:00:00+00:00"  # a row from before this attempt says nothing
+    assert waits_for(*asks, at=old) is None
+    for _ in range(2):
+        assert waits_for(*asks) == "waits for you: answer the coder's question in AIFactory"
+    assert waits_for("in_progress", at=old)
+    assert waits_for("in_progress", "needs_input") is None  # it goes on; the reason may lag
+    assert waits_for(*asks)
+    assert len(upstream.calls) == calls
+
+    poll(_af("human_review", "completed"))
+    entry = _entry(cards, key, "code")
+    assert (entry["status"], entry["waits_for"]) == ("done", None)
+
+
 def test_aifactory_lists_a_finished_build_for_review(client, cards, poll):
     key, _ = _coded(client, cards)
 

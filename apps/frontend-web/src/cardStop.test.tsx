@@ -364,6 +364,14 @@ describe("stopping a running stage from the card", () => {
     expect(text().includes("waits for your approval")).toBe(said);
   });
 
+  it.each([
+    ["dispatched", true],
+    ["done", false],
+  ] as const)("says on a %s code chip that it waits for an answer", async (status, said) => {
+    await show(card("code", { status, waits_for: "waits for you: answer the coder's question" }));
+    expect(text().includes("waits for you: answer")).toBe(said);
+  });
+
   it.each(["dispatched", "done", "failed", "stopped"] as const)(
     "says on a %s chip that an earlier snapshot was tested",
     async (status) => {

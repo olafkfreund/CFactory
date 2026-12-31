@@ -1639,6 +1639,8 @@ export const StageRunSchema = z
     dispatched_at: z.string().nullable().optional(),
     ref: z.string().nullable().optional(),
     detail: z.string().nullable().optional(),
+    // #771: what a running build waits for a person to do.
+    waits_for: z.string().nullable().optional(),
     // How the factory said a stopped run ended (#696).
     ended: z.string().nullable().optional(),
     // A person ended it (#696); no factory answer confirmed the stop.

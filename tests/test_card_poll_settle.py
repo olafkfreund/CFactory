@@ -237,9 +237,11 @@ def test_a_build_says_that_it_waits_for_an_answer(client, cards, upstream, poll,
         return entry.get("waits_for")
 
     asks = ("human_review", "needs_input")
-    assert waits_for(*asks, at="2026-01-01T00:00:00+00:00") is None
+    old = "2026-01-01T00:00:00+00:00"  # a row from before this attempt says nothing
+    assert waits_for(*asks, at=old) is None
     for _ in range(2):
         assert waits_for(*asks) == "waits for you: answer the coder's question in AIFactory"
+    assert waits_for("in_progress", at=old)
     assert waits_for("in_progress", "needs_input") is None  # it goes on; the reason may lag
     assert waits_for(*asks)
     assert len(upstream.calls) == calls

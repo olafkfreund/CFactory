@@ -3223,11 +3223,11 @@ def _note_question(
     store: CardStore, card: Card, stage: Stage, entry: dict[str, Any], item: AdapterItem
 ) -> None:
     """Say on the code stage that its build waits for an answer (#771)."""
-    if stage is not Stage.CODE:
+    if stage is not Stage.CODE or not _fresh(entry, item):
         return
     paused = item.status == "human_review" and item.review_reason == "needs_input"
     # Its own field: the detail may hold a warning about the dispatch.
-    note = _WAITS_ANSWER if paused and _fresh(entry, item) else None
+    note = _WAITS_ANSWER if paused else None
     if entry.get("waits_for") == note:
         return
 

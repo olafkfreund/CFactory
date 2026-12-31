@@ -75,6 +75,13 @@ None yet.
 
 ## Evidence
 
+- 1: `pytest tests/test_card_*.py tests/test_chain_replay.py tests/test_tfactory_outcome.py` → all passed
+- 1 red: `the new test against the old code` → 1 failed, no note on the code stage
+- 2: `npx vitest run src/cardStop.test.tsx` → 45 passed
+- O1: tests/test_card_poll_settle.py
+- O2: tests/test_card_poll_settle.py
+- O3: apps/frontend-web/src/cardStop.test.tsx
+
 ## Review triage
 
 - codex-plan r1: 4 findings
@@ -82,3 +89,5 @@ None yet.
 - codex-plan r1 F2 [blocker] a row without an update time never shows the note => rejected: AIFactory writes the time with the pause (seen on the real paused task), and results already need it
 - codex-plan r1 F3 a reason that outlives the pause keeps the note => fixed (apps/backend/cfactory/card_intake.py)
 - codex-plan r1 F4 a failed note write skips the result of that poll => rejected: both writes go to the same row, and the next poll repeats them
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 a row from before the attempt clears the note => fixed (apps/backend/cfactory/card_intake.py)

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 771
 tiers:
   1: "standard — the poll writes one more note on a stage, with regression tests"

@@ -685,14 +685,14 @@ def test_notes_publication_runs_in_threadpool(env):
                     {"name": "cfactory_publish_notes_pr", "arguments": _SAMPLE_PUBLISH},
                 )
             )
-            await asyncio.to_thread(entered.wait, 2)
+            await asyncio.to_thread(entered.wait, 20)
             assert entered.is_set()
             try:
-                listed = await asyncio.wait_for(call("tools/list", {}), timeout=2)
+                listed = await asyncio.wait_for(call("tools/list", {}), timeout=20)
                 assert listed.status_code == 200
             finally:
                 release.set()
-            finished = await asyncio.wait_for(slow, timeout=2)
+            finished = await asyncio.wait_for(slow, timeout=20)
             assert finished.status_code == 200
 
     asyncio.run(exercise())

@@ -4,10 +4,14 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from cfactory.actions import propose_reject_review
 from cfactory.adapters.tfactory import TFactoryAdapter
 from cfactory.models import CompletionEvent, Service, ServiceState
+from cfactory.status_taxonomy import TESTS_REJECTED
+from cfactory.upstream_ws import parse_upstream_message
 from test_card_poll_settle import (  # noqa: F401 — fixtures
     TF_PROJECT,
     _listing,
@@ -488,3 +492,55 @@ def test_rejected_tests_can_be_sent_back_to_the_build(client, cards, items):
     assert action is not None
     assert action.endpoint == "/api/tasks/p:001/apply-correction"
     assert "tests rejected: 2 of 16" in action.payload["fix_request_md"]
+
+
+def test_only_a_test_verdict_settles_a_listed_test(client, cards, items):
+    """#779 F2: the list says done while the poll still waits to check the rejects."""
+    key = _testing(client, cards)
+    state = ServiceState(task_id="task-7", status="triaged", extra={"project_id": TF_PROJECT})
+    items.upsert_snapshot("task-7", Service.TFACTORY, state)
+
+    _send(client, "completed", "ev-other", service="aifactory", task_id="code-1")
+
+    assert _state(cards, key) == ("dispatched", "in_progress")
+
+
+def test_a_late_copy_of_the_accepted_run_does_not_block_again(client, cards):
+    """#779 F6: the same verdict arriving after the answer, stamped later."""
+    key = _testing(client, cards)
+    _send(client, time="2030-01-01T00:00:00+00:00", **_evidence(14, 0, 2))
+    client.patch(f"/api/cards/{key}", json={"status": "done"})
+
+    _send(client, event_id="ev-delayed", time="2030-01-01T00:05:00+00:00", **_evidence(14, 0, 2))
+
+    assert _state(cards, key) == ("done", "done")
+
+
+def test_a_verdict_that_changed_is_not_accepted(client, cards, monkeypatch):
+    """#779 F5: the person answered another verdict than the one now on the card."""
+    key = _testing(client, cards)
+    _send(client, time="2030-01-01T00:00:00+00:00", **_evidence(14, 0, 2))
+    update = cards.update
+
+    def newer_first(card_key, changes, **kwargs):
+        monkeypatch.setattr(cards, "update", update)
+        _send(client, event_id="ev-new", time="2031-01-01T00:00:00+00:00", **_evidence(9, 0, 7))
+        return update(card_key, changes, **kwargs)
+
+    monkeypatch.setattr(cards, "update", newer_first)
+    resp = client.patch(f"/api/cards/{key}", json={"status": "done"})
+
+    assert resp.status_code == 409, resp.text
+    assert _state(cards, key) == ("failed", "blocked")
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_the_relay_forwards_the_counts(wrapped):
+    """#779 F1: a relayed success with rejects must not settle as done."""
+    ids = {"correlation_key": "task-7", "task_id": "task-7", "status": "done"}
+    body = {**ids, **_evidence(1, 0, 2)}
+    raw = {"type": "completion", "payload": body} if wrapped else body
+
+    event = parse_upstream_message(Service.TFACTORY, json.dumps(raw))
+
+    assert event is not None and event.status == TESTS_REJECTED

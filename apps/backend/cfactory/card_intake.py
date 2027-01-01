@@ -71,6 +71,7 @@ from .adapters.base import AdapterItem
 from .cards import Card, CardStore
 from .config import Settings, get_settings
 from .git_config import GitTarget, clone_url, owns_project, qualify_repo
+from .github_sync import DescriptionNotSavedError
 from .models import CompletionEvent, Service, ServiceState, Stage, WorkItem
 from .status_taxonomy import TESTS_REJECTED, is_done, is_failure_or_stuck, is_terminal
 
@@ -2363,6 +2364,10 @@ def _late_result(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
     if is_failure_or_stuck(event.status):
         if event.project_id not in (None, entry.get("upstream_project")):
             return False
+        # #779: TFactory names no run, so the accepted counts are the run's name.
+        answered = f"{event.status}: {event.halt_reason}, accepted by "
+        if entry.get("accepted") and str(entry.get("detail")).startswith(answered):
+            return False
         if status == DONE:
             return _verify_failed(event) and (not timed or _newer(event, entry))
         # A test that failed before the time was kept gets it from its next failure.
@@ -2443,6 +2448,14 @@ def _foreign_to_finished(item: WorkItem, entry: dict[str, Any]) -> bool:
     return not item.pfactory.task_id or _stale(item, Stage.PLAN, entry)
 
 
+def _tested(event: CompletionEvent, entry: dict[str, Any]) -> bool:
+    """Whether ``event`` is TFactory's own end of this test attempt's task."""
+    if event.service is not Service.TFACTORY or event.phase in ("worker", "worker_progress"):
+        return False
+    sent = {entry.get("upstream_id"), entry.get("listed_id")} - {None, ""}
+    return is_done(event.status) and (not sent or event.task_id in sent)
+
+
 def _settle(  # noqa: PLR0913 — independent write options
     store: CardStore,
     card: Card,
@@ -2453,6 +2466,7 @@ def _settle(  # noqa: PLR0913 — independent write options
     correlation_key: str | None = None,
     late: CompletionEvent | None = None,
     polled_at: datetime | None = None,
+    event: CompletionEvent | None = None,
 ) -> Card:
     """Move every in-flight stage record to its terminal state from the timeline.
 
@@ -2501,7 +2515,10 @@ def _settle(  # noqa: PLR0913 — independent write options
                 extra = getattr(item, STAGE_SERVICE[stage].value).extra
                 reason = extra.get("halt_reason") if extra.get("outcome") else None
                 update = {"status": FAILED, "detail": f"{status}: {reason}" if reason else status}
-            elif is_done(status):
+            # #779: a listed or relayed "done" test has not had its rejects checked.
+            elif is_done(status) and (
+                stage is not Stage.TEST or polled or event is None or _tested(event, entry)
+            ):
                 update = {"status": DONE, "detail": status}
             if update:
                 update |= _verdict_at(stage, update["status"], late, polled_at)
@@ -2984,7 +3001,7 @@ def apply_status(  # noqa: PLR0913
     # #684: card keys repeat across tenants. Every read and write below is the card's tenant's.
     cards = cards.scoped(card.tenant_id)
     key = item.correlation_key
-    settled = _settle(cards, card, item, correlation_key=key, late=_verdict(event))
+    settled = _settle(cards, card, item, correlation_key=key, late=_verdict(event), event=event)
     if settled.correlation_key != key:
         return None  # re-keyed since it was read: the event is no longer about it (#662)
     if event is not None:
@@ -3019,6 +3036,12 @@ def apply_status(  # noqa: PLR0913
                 seen = _with_status(seen, stage, None if ended else "running")
             elif entry.get("accepted"):  # #779: the item still says rejected
                 seen = _with_status(seen, stage, _RECORD_SLICE[DONE])
+            elif (
+                stage is Stage.TEST
+                and entry.get("status") == DISPATCHED
+                and is_done(item.tfactory.status or "")
+            ):
+                seen = _with_status(seen, stage, "running")  # #779: not checked yet
             elif stage is Stage.TEST and _test_stays_failed(item, entry):
                 seen = _with_status(seen, stage, _RECORD_SLICE[FAILED])
             elif stage is Stage.TEST and _other_tasks_test(item, entry):
@@ -3283,13 +3306,16 @@ def _find_adopted(
 
 
 def _with_rejects(
-    view: WorkItem, project: str | None, rejected: Callable[[str, str], str | None] | None
+    view: WorkItem,
+    card: Card,
+    project: str | None,
+    rejected: Callable[[Card, str, str], str | None] | None,
 ) -> WorkItem:
     """``view`` with a passed test reading as rejected (#779), when TFactory says so."""
     task_id, status = view.tfactory.task_id, view.tfactory.status
     if not (rejected and project and task_id and status and is_done(status)):
         return view
-    reason = rejected(task_id, project)
+    reason = rejected(card, task_id, project)
     if not reason:
         return view
     extra = {"outcome": "success", "halt_reason": reason}
@@ -3297,21 +3323,22 @@ def _with_rejects(
     return view.model_copy(update={"tfactory": slice_})
 
 
-def accept_rejected_tests(store: CardStore, card: Card, actor: str) -> Card:
-    """A person moved a card with rejected tests to Done (#779): that is their answer."""
+def accepted_runs(seen: Card, card: Card, actor: str) -> dict[str, Any] | None:
+    """The stage records of a move to Done: a card with rejected tests is accepted (#779).
 
-    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        entry = _entry(runs, Stage.TEST.value)
-        detail = str(entry.get("detail"))
-        if entry.get("status") != FAILED or not detail.startswith(TESTS_REJECTED):
-            return None
-        said = f"{detail}, accepted by {actor}"
-        runs[Stage.TEST.value] = _merge_run(
-            entry, {"status": DONE, "accepted": True, "detail": said}
+    ``seen`` is the card the person answered and ``card`` the locked one. None when
+    there is nothing to accept; refused when the verdict changed in between.
+    """
+    before, entry = (_entry(_runs(c), Stage.TEST.value) for c in (seen, card))
+    detail = str(entry.get("detail"))
+    if entry.get("status") != FAILED or not detail.startswith(TESTS_REJECTED):
+        return None
+    if any(before.get(k) != entry.get(k) for k in ("run_id", "status", "detail", "verdict_at")):
+        raise DescriptionNotSavedError(
+            "verdict_changed", "the test verdict changed; reload the card and retry"
         )
-        return runs, {}
-
-    return store.update_stage_runs(card.card_key, mutate) or card
+    said = {"status": DONE, "accepted": True, "detail": f"{detail}, accepted by {actor}"}
+    return {**_runs(card), Stage.TEST.value: _merge_run(entry, said)}
 
 
 def apply_polled(  # noqa: PLR0913 — the poll's collaborators, as apply_status
@@ -3321,7 +3348,7 @@ def apply_polled(  # noqa: PLR0913 — the poll's collaborators, as apply_status
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
     on_dispatch: Callable[[str, dict[str, Any]], None] | None = None,
-    rejected: Callable[[str, str], str | None] | None = None,
+    rejected: Callable[[Card, str, str], str | None] | None = None,
 ) -> None:
     """:func:`apply_status` for results seen only in an upstream's task list.
 
@@ -3368,7 +3395,7 @@ def apply_polled(  # noqa: PLR0913 — the poll's collaborators, as apply_status
             planned = stage is Stage.PLAN and _plan_ended(store, card, entry, found[0])
             if not planned and not _held(store, card, stage, entry, result):
                 continue
-            view = _with_rejects(view, project, rejected)
+            view = _with_rejects(view, card, project, rejected)
             applied: list[str] = []
             settled = _settle(
                 store, card, view, applied, polled=True, polled_at=_result_time(found[0])

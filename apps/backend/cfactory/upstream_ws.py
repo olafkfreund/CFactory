@@ -106,6 +106,9 @@ def parse_upstream_message(service: Service, raw: str | bytes) -> CompletionEven
     if not isinstance(review, dict):
         review = None
 
+    # #779: the counts that turn a "success" with rejected tests into a failure.
+    evidence = first(data, "evidence", "payload.evidence")
+
     return CompletionEvent(
         correlation_key=str(key),
         service=service,
@@ -120,6 +123,7 @@ def parse_upstream_message(service: Service, raw: str | bytes) -> CompletionEven
         outcome=_text(data, "outcome", "payload.outcome"),
         halt_reason=_text(data, "halt_reason", "payload.halt_reason"),
         review=review,
+        evidence=evidence if isinstance(evidence, dict) else None,
         repo=first(data, "repo", "correlation.repo", "payload.repo", "payload.correlation.repo"),
     )
 

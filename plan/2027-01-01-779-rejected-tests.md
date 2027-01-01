@@ -18,6 +18,7 @@ files:
   - apps/backend/cfactory/progress.py
   - apps/backend/cfactory/adapters/tfactory.py
   - apps/backend/cfactory/actions.py
+  - apps/backend/cfactory/upstream_ws.py
   - apps/frontend-web/src/CardParts.tsx
   - apps/frontend-web/src/TaskActions.tsx
   - apps/frontend-web/src/cards.test.tsx
@@ -147,6 +148,13 @@ failed one.
 
 - The task-route method is `rejected_tests` (counts); the shared text builder
   `rejected_reason` is in `status_taxonomy.py`.
+- Review round 1: the acceptance is written by `store.update` together with the
+  column (`accepted_runs` replaces `accept_rejected_tests`); the poll's rejects
+  are also recorded on the work item (`progress._record_rejects`); the relay
+  (`upstream_ws.py`) forwards `evidence`; a test stage reads done only from the
+  poll's check or TFactory's own event.
+- A person's Done is refused (409 `verdict_changed`) when the verdict changed
+  since it was read.
 - `api-contract.json` is regenerated (`evidence` added). `openapi.yaml` unchanged.
 
 ## Evidence
@@ -173,3 +181,15 @@ argument); frontend 2 failed, 94 passed.
 - ruff: only findings already in test_card_poll_settle.py; per-file ratchet: no new violations
 
 ## Review triage
+
+Codex round 1 (red: 6 failed, 146 passed in the two test files; F3 red because
+the recorder did not exist yet). After: 152 passed.
+
+- F1 relay drops `evidence`: accepted, fixed; flat and wrapped test.
+- F2 unrelated event settles an unchecked test: accepted, fixed; test.
+- F3 polled rejection only on a temporary item: accepted, fixed; test.
+- F5 column and verdict in two writes: accepted, fixed; test.
+- F6 delayed event of the accepted run blocks again: accepted, fixed; test.
+  Limit: TFactory's event names no run, so an accepted card ignores a failure
+  with the same counts; a new run from Run or Test is a new attempt and is not
+  affected.

@@ -27,6 +27,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from http import HTTPStatus
 from threading import Lock
 from typing import Any
@@ -263,7 +264,7 @@ def settle_polled(  # noqa: PLR0913 — the poll's collaborators
     *,
     endpoint: str,
     transport: httpx.BaseTransport | None = None,
-    rejected: Callable[[str, str], str | None] | None = None,
+    rejected: Callable[[Card, str, str], str | None] | None = None,
 ) -> None:
     """Finish card stages from an upstream listing, audit-chained like an event (#673)."""
     ctx = AuditContext(audit, SEQUENCE_ACTOR, endpoint=endpoint)
@@ -678,7 +679,15 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
         push = _push_description(store, ctx, current, attempt, transport)
         if push is not None:
             attempt["description"] = push["description"]
-    updated = store.update(card_key, attempt, expected=current)
+
+    def accept(card: Card, patch: dict[str, Any]) -> None:
+        # #779: the column and the accepted verdict change in the same write.
+        done = patch.get("status") == "done"
+        if done and (runs := card_intake.accepted_runs(current, card, ctx.actor)):
+            patch["stage_runs"] = runs
+
+    first = partial(accept, patch=attempt) if attempt.get("status") == "done" else None
+    updated = store.update(card_key, attempt, expected=current, prepare=first)
     written = attempt
     if updated is None:
 
@@ -700,14 +709,13 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
                         "description_conflict",
                         "the card now tracks a synced issue; reload and retry",
                     )
+            accept(card, fields)
 
         updated = store.update(card_key, fields, prepare=prepare)
         written = fields
     if updated is None:
         raise CardNotFoundError(card_key)
     _record(ctx, kind="update_card", card_key=card_key, status_code=int(HTTPStatus.OK))
-    if written.get("status") == "done":
-        updated = card_intake.accept_rejected_tests(store, updated, ctx.actor)
     if (
         "issue_create_attempt" in written
         or "issue_state_wanted" in written

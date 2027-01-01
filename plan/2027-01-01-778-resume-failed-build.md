@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 778
 spec: spec/2027-01-01-778-resume-failed-build.md
 tiers:
@@ -9,6 +9,8 @@ tiers:
 reviewers:
   - codex (diff)
 files:
+  - verify/ledger.tsv
+  - verify/history.tsv
   - plan/2027-01-01-778-resume-failed-build.md
   - apps/backend/cfactory/card_intake.py
   - apps/backend/cfactory/card_scope.py

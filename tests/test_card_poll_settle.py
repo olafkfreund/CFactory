@@ -12,7 +12,7 @@ import pytest
 from cards_harness import Upstream
 from cfactory import card_intake, card_ops, progress
 from cfactory.adapters.aifactory import AIFactoryAdapter
-from cfactory.adapters.base import AdapterItem
+from cfactory.adapters.base import AdapterError, AdapterItem
 from cfactory.adapters.pfactory import PFactoryAdapter
 from cfactory.adapters.tfactory import TFactoryAdapter
 from cfactory.api_deps import adapters_dep
@@ -61,6 +61,7 @@ def poll(cards, audit, upstream):
                 adapter.list_items(),
                 endpoint="progress-poll",
                 transport=upstream.transport(),
+                rejected=getattr(adapter, "rejected_tests", None),
             )
 
     return run
@@ -74,6 +75,7 @@ def _listing(cls, **row):
     """A real adapter whose list is one row, so its normalising is under test."""
     adapter = cls("http://upstream.invalid")
     adapter._get_json = lambda _path: [{"correlation_key": "task-7", **row}]
+    adapter._get_detail = lambda _path: None  # no task detail unless a test gives one
     return adapter
 
 
@@ -989,3 +991,66 @@ def test_a_refused_claim_keeps_its_marker_internal(client, cards, upstream, monk
     assert "superseded: test" in resp.text
     assert "unclaimed" not in resp.text
     assert len(upstream.calls) == 1
+
+
+def _status_json(**counts):
+    """The task route's answer; only it has the verdict counts (#779)."""
+    return {"status_json": {"status": "triaged", **counts}}
+
+
+@pytest.mark.parametrize(
+    ("detail", "expected"),
+    [
+        (
+            _status_json(verdicts_count=16, accepted_count=14, rejected_count=2),
+            ("failed", "blocked"),
+        ),
+        (_status_json(verdicts_count=3, accepted_count=2, flagged_count=1), ("done", "done")),
+        (None, ("done", "done")),  # an older TFactory, or the task is gone
+    ],
+)
+def test_a_lost_event_still_finds_the_rejects(client, cards, poll, detail, expected):
+    key = _testing(client, cards)
+    adapter = _tf("triaged")
+    adapter._get_detail = lambda _path: detail
+
+    poll(adapter)
+
+    assert _state(cards, key) == expected
+    if expected[0] == "failed":
+        assert "tests rejected: 2 of 16" in _entry(cards, key, "test")["detail"]
+
+
+def test_unreadable_counts_wait_for_the_next_poll(client, cards, poll):
+    key = _testing(client, cards)
+    adapter = _tf("triaged")
+
+    def down(_path):
+        raise AdapterError("tfactory: down")
+
+    adapter._get_detail = down
+    poll(adapter)
+
+    assert _state(cards, key) == ("dispatched", "in_progress")
+
+
+def test_the_poll_loop_asks_tfactory_about_rejects(client, cards, items, audit, monkeypatch):
+    key = _testing(client, cards)
+
+    def adapter():
+        tf = _tf("triaged")
+        tf._get_detail = lambda _path: _status_json(verdicts_count=2, rejected_count=1)
+        return tf
+
+    async def stop(_seconds):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(progress, "build_adapters", lambda _s: [adapter()])
+    monkeypatch.setattr(progress, "get_store", lambda: items)
+    monkeypatch.setattr(progress, "get_cards_store", lambda: cards)
+    monkeypatch.setattr(progress, "get_audit_store", lambda: audit)
+    monkeypatch.setattr(progress.asyncio, "sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(progress._poll_loop(progress.LiveProgressHub(), _Manager(), Settings(), 0))
+
+    assert _state(cards, key) == ("failed", "blocked")

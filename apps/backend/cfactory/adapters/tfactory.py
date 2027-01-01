@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 from cfactory.models import Service
-from cfactory.status_taxonomy import is_terminal, verify_status
+from cfactory.status_taxonomy import is_terminal, rejected_reason, verify_status
 
 from .base import AdapterError, AdapterItem, BaseHTTPAdapter, created_at_of, first
 
@@ -114,6 +115,18 @@ class TFactoryAdapter(BaseHTTPAdapter):
         except httpx.HTTPError:
             return None
         return resp.content, resp.headers.get("content-type", "application/octet-stream")
+
+    def rejected_tests(self, task_id: str, project_id: str) -> str | None:
+        """Why a finished run is not clean (#779): the list has no verdict counts.
+
+        None also from a TFactory without them; raises when it could not be asked.
+        """
+        path = f"{_TF_PREFIX}/{quote(task_id, safe='')}?project_id={quote(project_id, safe='')}"
+        status = (self._get_detail(path) or {}).get("status_json")
+        if not isinstance(status, dict):
+            return None
+        keys = ("verdicts_count", "accepted_count", "flagged_count", "rejected_count")
+        return rejected_reason(*(status.get(k) for k in keys))
 
     def list_items(self) -> list[AdapterItem]:
         """Two projects on one work item's task name neither: it would be a guess (#672)."""

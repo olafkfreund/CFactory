@@ -28,6 +28,7 @@ from .adapters import (
     AdapterError,
     AdapterItem,
     BaseHTTPAdapter,
+    TFactoryAdapter,
     build_adapters,
     hydrate,
     live_ids_all_orgs,
@@ -230,6 +231,17 @@ def poll_progress_once(
     return changed
 
 
+def _rejected_tests(settings: Settings, task_id: str, project_id: str) -> str | None:
+    """Ask TFactory about one passed run's rejected tests (#779)."""
+    adapters = build_adapters(settings)
+    try:
+        tf = next((a for a in adapters if isinstance(a, TFactoryAdapter)), None)
+        return tf.rejected_tests(task_id, project_id) if tf else None
+    finally:
+        for adapter in adapters:
+            adapter.close()
+
+
 async def _poll_loop(
     hub: LiveProgressHub, manager: ConnectionManager, settings: Settings, interval: float
 ) -> None:
@@ -238,7 +250,11 @@ async def _poll_loop(
     store = get_store()
     # #673: a final result also finishes the card's stage, should its event be lost.
     settle = partial(
-        card_ops.settle_polled, get_cards_store(), get_audit_store(), endpoint="progress-poll"
+        card_ops.settle_polled,
+        get_cards_store(),
+        get_audit_store(),
+        endpoint="progress-poll",
+        rejected=partial(_rejected_tests, settings),
     )
     while True:
         try:

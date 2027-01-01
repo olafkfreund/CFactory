@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import pytest
+from cfactory.actions import propose_reject_review
 from cfactory.adapters.tfactory import TFactoryAdapter
 from cfactory.models import CompletionEvent, Service, ServiceState
 from test_card_poll_settle import (  # noqa: F401 — fixtures
@@ -395,3 +396,95 @@ def test_a_test_that_failed_before_the_time_was_kept_can_still_recover(client, c
     _send(client, event_id="ev-2", outcome="failure", project_id=TF_PROJECT, updated_at=noon)
     _again(client, event_id="ev-3", updated_at="2030-01-01T13:00:00+00:00")
     assert _state(cards, key) == ("done", "done")
+
+
+# ── #779: a run with rejected tests is not simply done ────────────────────────
+
+
+def _evidence(accepted, flagged, rejected):
+    """TFactory's completion event: ``outcome`` is success while anything passed."""
+    return {
+        "outcome": "success",
+        "evidence": {
+            "proof_kind": "tests",
+            "verdicts": accepted + flagged + rejected,
+            "accepted": accepted,
+            "flagged": flagged,
+            "rejected": rejected,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("counts", "said"),
+    [
+        ((22, 1, 1), "tests rejected: 1 of 24 (22 accepted, 1 flagged)"),
+        ((14, 0, 2), "tests rejected: 2 of 16 (14 accepted, 0 flagged)"),
+    ],
+)
+def test_rejected_tests_block_the_card_with_the_counts(client, cards, counts, said):
+    key = _testing(client, cards)
+
+    _send(client, **_evidence(*counts))
+
+    assert _state(cards, key) == ("failed", "blocked")
+    assert _entry(cards, key, "test")["detail"] == f"verify_failed_tests_rejected: {said}"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        _evidence(17, 2, 0),  # flagged is not rejected
+        {"outcome": "success"},  # an older TFactory sends no counts
+        {"outcome": "success", "evidence": {"rejected": "2"}},
+        {"outcome": "success", "evidence": {"rejected": True}},
+    ],
+)
+def test_a_run_without_rejects_is_done_as_before(client, cards, extra):
+    key = _testing(client, cards)
+
+    _send(client, **extra)
+
+    assert _state(cards, key) == ("done", "done")
+
+
+def test_moving_the_card_to_done_accepts_the_rejects(client, cards):
+    key = _testing(client, cards)
+    _send(client, time="2030-01-01T00:00:00+00:00", **_evidence(14, 0, 2))
+
+    assert client.patch(f"/api/cards/{key}", json={"status": "done"}).status_code == 200
+
+    entry = _entry(cards, key, "test")
+    assert (entry["status"], entry["accepted"]) == ("done", True)
+    assert "tests rejected: 2 of 16" in entry["detail"]
+    assert "accepted by" in entry["detail"]
+    # The same verdict again, and a later report of another stage, change nothing.
+    _send(client, event_id="ev-again", time="2030-01-01T00:00:00+00:00", **_evidence(14, 0, 2))
+    _send(client, "completed", "ev-late", service="aifactory", task_id="code-1")
+    assert _state(cards, key) == ("done", "done")
+
+    # A newer run with rejects is a new verdict.
+    _send(client, event_id="ev-new", time="2031-01-01T00:00:00+00:00", **_evidence(20, 0, 1))
+    assert _state(cards, key) == ("failed", "blocked")
+    assert _entry(cards, key, "test")["accepted"] is None
+
+
+def test_moving_another_failed_test_to_done_records_no_acceptance(client, cards):
+    key = _testing(client, cards)
+    _send(client, outcome="failure", halt_reason=REASON)
+
+    client.patch(f"/api/cards/{key}", json={"status": "done"})
+
+    assert _entry(cards, key, "test")["status"] == "failed"
+
+
+def test_rejected_tests_can_be_sent_back_to_the_build(client, cards, items):
+    _testing(client, cards)
+    _send(client, "completed", "ev-code2", service="aifactory", task_id="p:001")
+    _send(client, **_evidence(14, 0, 2))
+
+    action = propose_reject_review(items, "task-7")
+
+    assert action is not None
+    assert action.endpoint == "/api/tasks/p:001/apply-correction"
+    assert "tests rejected: 2 of 16" in action.payload["fix_request_md"]

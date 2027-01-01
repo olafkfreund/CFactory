@@ -72,7 +72,7 @@ from .cards import Card, CardStore
 from .config import Settings, get_settings
 from .git_config import GitTarget, clone_url, owns_project, qualify_repo
 from .models import CompletionEvent, Service, ServiceState, Stage, WorkItem
-from .status_taxonomy import is_done, is_failure_or_stuck, is_terminal
+from .status_taxonomy import TESTS_REJECTED, is_done, is_failure_or_stuck, is_terminal
 
 logger = logging.getLogger(__name__)
 _MAX_KEY_LEN = 128  # work_items.correlation_key column width
@@ -2400,7 +2400,9 @@ def _verdict_at(
         at = at or polled_at or datetime.now(UTC)
     elif late is not None and late.untimed:
         at = None
-    return {"verdict_at": at.isoformat() if at else None}
+    # #779: a newer failure is a new question, whatever a person accepted before.
+    answered = {"accepted": None} if status == FAILED else {}
+    return {"verdict_at": at.isoformat() if at else None, **answered}
 
 
 def _test_stays_failed(item: WorkItem, entry: dict[str, Any]) -> bool:
@@ -3015,6 +3017,8 @@ def apply_status(  # noqa: PLR0913
             if ended or (entry.get("status") == DISPATCHED and _stale(item, stage, entry)):
                 # #700: an earlier run's result must not block or finish the card.
                 seen = _with_status(seen, stage, None if ended else "running")
+            elif entry.get("accepted"):  # #779: the item still says rejected
+                seen = _with_status(seen, stage, _RECORD_SLICE[DONE])
             elif stage is Stage.TEST and _test_stays_failed(item, entry):
                 seen = _with_status(seen, stage, _RECORD_SLICE[FAILED])
             elif stage is Stage.TEST and _other_tasks_test(item, entry):
@@ -3278,20 +3282,54 @@ def _find_adopted(
     return store.update_stage_runs(card.card_key, mutate) or card
 
 
-def apply_polled(
+def _with_rejects(
+    view: WorkItem, project: str | None, rejected: Callable[[str, str], str | None] | None
+) -> WorkItem:
+    """``view`` with a passed test reading as rejected (#779), when TFactory says so."""
+    task_id, status = view.tfactory.task_id, view.tfactory.status
+    if not (rejected and project and task_id and status and is_done(status)):
+        return view
+    reason = rejected(task_id, project)
+    if not reason:
+        return view
+    extra = {"outcome": "success", "halt_reason": reason}
+    slice_ = view.tfactory.model_copy(update={"status": TESTS_REJECTED, "extra": extra})
+    return view.model_copy(update={"tfactory": slice_})
+
+
+def accept_rejected_tests(store: CardStore, card: Card, actor: str) -> Card:
+    """A person moved a card with rejected tests to Done (#779): that is their answer."""
+
+    def mutate(runs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        entry = _entry(runs, Stage.TEST.value)
+        detail = str(entry.get("detail"))
+        if entry.get("status") != FAILED or not detail.startswith(TESTS_REJECTED):
+            return None
+        said = f"{detail}, accepted by {actor}"
+        runs[Stage.TEST.value] = _merge_run(
+            entry, {"status": DONE, "accepted": True, "detail": said}
+        )
+        return runs, {}
+
+    return store.update_stage_runs(card.card_key, mutate) or card
+
+
+def apply_polled(  # noqa: PLR0913 — the poll's collaborators, as apply_status
     cards: CardStore,
     items: list[AdapterItem],
     *,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
     on_dispatch: Callable[[str, dict[str, Any]], None] | None = None,
+    rejected: Callable[[str, str], str | None] | None = None,
 ) -> None:
     """:func:`apply_status` for results seen only in an upstream's task list.
 
     For when the completion event was lost. Only a card with a stage in flight is
     touched, and only by one unambiguous, final, fresh result for that stage that
     has stood for ``_POLL_GRACE``. An attempt dispatched before ``listed_id`` existed
-    is settled, but nothing is dispatched after it.
+    is settled, but nothing is dispatched after it. ``rejected`` asks TFactory about a
+    passed test's rejects (#779); when it raises, the stage waits for the next poll.
     """
     settings = settings or get_settings()
     listed: dict[tuple[Service, str], list[AdapterItem]] = {}
@@ -3330,6 +3368,7 @@ def apply_polled(
             planned = stage is Stage.PLAN and _plan_ended(store, card, entry, found[0])
             if not planned and not _held(store, card, stage, entry, result):
                 continue
+            view = _with_rejects(view, project, rejected)
             applied: list[str] = []
             settled = _settle(
                 store, card, view, applied, polled=True, polled_at=_result_time(found[0])

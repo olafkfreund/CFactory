@@ -145,8 +145,31 @@ failed one.
 
 ## Deviations
 
-None yet.
+- The task-route method is `rejected_tests` (counts); the shared text builder
+  `rejected_reason` is in `status_taxonomy.py`.
+- `api-contract.json` is regenerated (`evidence` added). `openapi.yaml` unchanged.
 
 ## Evidence
+
+Red before the code: backend 55 failed, 90 passed (`test_tfactory_outcome.py`,
+`test_card_poll_settle.py`; some poll failures are only the new `rejected=`
+argument); frontend 2 failed, 94 passed.
+
+- 1: `pytest tests/test_tfactory_outcome.py tests/test_card_poll_settle.py tests/test_card_stage_rerun.py` → 193 passed
+- 2: same run, lost-event and poll-loop tests → passed
+- 3: same run, accept, replay and newer rejection → passed
+- 4: same run, reject proposer → passed
+- 5: `npx vitest run` → 417 passed; typecheck and build ok; lint 238 warnings (limit 239), 0 errors
+- O1: event tests with the real counts 22/1/1 and 14/0/2 → passed
+- O2: lost-event tests in test_card_poll_settle.py → passed
+- O3: accept, then replay and poll → stays done
+- O4: propose_reject_review test and TaskActions.test.tsx → passed
+- O5: flagged only, no evidence, "2" and true counts → stays done
+- Wider run (card, outcome, actions, progress, contract files): 1091 passed, 7 failed;
+  one was the stale api-contract.json (regenerated), six the model tests
+  (factory-cli not visible to `python -I`). With factory-cli installed: 3 fail,
+  card model evidence stale until it is recorded on a commit.
+- `scripts/model_check_cfactory_card.py` on this code, not recorded → exit 0
+- ruff: only findings already in test_card_poll_settle.py; per-file ratchet: no new violations
 
 ## Review triage

@@ -256,19 +256,24 @@ def dispatch_recorder(ctx: AuditContext) -> Callable[[str, dict[str, Any]], None
     return sink
 
 
-def settle_polled(
+def settle_polled(  # noqa: PLR0913 — the poll's collaborators
     cards: CardStore,
     audit: AuditStore,
     items: list[AdapterItem],
     *,
     endpoint: str,
     transport: httpx.BaseTransport | None = None,
+    rejected: Callable[[str, str], str | None] | None = None,
 ) -> None:
     """Finish card stages from an upstream listing, audit-chained like an event (#673)."""
     ctx = AuditContext(audit, SEQUENCE_ACTOR, endpoint=endpoint)
     try:
         card_intake.apply_polled(
-            cards, items, transport=transport, on_dispatch=dispatch_recorder(ctx)
+            cards,
+            items,
+            transport=transport,
+            on_dispatch=dispatch_recorder(ctx),
+            rejected=rejected,
         )
     except Exception:  # noqa: BLE001 — settling must not stop the poll
         logger.warning("polled settle failed", exc_info=True)
@@ -701,6 +706,8 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
     if updated is None:
         raise CardNotFoundError(card_key)
     _record(ctx, kind="update_card", card_key=card_key, status_code=int(HTTPStatus.OK))
+    if written.get("status") == "done":
+        updated = card_intake.accept_rejected_tests(store, updated, ctx.actor)
     if (
         "issue_create_attempt" in written
         or "issue_state_wanted" in written

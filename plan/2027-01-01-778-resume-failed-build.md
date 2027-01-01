@@ -70,8 +70,31 @@ Revert the commit. A `resumed` key left on a record is ignored.
 
 ## Deviations
 
-None yet.
+- `start_sequence` also applies the rule: Run on a card that was **never
+  planned** and whose build can be resumed does not add the plan stage. Without
+  this, Run planned first, the new plan counted as "planned again", and the card
+  was built a second time (O1 not met for Run on low and medium cards).
+- A failed or refused resume keeps `upstream_id`, `listed_id`, `ref` and
+  `sent_at` on the new record, so the task is not lost after five presses
+  (`history` keeps five).
+- A task to resume is an `upstream_id` of the form `project:spec`, the only form
+  recover accepts.
 
 ## Evidence
+
+- 1: `pytest tests/test_card_stage_resume.py tests/test_card_stage_actions.py tests/test_card_stage_claim.py tests/test_card_stage_rerun.py tests/test_card_poll_settle.py` → 279 passed
+- 1 red: test_card_stage_resume.py before the code → 15 failed, 3 passed
+- 2: same run, settle by event and by listed result → passed
+- 2 red: the file without the `resumed` settle rule → 2 failed, 20 passed
+- O1: failed and stopped builds are recovered, one from-issue call → passed
+- O2: gone task (404) is sent with the contract → passed
+- O3: contract not given → nothing sent → passed
+- O4: two presses from one read, and a press during the send → one recover
+- O5: lookup answers 500, 401, 502 → nothing sent, task id kept
+- Wider run: 1100 passed, 6 failed (model tests, factory-cli not visible to
+  `python -I`). With factory-cli installed: 3 fail, card model evidence stale
+  until it is recorded on a commit.
+- `scripts/model_check_cfactory_card.py` on this code, not recorded → exit 0
+- ruff and format clean; per-file ratchet: no new violations
 
 ## Review triage

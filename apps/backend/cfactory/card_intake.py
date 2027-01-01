@@ -46,6 +46,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from http import HTTPStatus
 from typing import Any
 from urllib.parse import quote
@@ -994,6 +995,127 @@ def _with_contract(
     return action, why
 
 
+# ── Resume a build AIFactory already has (#778) ──────────────────────────────
+
+_RECOVER = {"targetStatus": "backlog", "autoRestart": True}
+_RUNNING_ENDPOINT = "/api/tasks/{task_id}/running"
+
+
+def _resumable(
+    card: Card,
+    entry: dict[str, Any],
+    repository_id: int | None,
+    project_id: object,
+    agent: str | None,
+) -> dict[str, Any] | None:
+    """What is kept of the card's failed or stopped build, or None for a new one.
+
+    The newest code attempt AIFactory took decides. It is not resumed into another
+    repository or project, for another agent, or after the card was planned again.
+    """
+    history = entry.get("history") or []
+    attempt = next(
+        (
+            a
+            for a in (entry, *history)
+            if isinstance(a, dict) and ":" in str(a.get("upstream_id") or "")
+        ),
+        None,
+    )
+    if attempt is None or attempt.get("status") not in (FAILED, STOPPED):
+        return None
+    sent_at = str(attempt.get("sent_at") or attempt.get("dispatched_at") or "")
+    planned_at = str(_entry(_runs(card), Stage.PLAN.value).get("dispatched_at") or "")
+    if (
+        attempt.get("repository_id") != repository_id
+        or str(attempt["upstream_id"]).partition(":")[0] != project_id
+        or (agent and agent != attempt.get("agent"))
+        or planned_at > sent_at
+    ):
+        return None
+    keep = ("upstream_id", "listed_id", "ref", "hands_over", "agent", "agent_used")
+    return {**{k: attempt[k] for k in keep if k in attempt}, "sent_at": sent_at}
+
+
+def _task_path(task_id: object, template: str = "/api/tasks/{task_id}") -> str:
+    return template.format(task_id=quote(str(task_id), safe=":"))
+
+
+def _task_call(  # noqa: PLR0913 — one HTTP step and the transport settings
+    card: Card,
+    method: str,
+    endpoint: str,
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    action = PreparedAction(
+        kind="dispatch_card",
+        correlation_key=card.correlation_key or card.card_key,
+        target_service=Service.AIFACTORY.value,
+        method=method,
+        endpoint=endpoint,
+        payload=payload or {},
+        rationale=f"Resume the build of {card.card_key}",
+    )
+    return execute_action(action, settings=settings, transport=transport)
+
+
+def _find_task(
+    card: Card,
+    kept: dict[str, Any] | None,
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """``kept`` while AIFactory still has its task, None once it does not, and why
+    nothing may be sent when it cannot tell: a second build is paid for twice."""
+    if kept is None:
+        return None, ""
+    path = _task_path(kept["upstream_id"])
+    status = _task_call(card, "GET", path, settings=settings, transport=transport)["status_code"]
+    if status == HTTPStatus.NOT_FOUND:
+        return None, ""
+    if status == HTTPStatus.OK:
+        return kept, ""
+    asked = f"cannot tell whether AIFactory still has task {kept['upstream_id']}"
+    return kept, f" ({asked}; nothing was sent)"
+
+
+def _recover(
+    card: Card,
+    kept: dict[str, Any],
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> tuple[dict[str, Any], str | None, str]:
+    """Reset and restart the task in one call. Returns as :func:`_relay_dispatch` does.
+    A restart stamps ``kept`` with the time before the call: a report made during
+    it is already about this run."""
+    task_id, started = kept["upstream_id"], datetime.now(UTC).isoformat()
+    call = partial(_task_call, card, settings=settings, transport=transport)
+    result = call("POST", _task_path(task_id, RECOVER_ENDPOINT), payload=_RECOVER)
+    # The answer names no task: the rest of the send reads it as the intake's.
+    named = {"task_id": task_id, "correlation_key": kept.get("ref")}
+    body = result.get("body")
+    body = body if isinstance(body, dict) else {}
+    nested = body.get("data")
+    data: dict[str, Any] = nested if isinstance(nested, dict) else {}
+    if result.get("ok") and (data.get("autoRestarted") or data.get("newStatus") == "queued"):
+        kept["dispatched_at"] = started
+        return {**result, "body": named}, "resumed the earlier build", ""
+    if result.get("status_code") == HTTPStatus.CONFLICT:
+        running = call("GET", _task_path(task_id, _RUNNING_ENDPOINT)).get("body")
+        if isinstance(running, dict) and running.get("is_running") is True:
+            kept["dispatched_at"] = started  # the reported failure is not its
+            followed = {**result, "ok": True, "body": named}
+            return followed, "AIFactory was already building it", ""
+    why = data.get("autoRestartError") or body.get("detail") or result.get("error")
+    why = why or "AIFactory did not restart it"
+    return {**result, "ok": False}, None, f" ({str(why)[:300]})"
+
+
 def _relay_dispatch(  # noqa: PLR0913 — the attempt and the transport settings
     stage: Stage,
     card: Card,
@@ -1002,14 +1124,19 @@ def _relay_dispatch(  # noqa: PLR0913 — the attempt and the transport settings
     identity: dict[str, Any],
     *,
     refused: str,
+    resume: dict[str, Any] | None,
     settings: Settings,
     transport: httpx.BaseTransport | None,
 ) -> tuple[dict[str, Any], str | None, str]:
-    """Send ``action``, unless it is ``refused``; a test also records the card text it
-    was sent with, and a 409 is answered by :func:`_send_again` (#700). Returns as that does. A card
-    whose code stage was sent is tested on that build's branch, or not at all (#717)."""
+    """Send ``action``, unless it is ``refused``, or restart the ``resume`` task (#778).
+
+    A test also records the card text it was sent with, and a 409 is answered by
+    :func:`_send_again` (#700). Returns as that does. A card whose code stage was
+    sent is tested on that build's branch, or not at all (#717)."""
     if refused:
         return {"ok": False, "status_code": 0}, None, refused
+    if resume:
+        return _recover(card, resume, settings=settings, transport=transport)
     if stage is Stage.TEST:
         code = _entry(_runs(card), Stage.CODE.value)
         if code.get("dispatched_at") or code.get("upstream_id"):  # CFactory sent a build
@@ -1127,6 +1254,30 @@ def _agent_used(agent: str, result: dict[str, Any]) -> str | None:
     return note
 
 
+def _prepare_send(  # noqa: PLR0913 — the attempt and the transport settings
+    card: Card,
+    action: PreparedAction,
+    entry: dict[str, Any],
+    repository_id: int | None,
+    agent: str | None,
+    *,
+    settings: Settings,
+    transport: httpx.BaseTransport | None,
+) -> tuple[PreparedAction, dict[str, Any] | None, str]:
+    """What to send: the task to resume (#778), or ``action`` with the approved
+    plan's contract (#764); and why nothing may be sent."""
+    if action.target_service == Service.AIFACTORY.value:
+        project_id = action.payload.get("project_id")
+        kept = _resumable(card, entry, repository_id, project_id, agent)
+        kept, why = _find_task(card, kept, settings=settings, transport=transport)
+        if kept or why:
+            return action, kept, why
+    action, why = _with_contract(
+        action, card, repository_id, settings=settings, transport=transport
+    )
+    return action, None, why
+
+
 def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
     store: CardStore,
     card: Card,
@@ -1170,8 +1321,8 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             "reason": "superseded: the stage is being stopped",
         }
     # Read before the claim: the claim leaves time for one request only (#673, #764).
-    action, no_contract = _with_contract(
-        action, card, repository_id, settings=settings, transport=transport
+    action, kept, unsent = _prepare_send(
+        card, action, entry, repository_id, agent, settings=settings, transport=transport
     )
     claimed = _claim(store, card, stage, {"service": action.target_service, **identity}, advancing)
     if isinstance(claimed, dict):
@@ -1197,7 +1348,8 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
         entry,
         action,
         identity,
-        refused=no_contract,
+        refused=unsent,
+        resume=kept,
         settings=settings,
         transport=transport,
     )
@@ -1218,6 +1370,8 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
                     "service": action.target_service,
                     "status": FAILED,
                     "detail": reason,
+                    # #778: a failed resume must not lose the task it was about.
+                    **(kept or {}),
                     **identity,
                 }
             },
@@ -1231,13 +1385,13 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
             **result,
         }
 
-    ref = _upstream_key(result.get("body"), action.target_service)
+    body = result.get("body")
+    ref = _upstream_key(body, action.target_service)
     # Write-once: the FIRST stage to land sets the correlation key and every later
     # stage of the same card threads that same key rather than re-pointing it. No
     # key in the response at all would leave the card unjoinable, so fall back to
     # the card's own stable id.
     correlation_key = card.correlation_key or ref or card.card_key
-    body = result.get("body")
     # PFactory answers its session, which has ``session_id`` and no ``task_id`` (#700).
     id_key = "session_id" if action.target_service == Service.PFACTORY.value else "task_id"
     task_id = body.get(id_key) if isinstance(body, dict) else None
@@ -1268,6 +1422,8 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
                 "detail": note,
                 # #763: AIFactory starts the test of this build itself.
                 **({"hands_over": True} if _hands_over(stage, body) else {}),
+                # #778: the same task, restarted; only reports from now on are its.
+                **({**kept, "resumed": True} if kept else {}),
                 **identity,
             }
         },
@@ -1535,6 +1691,11 @@ def start_sequence(  # noqa: PLR0911, PLR0913 — one return per refusal; dispat
     if unregistered is not None:  # before anything is queued
         return _refused(unregistered, todo[0])
     repository_id = target.repository_id if enforce_project else store.repository_id_for_card(card)
+    # #778: a build made without a plan is not planned now: that would build it again.
+    if not _entry(runs, Stage.PLAN.value) and _resumable(
+        card, held_code, target.repository_id, target.aifactory_project_id, agent
+    ):
+        todo = [s for s in todo if s is not Stage.PLAN]
     queued = {
         s.value: {
             "service": STAGE_SERVICE[s].value,
@@ -2331,7 +2492,7 @@ def _stale(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool:
     a re-run keeps its task id, and a discarded plan session still reports."""
     if _other_task(item, stage, entry):
         return True
-    if entry.get("reran") or entry.get("adopted"):
+    if entry.get("reran") or entry.get("adopted") or entry.get("resumed"):
         return not _reported_since(item, stage, entry)
     if stage is not Stage.PLAN:
         return False
@@ -2885,7 +3046,8 @@ def _settle_by_run(  # noqa: PLR0913 — apply_status's own collaborators
     state = ServiceState(task_id=event.task_id, status=event.status, extra=extra)
     view = WorkItem(correlation_key=item.correlation_key).model_copy(update={name: state})
     entry = _entry(_runs(card), stage.value)
-    if (entry.get("reran") or entry.get("adopted")) and not _sent_since(event, entry):
+    again = entry.get("reran") or entry.get("adopted") or entry.get("resumed")
+    if again and not _sent_since(event, entry):
         return
     applied: list[str] = []
     # ``polled``: the view holds one stage, so the status comes from the records.

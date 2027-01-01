@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 780
 spec: spec/2027-01-01-780-signature-retry.md
 tiers:

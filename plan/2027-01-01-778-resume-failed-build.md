@@ -1,15 +1,18 @@
 ---
-status: approved
+status: draft
 issue: 778
 spec: spec/2027-01-01-778-resume-failed-build.md
 tiers:
   1: "heavy — decides between resuming and paying for a new build; concurrency"
   2: "heavy — a wrong settle rule fails or finishes a live build"
+  3: "heavy — a failed build may now be finished by a later report"
 reviewers:
   - codex (diff)
 files:
   - plan/2027-01-01-778-resume-failed-build.md
   - apps/backend/cfactory/card_intake.py
+  - apps/backend/cfactory/card_scope.py
+  - apps/backend/cfactory/adapters/aifactory.py
   - tests/test_card_stage_resume.py
 dependencies: []
 ---
@@ -57,6 +60,15 @@ after the claim. No AIFactory change.
    Traps: `adopted` must not be reused (`_unnamed` would apply).
    Skills: none
 
+3. AIFactory#2666, spec section 6 a-c (added at the manager's request):
+   `adapters/aifactory.py` maps `branch_push_failed` and `qa_rejected` to
+   `failed`; the code stage shows `halt_reason`; a failed code stage accepts a
+   newer `completed` of the same task, and an older one changes neither the
+   stage nor the card. → verify by the tests in the same file (red first)
+   Deps: 2
+   Traps: only the same `upstream_id`, never an untimed report.
+   Skills: none
+
 ## Tests
 
 `PYTHONPATH=apps/backend pytest tests/test_card_stage_resume.py
@@ -79,6 +91,11 @@ Revert the commit. A `resumed` key left on a record is ignored.
   (`history` keeps five).
 - A task to resume is an `upstream_id` of the form `project:spec`, the only form
   recover accepts.
+- Step 3 is not in spec/2027-01-01-778; it comes from AIFactory#2666's spec.
+- Review round 1: `card_scope.py` takes `resumed` as a cut-off; the newest
+  attempt that reached AIFactory is chosen before its id is checked; a lookup or
+  restart answer must say success; Run plans as usual when the task is gone; a
+  resume keeps the task's agent.
 
 ## Evidence
 
@@ -95,6 +112,17 @@ Revert the commit. A `resumed` key left on a record is ignored.
   `python -I`). With factory-cli installed: 3 fail, card model evidence stale
   until it is recorded on a commit.
 - `scripts/model_check_cfactory_card.py` on this code, not recorded → exit 0
+- 3: `pytest tests/test_card_stage_resume.py` → 37 passed
+- 3 red: the round 1 and step 3 tests before the code → 13 failed, 24 passed
 - ruff and format clean; per-file ratchet: no new violations
 
 ## Review triage
+
+Codex round 1:
+
+- F1 a 200 with `success:false` authorised a recover: accepted, fixed; test.
+- F2 an older id won over a newer attempt: accepted, fixed; test.
+- F3 Run skipped the plan for a task that is gone: accepted, fixed; test.
+- F5 an unclear restart answer counted: accepted, fixed; tests.
+- F6 old reports claimed by the resumed run: accepted, fixed; test.
+- F7 a same-agent resume lost the agent: accepted, fixed; test.

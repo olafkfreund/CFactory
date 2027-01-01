@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 779
 tiers:
   1: "standard — the event says 'tests rejected', with regression tests"

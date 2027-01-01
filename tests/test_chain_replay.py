@@ -15,6 +15,7 @@ import pytest
 from cards_harness import CONTRACT, Upstream
 from cfactory import card_intake
 from cfactory.adapters.aifactory import AIFactoryAdapter
+from cfactory.adapters.base import AdapterError
 from cfactory.adapters.pfactory import PFactoryAdapter
 from cfactory.adapters.tfactory import TFactoryAdapter
 from cfactory.card_intake import (
@@ -69,7 +70,7 @@ def _now(minutes: int = 0) -> str:
     return (datetime.now(UTC) + timedelta(minutes=minutes)).isoformat()
 
 
-def _event(client, service, key, task_id, status, **extra):  # noqa: PLR0913 — one per field
+def _event(client, service, key, task_id, status, **extra):
     body = {
         "correlation_key": key,
         "service": service,
@@ -123,7 +124,16 @@ def _pull_request_open():
     )
 
 
-def _verified(project=TF_PROJECT, key=BUILD_KEY, status="triaged", spec_id=SPEC):
+def _counts(_path: str) -> dict:
+    """TFactory's task route: ``status_json`` is the run's ``status.json``."""
+    return {"status_json": {"status": "triaged", "verdicts_count": 3, "accepted_count": 3}}
+
+
+def _unreachable(_path: str) -> None:
+    raise AdapterError("tfactory unreachable")
+
+
+def _verified(project=TF_PROJECT, key=BUILD_KEY, status="triaged", spec_id=SPEC, detail=_counts):
     row = {
         "spec_id": spec_id,
         "project_id": project,
@@ -131,7 +141,9 @@ def _verified(project=TF_PROJECT, key=BUILD_KEY, status="triaged", spec_id=SPEC)
         "outcome": "success",
         "correlation_key": key,
     }
-    return _listing(TFactoryAdapter, row)
+    adapter = _listing(TFactoryAdapter, row)
+    adapter._get_detail = detail
+    return adapter
 
 
 def _states(cards, key):
@@ -197,6 +209,26 @@ def test_polling_alone_finishes_the_card(client, cards, poll, upstream, monkeypa
     poll(ended_before_the_card_knew)
     assert _states(cards, key) == (["done", "done", "done"], "done")
     assert TFACTORY_INTAKE_ENDPOINT not in upstream.paths
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _counts,
+        lambda _path: {"status_json": {"status": "triaged"}},  # an older TFactory: no counts
+        lambda _path: None,  # the task route answers 404
+    ],
+)
+def test_a_poll_waits_for_the_counts_and_then_finishes(client, cards, poll, monkeypatch, answer):
+    monkeypatch.setattr(card_intake, "_POLL_GRACE", timedelta(0))
+    key = _planned(client)
+    poll(_pull_request_open())
+
+    poll(_verified(detail=_unreachable))
+    assert _states(cards, key) == (["done", "done", "dispatched"], "in_progress")
+
+    poll(_verified(detail=answer))  # the next pass asks again
+    assert _states(cards, key) == (["done", "done", "done"], "done")
 
 
 def test_events_told_twice_change_nothing(client, cards, upstream):

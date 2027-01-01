@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from typing import Any
 
@@ -12,7 +13,8 @@ import pytest
 from cards_harness import CONTRACT, Upstream
 from cfactory import card_intake, card_ops, card_scope
 from cfactory.adapters.aifactory import AIFactoryAdapter
-from cfactory.models import Stage
+from cfactory.models import Service, Stage
+from cfactory.upstream_ws import parse_upstream_message
 from test_card_stage_actions import (  # noqa: F401 — fixtures
     _card,
     _entry,
@@ -402,3 +404,39 @@ def test_a_later_completion_of_the_same_run_finishes_a_failed_build(
 
     assert _entry(cards, key)["status"] == status
     assert (cards.get(key).status == "blocked") is (status == "failed")
+
+
+# ── review round 2 ────────────────────────────────────────────────────────────
+
+
+def _failed_at(client, cards, at: str) -> str:
+    key = str(_card(client)["card_key"])
+    act(client, key, "code")
+    _report(client, cards, key, "ev-fail", "failed", time=at)
+    return key
+
+
+def test_a_relayed_report_without_a_time_stays_untimed():
+    body = {"correlation_key": "k", "task_id": TASK, "status": "completed"}
+
+    event = parse_upstream_message(Service.AIFACTORY, json.dumps(body))
+
+    assert event is not None and event.untimed
+
+
+def test_a_completion_between_two_failures_does_not_win(client, cards):
+    key = _failed_at(client, cards, "2030-01-01T00:00:00+00:00")
+    _report(client, cards, key, "ev-fail-2", "failed", time="2030-01-03T00:00:00+00:00")
+
+    _report(client, cards, key, "ev-done", time="2030-01-02T00:00:00+00:00")
+
+    assert (_entry(cards, key)["status"], cards.get(key).status) == ("failed", "blocked")
+
+
+def test_a_resumed_build_finishes_on_a_report_naming_its_project(client, cards):
+    key = _build_failed(client, cards)
+    act(client, key, "code")
+
+    _report(client, cards, key, "ev-ok", project_id="proj-1")
+
+    assert _entry(cards, key)["status"] == "done"

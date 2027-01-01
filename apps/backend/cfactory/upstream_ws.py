@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import datetime
 from functools import partial
 from typing import Any
 
@@ -91,9 +91,10 @@ def parse_upstream_message(service: Service, raw: str | bytes) -> CompletionEven
 
     raw_ts = first(data, "updated_at", "time", "payload.updated_at", "payload.updatedAt")
     try:
-        ts = datetime.fromisoformat(raw_ts) if isinstance(raw_ts, str) else datetime.now(UTC)
+        # None when the message names no time: the model stamps arrival and marks it.
+        ts = datetime.fromisoformat(raw_ts) if isinstance(raw_ts, str) else None
     except ValueError:
-        ts = datetime.now(UTC)
+        ts = None
 
     # #245: PFactory's plan-review verdict, when the upstream message carries it.
     # Read here rather than only on the POST /events path because PFactory

@@ -14,6 +14,11 @@ files:
   - apps/backend/cfactory/card_scope.py
   - apps/backend/cfactory/adapters/aifactory.py
   - tests/test_card_stage_resume.py
+  - apps/backend/cfactory/upstream_ws.py
+  - tests/test_tfactory_outcome.py
+  - tests/test_card_stage_actions.py
+  - tests/test_card_stage_rerun.py
+  - tests/test_card_stage_build_branch.py
 dependencies: []
 ---
 
@@ -76,6 +81,11 @@ tests/test_card_stage_actions.py tests/test_card_stage_claim.py
 tests/test_card_stage_rerun.py tests/test_card_poll_settle.py` (temp HOME), ruff
 and the per-file ratchet.
 
+## Known limits
+
+- A card whose build failed before this change has no failure time, so a later
+  `completed` does not finish it. Run it again.
+
 ## Rollback
 
 Revert the commit. A `resumed` key left on a record is ignored.
@@ -97,6 +107,10 @@ Revert the commit. A `resumed` key left on a record is ignored.
   restart answer must say success; Run plans as usual when the task is gone; a
   resume keeps the task's agent.
 
+- Review round 2 also covers #779 (same pull request). A `completed` TFactory
+  event without a verdict no longer settles a test, so the shared test events
+  now carry `outcome: success`, as TFactory's do.
+
 ## Evidence
 
 - 1: `pytest tests/test_card_stage_resume.py tests/test_card_stage_actions.py tests/test_card_stage_claim.py tests/test_card_stage_rerun.py tests/test_card_poll_settle.py` → 279 passed
@@ -115,14 +129,23 @@ Revert the commit. A `resumed` key left on a record is ignored.
 - 3: `pytest tests/test_card_stage_resume.py` → 37 passed
 - 3 red: the round 1 and step 3 tests before the code → 13 failed, 24 passed
 - ruff and format clean; per-file ratchet: no new violations
+- Round 2 red: test_card_stage_resume.py and test_tfactory_outcome.py → 5 failed, 100 passed
 
 ## Review triage
 
-Codex round 1:
+- codex-diff r1 F1 a 200 with `success:false` authorised a recover => fixed (apps/backend/cfactory/card_intake.py)
+- codex-diff r1 F2 an older id won over a newer attempt => fixed (apps/backend/cfactory/card_intake.py)
+- codex-diff r1 F3 Run skipped the plan for a task that is gone => fixed (apps/backend/cfactory/card_intake.py)
+- codex-diff r1 F5 an unclear restart answer counted => fixed (apps/backend/cfactory/card_intake.py)
+- codex-diff r1 F6 old reports claimed by the resumed run => fixed (apps/backend/cfactory/card_scope.py)
+- codex-diff r1 F7 a same-agent resume lost the agent => fixed (apps/backend/cfactory/card_intake.py)
 
-- F1 a 200 with `success:false` authorised a recover: accepted, fixed; test.
-- F2 an older id won over a newer attempt: accepted, fixed; test.
-- F3 Run skipped the plan for a task that is gone: accepted, fixed; test.
-- F5 an unclear restart answer counted: accepted, fixed; tests.
-- F6 old reports claimed by the resumed run: accepted, fixed; test.
-- F7 a same-agent resume lost the agent: accepted, fixed; test.
+codex-diff r2: 7 findings
+
+- codex-diff r2 F1 a `triaged` message without outcome made the card Done => fixed (apps/backend/cfactory/card_intake.py)
+- codex-diff r2 F2 a relayed report without a time lost `untimed` => fixed (apps/backend/cfactory/upstream_ws.py)
+- codex-diff r2 F3 Done pressed while a retry started was accepted => fixed (apps/backend/cfactory/card_intake.py)
+- codex-diff r2 F4 a newer failure did not move `verdict_at` => fixed (apps/backend/cfactory/card_intake.py)
+- codex-diff r2 F5 card model evidence => the manager records it after the last edit (verify/ledger.tsv)
+- codex-diff r2 F6 cards that failed before the upgrade have no failure time => rejected: limit
+- codex-diff r2 F7 a resumed build ignored reports naming its project => fixed (apps/backend/cfactory/card_intake.py)

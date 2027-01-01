@@ -182,14 +182,13 @@ argument); frontend 2 failed, 94 passed.
 
 ## Review triage
 
-Codex round 1 (red: 6 failed, 146 passed in the two test files; F3 red because
-the recorder did not exist yet). After: 152 passed.
+Codex round 1: red 6 failed, 146 passed (F3 red because the recorder did not
+exist yet); after, 152 passed.
 
-- F1 relay drops `evidence`: accepted, fixed; flat and wrapped test.
-- F2 unrelated event settles an unchecked test: accepted, fixed; test.
-- F3 polled rejection only on a temporary item: accepted, fixed; test.
-- F5 column and verdict in two writes: accepted, fixed; test.
-- F6 delayed event of the accepted run blocks again: accepted, fixed; test.
-  Limit: TFactory's event names no run, so an accepted card ignores a failure
-  with the same counts; a new run from Run or Test is a new attempt and is not
-  affected.
+- codex-diff r1 F1 relay drops `evidence` => fixed (apps/backend/cfactory/upstream_ws.py)
+- codex-diff r1 F2 unrelated event settles an unchecked test => fixed (apps/backend/cfactory/card_intake.py)
+- codex-diff r1 F3 polled rejection only on a temporary item => fixed (apps/backend/cfactory/progress.py)
+- codex-diff r1 F5 column and verdict in two writes => fixed (apps/backend/cfactory/card_ops.py)
+- codex-diff r1 F6 delayed event of the accepted run blocks again => fixed (apps/backend/cfactory/card_intake.py);
+  limit: TFactory's event names no run, so an accepted card ignores a failure
+  with the same counts; a new run from Run or Test is a new attempt.

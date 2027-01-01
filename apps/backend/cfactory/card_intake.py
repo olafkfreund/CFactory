@@ -2425,11 +2425,15 @@ def _reported_since(item: WorkItem, stage: Stage, entry: dict[str, Any]) -> bool
     except ValueError:
         return False
     service = STAGE_SERVICE[stage]
+    project = entry.get("upstream_project")
+    if service is Service.AIFACTORY:  # its task id is ``project:spec``
+        head, colon, _ = str(entry.get("upstream_id")).partition(":")
+        project = head if colon else project
     return any(
         e.service == service
         and e.phase != "worker"  # a heartbeat leaves the old status standing
         and e.task_id == str(entry.get("upstream_id"))
-        and e.project_id in (None, entry.get("upstream_project"))
+        and e.project_id in (None, project)
         and e.updated_at
         and e.updated_at >= sent
         for e in item.timeline
@@ -2596,15 +2600,15 @@ def _verdict_at(
     return {"verdict_at": at.isoformat() if at else None, **answered}
 
 
-def _delivered_later(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
-    """A failed build that AIFactory now reports finished: delivered by hand
-    (AIFactory#2666). The same task, and newer than the failure."""
+def _reported_later(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
+    """A newer end of a failed build: finished after all, delivered by hand
+    (AIFactory#2666), or failed again, which moves the time a completion must beat."""
     return (
         event is not None
         and entry.get("status") == FAILED
         and event.service is Service.AIFACTORY
         and event.phase not in ("worker", "worker_progress")
-        and is_done(event.status)
+        and is_terminal(event.status)
         and event.task_id == entry.get("upstream_id")
         and not event.untimed
         and _newer(event, entry)
@@ -2650,8 +2654,9 @@ def _foreign_to_finished(item: WorkItem, entry: dict[str, Any]) -> bool:
 
 
 def _tested(event: CompletionEvent, entry: dict[str, Any]) -> bool:
-    """Whether ``event`` is TFactory's own end of this test attempt's task."""
-    if event.service is not Service.TFACTORY or event.phase in ("worker", "worker_progress"):
+    """Whether ``event`` is TFactory's verdict on this test attempt's task. A
+    message that only says done is not one: the poll asks for the rejects."""
+    if _verdict(event) is None:
         return False
     sent = {entry.get("upstream_id"), entry.get("listed_id")} - {None, ""}
     return is_done(event.status) and (not sent or event.task_id in sent)
@@ -2710,7 +2715,7 @@ def _settle(  # noqa: PLR0913 — independent write options
                     card_fields = {"status": "blocked"}
             elif entry.get("status") != DISPATCHED and not (
                 (stage is Stage.TEST and _late_result(late, entry))
-                or (stage is Stage.CODE and _delivered_later(event, entry))
+                or (stage is Stage.CODE and _reported_later(event, entry))
             ):
                 continue
             elif is_failure_or_stuck(status):
@@ -3541,7 +3546,11 @@ def accepted_runs(seen: Card, card: Card, actor: str) -> dict[str, Any] | None:
     """
     before, entry = (_entry(_runs(c), Stage.TEST.value) for c in (seen, card))
     detail = str(entry.get("detail"))
-    if entry.get("status") != FAILED or not detail.startswith(TESTS_REJECTED):
+    # Either one: a retry may have replaced the rejection the person answered.
+    if not any(
+        e.get("status") == FAILED and str(e.get("detail")).startswith(TESTS_REJECTED)
+        for e in (before, entry)
+    ):
         return None
     if any(before.get(k) != entry.get(k) for k in ("run_id", "status", "detail", "verdict_at")):
         raise DescriptionNotSavedError(

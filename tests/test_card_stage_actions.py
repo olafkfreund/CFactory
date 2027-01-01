@@ -149,6 +149,8 @@ def complete(  # noqa: PLR0913 — one per event field
             "service": service,
             "task_id": task_id,
             "status": status,
+            # TFactory's result carries its verdict; without one a test waits (#779).
+            **({"outcome": "success"} if (service, status) == ("tfactory", "completed") else {}),
         },
     )
     assert resp.status_code == 200, resp.text

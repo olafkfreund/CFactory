@@ -179,7 +179,10 @@ def test_a_409_with_no_stopped_attempt_is_not_recovered(client, cards, upstream)
 def _report(client, event_id: str, status: str = "completed", **extra) -> None:
     """A TFactory event of the re-run task, which keeps the old task id."""
     body = {"id": event_id, "correlation_key": "task-7", "service": "tfactory"}
-    body |= {"task_id": "spec", "status": status} | extra
+    body |= {"task_id": "spec", "status": status}
+    if status == "completed":  # TFactory's result carries its verdict (#779)
+        body["outcome"] = "success"
+    body |= extra
     assert client.post("/api/events", json=body).status_code == 200
 
 

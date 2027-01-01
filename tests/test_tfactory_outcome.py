@@ -24,6 +24,7 @@ from test_card_poll_settle import (  # noqa: F401 — fixtures
 from test_card_stage_actions import (  # noqa: F401 — fixtures
     _entry,
     _restore_keystore,
+    act,
     audit,
     cards,
     client,
@@ -100,13 +101,12 @@ def test_a_failed_verify_blocks_the_card_and_says_why(client, cards, status, out
     assert REASON in _entry(cards, key, "test")["detail"]
 
 
-def test_an_event_without_outcome_behaves_as_before(client, cards):
+def test_a_message_without_a_verdict_waits_for_the_poll(client, cards):
     key = _testing(client, cards)
 
     _send(client)
 
-    assert _state(cards, key) == ("done", "done")
-    assert _entry(cards, key, "test")["detail"] == "triaged"
+    assert _state(cards, key) == ("dispatched", "in_progress")
 
 
 def test_a_polled_failure_blocks_the_card(client, cards, poll):
@@ -544,3 +544,21 @@ def test_the_relay_forwards_the_counts(wrapped):
     event = parse_upstream_message(Service.TFACTORY, json.dumps(raw))
 
     assert event is not None and event.status == TESTS_REJECTED
+
+
+def test_done_pressed_while_a_retry_starts_is_refused(client, cards, monkeypatch):
+    """#779 r2 F3: the rejection the person answered is no longer on the card."""
+    key = _testing(client, cards)
+    _send(client, **_evidence(14, 0, 2))
+    update = cards.update
+
+    def retry_first(card_key, changes, **kwargs):
+        monkeypatch.setattr(cards, "update", update)
+        act(client, key, "test")
+        return update(card_key, changes, **kwargs)
+
+    monkeypatch.setattr(cards, "update", retry_first)
+    resp = client.patch(f"/api/cards/{key}", json={"status": "done"})
+
+    assert resp.status_code == 409, resp.text
+    assert _entry(cards, key, "test")["status"] == "dispatched"

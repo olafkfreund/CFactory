@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 779
 tiers:
   1: "standard — the event says 'tests rejected', with regression tests"
@@ -10,6 +10,7 @@ tiers:
 reviewers:
   - codex (diff)
 files:
+  - tests/test_chain_replay.py
   - plan/2027-01-01-779-rejected-tests.md
   - apps/backend/cfactory/models.py
   - apps/backend/cfactory/status_taxonomy.py

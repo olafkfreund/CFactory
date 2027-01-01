@@ -600,6 +600,10 @@ export function CardBody({
               {run.reran === true && " · re-ran the earlier snapshot"}
               {s === "plan" && run.status === "dispatched" && typeof run.detail === "string" && run.detail && ` · ${run.detail}`}
               {run.status === "dispatched" && typeof run.waits_for === "string" && ` · ${run.waits_for}`}
+              {run.status === "failed" &&
+                typeof run.detail === "string" &&
+                run.detail.startsWith("verify_failed_tests_rejected: ") &&
+                ` · ${run.detail.slice(run.detail.indexOf(": ") + 2)} · Done accepts`}
             </span>
           );
         })}

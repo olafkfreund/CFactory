@@ -1,8 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { ActionResult } from "./TaskActions";
-import { ExecuteResultSchema } from "./api";
+import TaskActions, { ActionResult } from "./TaskActions";
+import { ExecuteResultSchema, WorkItemSchema } from "./api";
 
 // #244: a refused action has to say WHY.
 //
@@ -75,5 +75,30 @@ describe("ActionResult failure banner (#244)", () => {
     expect(html).toContain("Done.");
     expect(html).not.toContain("ignored when ok");
     expect(html).not.toContain("act-result--fail");
+  });
+});
+
+describe("send back rejected tests (#779)", () => {
+  const button = (status: string) => {
+    const slice = (s: string) => ({ task_id: "p:001", status: s, phase: null, extra: {} });
+    const wi = WorkItemSchema.parse({
+      correlation_key: "7",
+      title: "t",
+      pfactory: { task_id: null, status: null, phase: null },
+      aifactory: slice("completed"),
+      tfactory: slice(status),
+      timeline: [],
+      updated_at: "2026-01-01T00:00:00Z",
+    });
+    const html = renderToStaticMarkup(<TaskActions wi={wi} />);
+    return /<button[^>]*>[^<]*Reject[^<]*<\/button>/.exec(html)?.[0] ?? "";
+  };
+
+  it("offers Reject for a test that rejected tests", () => {
+    expect(button("verify_failed_tests_rejected")).not.toContain("aria-disabled");
+  });
+
+  it("does not for another failed verify", () => {
+    expect(button("verify_failed")).toContain("aria-disabled");
   });
 });

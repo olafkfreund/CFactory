@@ -85,6 +85,7 @@ __all__ = [
     "is_running",
     "is_stuck",
     "is_terminal",
+    "rejected_reason",
     "verify_status",
 ]
 
@@ -113,7 +114,25 @@ def is_dead_stage(status: str | None) -> bool:
 # #716: what a finished TFactory verify reads as when its outcome is not success.
 # Each holds a failed token and no done or review token, so every consumer of the
 # taxonomy (this module and taskState.ts) shows it as failed.
-_UNSUCCESSFUL = {"empty": "verify_failed_empty", "human_review": "verify_failed_attention"}
+# #779: ``success`` upstream, with rejected tests among the accepted or flagged ones.
+TESTS_REJECTED = "verify_failed_tests_rejected"
+_UNSUCCESSFUL = {
+    "empty": "verify_failed_empty",
+    "human_review": "verify_failed_attention",
+    "tests_rejected": TESTS_REJECTED,
+}
+
+
+def rejected_reason(
+    verdicts: object, accepted: object, flagged: object, rejected: object
+) -> str | None:
+    """What a verify with rejected tests says (#779), or None when none were rejected
+    or the producer sent no counts. Flagged tests are not rejected ones."""
+    if type(rejected) is not int or rejected <= 0:
+        return None
+    good, unsure = (n if type(n) is int else 0 for n in (accepted, flagged))
+    total = verdicts if type(verdicts) is int else good + unsure + rejected
+    return f"tests rejected: {rejected} of {total} ({good} accepted, {unsure} flagged)"
 
 
 def verify_status(status: str, outcome: object) -> str:

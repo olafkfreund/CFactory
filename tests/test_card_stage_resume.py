@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 import pytest
 from cards_harness import CONTRACT, Upstream
-from cfactory import card_intake, card_ops
+from cfactory import card_intake, card_ops, card_scope
 from cfactory.adapters.aifactory import AIFactoryAdapter
 from cfactory.models import Stage
 from test_card_stage_actions import (  # noqa: F401 — fixtures
@@ -21,7 +21,6 @@ from test_card_stage_actions import (  # noqa: F401 — fixtures
     audit,
     cards,
     client,
-    complete,
     items,
     stop,
 )
@@ -51,10 +50,18 @@ def _report(  # noqa: PLR0913 — one per event field
     status: str = "completed",
     service: str = "aifactory",
     task: str = TASK,
+    **more: str,
 ) -> None:
     """A completion event on the card's own key."""
-    join = cards.get(key).correlation_key
-    complete(client, service, event_id, status=status, task_id=task, key=join)
+    body = {
+        "id": event_id,
+        "correlation_key": cards.get(key).correlation_key,
+        "service": service,
+        "task_id": task,
+        "status": status,
+        **more,
+    }
+    assert client.post("/api/events", json=body).status_code == 200
 
 
 def _build_failed(client, cards, **card) -> str:
@@ -274,3 +281,124 @@ def test_what_a_build_is_resumed_into(  # noqa: PLR0913 — fixtures and one cas
     kept = card_intake._resumable(card, _entry(cards, key), repository, project, agent)
 
     assert (kept is not None) is resumed
+
+
+# ── review round 1 ────────────────────────────────────────────────────────────
+
+
+def test_a_lookup_that_says_it_failed_authorises_nothing(client, cards, upstream):
+    key = _build_failed(client, cards)
+    upstream.overrides[LOOKUP] = (200, {"success": False, "error": "unreadable"})
+
+    act(client, key, "code")
+
+    assert (_sent(upstream, BUILD_DOOR), _sent(upstream, RECOVER)) == (1, 0)
+
+
+def test_a_newer_attempt_with_another_id_ends_the_older_one(client, cards):
+    key = _build_failed(client, cards)
+    old = _entry(cards, key)
+    newer = {**old, "upstream_id": "no-project-id", "history": [old]}
+
+    assert card_intake._resumable(cards.get(key), newer, None, "proj-1", None) is None
+
+
+def test_run_on_a_never_planned_card_plans_when_the_task_is_gone(client, cards, upstream):
+    key = _build_failed(client, cards)
+    upstream.overrides[LOOKUP] = (404, {"detail": "Task not found"})
+    upstream.overrides[PLAN_DOOR] = (200, {"session_id": "s-1", "status": "ingested"})
+
+    act(client, key, "run")
+
+    assert _sent(upstream, PLAN_DOOR) == 1
+    assert _sent(upstream, BUILD_DOOR) == 1, "built before the plan"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"success": False, "data": {"autoRestarted": True}},
+        {"data": {"autoRestarted": True}},
+        {"success": True, "data": {"autoRestarted": "no"}},
+        {"success": True, "data": {"autoRestarted": True, "autoRestartError": "no slot"}},
+    ],
+)
+def test_only_a_clear_restart_counts(client, cards, upstream, answer):
+    key = _build_failed(client, cards)
+    upstream.overrides[RECOVER] = (200, answer)
+
+    act(client, key, "code")
+
+    assert _entry(cards, key)["status"] == "failed"
+
+
+def test_a_resumed_build_claims_only_later_reports(client, cards):
+    key = _build_failed(client, cards)
+    act(client, key, "code")
+
+    [newest] = [r for r in card_scope._runs(cards.get(key)) if not r.past]
+
+    assert newest.since is not None
+
+
+def test_a_resume_for_the_same_agent_keeps_it(client, cards, upstream):
+    upstream.overrides[BUILD_DOOR] = (200, {"task_id": TASK, "agent": "codex"})
+    key = str(_card(client)["card_key"])
+    card_intake.dispatch_stage(
+        cards, cards.get(key), Stage.CODE, agent="codex", transport=upstream.transport()
+    )
+    _report(client, cards, key, "ev-fail", "failed")
+
+    result = card_intake.dispatch_stage(
+        cards, cards.get(key), Stage.CODE, agent="codex", transport=upstream.transport()
+    )
+
+    entry = _entry(cards, key)
+    assert (entry["agent_used"], result["agent_used"], entry["detail"]) == (
+        "codex",
+        "codex",
+        "resumed the earlier build",
+    )
+    assert _sent(upstream, BUILD_DOOR) == 1
+
+
+# ── a build whose push failed (AIFactory#2666, spec section 6) ────────────────
+
+
+@pytest.mark.parametrize("reason", ["branch_push_failed", "qa_rejected"])
+def test_the_list_says_the_build_failed(reason):
+    adapter = AIFactoryAdapter("http://upstream.invalid")
+
+    item = adapter._normalize({"id": TASK, "status": "human_review", "reviewReason": reason})
+
+    assert item is not None and item.result == "failed"
+
+
+def test_the_card_says_why_the_build_failed(client, cards):
+    key = str(_card(client)["card_key"])
+    act(client, key, "code")
+
+    _report(client, cards, key, "ev-fail", "failed", halt_reason="branch_push_failed")
+
+    assert _entry(cards, key)["detail"] == "failed: branch_push_failed"
+
+
+@pytest.mark.parametrize(
+    ("task", "at", "status"),
+    [
+        (TASK, "2030-01-02T00:00:00+00:00", "done"),  # delivered by hand, later
+        (TASK, "2020-01-01T00:00:00+00:00", "failed"),  # an older report
+        ("proj-1:002-other", "2030-01-02T00:00:00+00:00", "failed"),
+    ],
+)
+def test_a_later_completion_of_the_same_run_finishes_a_failed_build(
+    client, cards, task, at, status
+):
+    key = str(_card(client)["card_key"])
+    act(client, key, "code")
+    _report(client, cards, key, "ev-fail", "failed", time="2030-01-01T00:00:00+00:00")
+
+    _report(client, cards, key, "ev-done", task=task, time=at)
+
+    assert _entry(cards, key)["status"] == status
+    assert (cards.get(key).status == "blocked") is (status == "failed")

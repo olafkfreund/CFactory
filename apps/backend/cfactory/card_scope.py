@@ -372,7 +372,9 @@ def _runs(card: Card) -> list[_Run]:
                         ids=frozenset(own | ({ref} if ref else set())),
                         by_ref=ref if ref and not own else None,
                         project=project or None,
-                        since=_sent_at(attempt) if attempt.get("reran") else None,
+                        since=_sent_at(attempt)
+                        if attempt.get("reran") or attempt.get("resumed")
+                        else None,
                         past=past > 0,
                     )
                 )

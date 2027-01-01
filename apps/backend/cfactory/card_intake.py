@@ -1019,18 +1019,20 @@ def _resumable(
         (
             a
             for a in (entry, *history)
-            if isinstance(a, dict) and ":" in str(a.get("upstream_id") or "")
+            if isinstance(a, dict) and (a.get("upstream_id") or a.get("dispatched_at"))
         ),
         None,
     )
-    if attempt is None or attempt.get("status") not in (FAILED, STOPPED):
+    if attempt is None or ":" not in str(attempt.get("upstream_id") or ""):
+        return None
+    if attempt.get("status") not in (FAILED, STOPPED):
         return None
     sent_at = str(attempt.get("sent_at") or attempt.get("dispatched_at") or "")
     planned_at = str(_entry(_runs(card), Stage.PLAN.value).get("dispatched_at") or "")
     if (
         attempt.get("repository_id") != repository_id
         or str(attempt["upstream_id"]).partition(":")[0] != project_id
-        or (agent and agent != attempt.get("agent"))
+        or (agent and agent not in (attempt.get("agent"), attempt.get("agent_used")))
         or planned_at > sent_at
     ):
         return None
@@ -1075,10 +1077,11 @@ def _find_task(
     if kept is None:
         return None, ""
     path = _task_path(kept["upstream_id"])
-    status = _task_call(card, "GET", path, settings=settings, transport=transport)["status_code"]
+    found = _task_call(card, "GET", path, settings=settings, transport=transport)
+    status, body = found["status_code"], found.get("body")
     if status == HTTPStatus.NOT_FOUND:
         return None, ""
-    if status == HTTPStatus.OK:
+    if status == HTTPStatus.OK and isinstance(body, dict) and body.get("success") is not False:
         return kept, ""
     asked = f"cannot tell whether AIFactory still has task {kept['upstream_id']}"
     return kept, f" ({asked}; nothing was sent)"
@@ -1103,7 +1106,9 @@ def _recover(
     body = body if isinstance(body, dict) else {}
     nested = body.get("data")
     data: dict[str, Any] = nested if isinstance(nested, dict) else {}
-    if result.get("ok") and (data.get("autoRestarted") or data.get("newStatus") == "queued"):
+    restarted = data.get("autoRestarted") is True or data.get("newStatus") == "queued"
+    clear = body.get("success") is True and not data.get("autoRestartError")
+    if result.get("ok") and clear and restarted:
         kept["dispatched_at"] = started
         return {**result, "body": named}, "resumed the earlier build", ""
     if result.get("status_code") == HTTPStatus.CONFLICT:
@@ -1255,6 +1260,22 @@ def _agent_used(agent: str, result: dict[str, Any]) -> str | None:
     return note
 
 
+def _note_agent(
+    agent: str,
+    kept: dict[str, Any] | None,
+    result: dict[str, Any],
+    identity: dict[str, Any],
+) -> str | None:
+    """Record which agent took the send; the note for the stage when it is not ``agent``."""
+    result["agent"] = agent
+    if kept:  # the restart answer names no agent: the task keeps its own
+        result["agent_used"] = kept.get("agent_used")
+        return "resumed the earlier build"
+    note = _agent_used(agent, result)
+    identity["agent_used"] = result["agent_used"]
+    return note
+
+
 def _prepare_send(  # noqa: PLR0913 — the attempt and the transport settings
     card: Card,
     action: PreparedAction,
@@ -1402,9 +1423,7 @@ def _send(  # noqa: PLR0913 — keep the prepared repository with the dispatch
         named = body.get("workspace_project_id") or body.get("workspaceProjectId")
         project = named if isinstance(named, str) and named else None
     if agent:
-        result["agent"] = agent
-        note = _agent_used(agent, result)
-        identity["agent_used"] = result["agent_used"]
+        note = _note_agent(agent, kept, result, identity)
     applied_names: list[str] = []
     written = _write_runs(
         store,
@@ -1693,8 +1712,11 @@ def start_sequence(  # noqa: PLR0911, PLR0913 — one return per refusal; dispat
         return _refused(unregistered, todo[0])
     repository_id = target.repository_id if enforce_project else store.repository_id_for_card(card)
     # #778: a build made without a plan is not planned now: that would build it again.
-    if not _entry(runs, Stage.PLAN.value) and _resumable(
-        card, held_code, target.repository_id, target.aifactory_project_id, agent
+    # A task AIFactory no longer has is built again, and so is planned as usual.
+    kept = _resumable(card, held_code, target.repository_id, target.aifactory_project_id, agent)
+    if (
+        not _entry(runs, Stage.PLAN.value)
+        and _find_task(card, kept, settings=settings, transport=transport)[0]
     ):
         todo = [s for s in todo if s is not Stage.PLAN]
     queued = {
@@ -2559,8 +2581,11 @@ def _verdict_at(
 
     A polled success has none: the verdict itself may still correct it (#716).
     """
-    if stage is not Stage.TEST:
+    if stage is Stage.PLAN or (stage is Stage.CODE and status != FAILED):
         return {}
+    # Another service's report times no verdict but the one it is about.
+    if late is not None and late.service is not STAGE_SERVICE[stage]:
+        late = None
     at = late.updated_at if late is not None else None
     if status == FAILED:
         at = at or polled_at or datetime.now(UTC)
@@ -2569,6 +2594,21 @@ def _verdict_at(
     # #779: a newer failure is a new question, whatever a person accepted before.
     answered = {"accepted": None} if status == FAILED else {}
     return {"verdict_at": at.isoformat() if at else None, **answered}
+
+
+def _delivered_later(event: CompletionEvent | None, entry: dict[str, Any]) -> bool:
+    """A failed build that AIFactory now reports finished: delivered by hand
+    (AIFactory#2666). The same task, and newer than the failure."""
+    return (
+        event is not None
+        and entry.get("status") == FAILED
+        and event.service is Service.AIFACTORY
+        and event.phase not in ("worker", "worker_progress")
+        and is_done(event.status)
+        and event.task_id == entry.get("upstream_id")
+        and not event.untimed
+        and _newer(event, entry)
+    )
 
 
 def _test_stays_failed(item: WorkItem, entry: dict[str, Any]) -> bool:
@@ -2669,12 +2709,15 @@ def _settle(  # noqa: PLR0913 — independent write options
                     update = {"status": STOPPED, "detail": detail, "ended": status}
                     card_fields = {"status": "blocked"}
             elif entry.get("status") != DISPATCHED and not (
-                stage is Stage.TEST and _late_result(late, entry)
+                (stage is Stage.TEST and _late_result(late, entry))
+                or (stage is Stage.CODE and _delivered_later(event, entry))
             ):
                 continue
             elif is_failure_or_stuck(status):
                 extra = getattr(item, STAGE_SERVICE[stage].value).extra
-                reason = extra.get("halt_reason") if extra.get("outcome") else None
+                # AIFactory sends no ``outcome``; its reason is the only why there is.
+                told = extra.get("outcome") or stage is Stage.CODE
+                reason = extra.get("halt_reason") if told else None
                 update = {"status": FAILED, "detail": f"{status}: {reason}" if reason else status}
             # #779: a listed or relayed "done" test has not had its rejects checked.
             elif is_done(status) and (
@@ -2682,7 +2725,7 @@ def _settle(  # noqa: PLR0913 — independent write options
             ):
                 update = {"status": DONE, "detail": status}
             if update:
-                update |= _verdict_at(stage, update["status"], late, polled_at)
+                update |= _verdict_at(stage, update["status"], late or event, polled_at)
                 runs[stage.value] = _merge_run(entry, update)
                 changed = True
                 if applied is not None:
@@ -3070,7 +3113,7 @@ def _settle_by_run(  # noqa: PLR0913 — apply_status's own collaborators
         return
     applied: list[str] = []
     # ``polled``: the view holds one stage, so the status comes from the records.
-    settled = _settle(store, card, view, applied, polled=True, late=_verdict(event))
+    settled = _settle(store, card, view, applied, polled=True, late=_verdict(event), event=event)
     if stage.value not in applied:
         return
     _advance(store, settled, settings=settings, transport=transport, on_dispatch=on_dispatch)
@@ -3204,7 +3247,12 @@ def apply_status(  # noqa: PLR0913
                 and is_done(item.tfactory.status or "")
             ):
                 seen = _with_status(seen, stage, "running")  # #779: not checked yet
-            elif stage is Stage.TEST and _test_stays_failed(item, entry):
+            elif (stage is Stage.TEST and _test_stays_failed(item, entry)) or (
+                # An older "done" does not clear a build that failed since.
+                stage is Stage.CODE
+                and entry.get("status") == FAILED
+                and is_done(item.aifactory.status or "")
+            ):
                 seen = _with_status(seen, stage, _RECORD_SLICE[FAILED])
             elif stage is Stage.TEST and _other_tasks_test(item, entry):
                 # #716: another task on the key does not move a done test.

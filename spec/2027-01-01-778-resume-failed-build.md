@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 778
 intent: intent/2027-01-01-778-resume-failed-build.md
 ---

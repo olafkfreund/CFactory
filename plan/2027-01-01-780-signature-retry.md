@@ -54,14 +54,18 @@ Revert the merge commit.
 
 ## Deviations
 
-None yet.
+- O1: the approved Done-when row also names the first deploy on main. That live part is post-merge; only the
+  tests close O1 before the merge.
 
 ## Evidence
 
 - 1 red: `pytest tests/test_signature_retry.py -q -n 8` → 9 failed, 1 passed before the change
 - 1: `pytest tests/test_signature_retry.py tests/test_trivy_gates.py -q -n 8` → 18 passed
 - 1: `shellcheck` on both scripts, `actionlint .github/workflows/deploy.yml` → no findings
-- O1: `pytest tests/test_signature_retry.py -q -n 8` → late success passes (3rd and 7th read, 4th verify)
+- O1: `pytest tests/test_signature_retry.py -q -n 8` → late success passes (3rd and 7th read, 4th verify); tests only, the first deploy on main is post-merge
 - O2: `pytest tests/test_signature_retry.py -q -n 8` → never appears, other digest and wrong signature fail after 7 attempts
 
 ## Review triage
+
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 Done-when O1 mixes a pre-merge test with a live deploy => fixed (plan/2027-01-01-780-signature-retry.md)

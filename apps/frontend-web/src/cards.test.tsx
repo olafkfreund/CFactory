@@ -1036,3 +1036,22 @@ describe("issueRepositoryUnregistered (#725)", () => {
     expect(flagged(32)).toBe(false);
   });
 });
+
+describe("a test with rejected tests (#779)", () => {
+  const detail = "verify_failed_tests_rejected: tests rejected: 2 of 16 (14 accepted, 0 flagged)";
+  const chip = (run: { status: "failed" | "done"; detail: string }) =>
+    renderToStaticMarkup(
+      <CardBody card={{ ...CARD, stage_runs: { test: run } }} busy={false} onMutate={() => {}} />,
+    );
+
+  it("says so on the chip, with the counts and how to accept", () => {
+    expect(chip({ status: "failed", detail })).toContain(
+      "tests rejected: 2 of 16 (14 accepted, 0 flagged) · Done accepts",
+    );
+  });
+
+  it("no longer asks once they are accepted", () => {
+    const run = { status: "done" as const, detail: `${detail}, accepted by olaf` };
+    expect(chip(run)).not.toContain("Done accepts");
+  });
+});

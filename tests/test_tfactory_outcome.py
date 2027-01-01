@@ -4,9 +4,14 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
+from cfactory.actions import propose_reject_review
 from cfactory.adapters.tfactory import TFactoryAdapter
 from cfactory.models import CompletionEvent, Service, ServiceState
+from cfactory.status_taxonomy import TESTS_REJECTED
+from cfactory.upstream_ws import parse_upstream_message
 from test_card_poll_settle import (  # noqa: F401 — fixtures
     TF_PROJECT,
     _listing,
@@ -395,3 +400,147 @@ def test_a_test_that_failed_before_the_time_was_kept_can_still_recover(client, c
     _send(client, event_id="ev-2", outcome="failure", project_id=TF_PROJECT, updated_at=noon)
     _again(client, event_id="ev-3", updated_at="2030-01-01T13:00:00+00:00")
     assert _state(cards, key) == ("done", "done")
+
+
+# ── #779: a run with rejected tests is not simply done ────────────────────────
+
+
+def _evidence(accepted, flagged, rejected):
+    """TFactory's completion event: ``outcome`` is success while anything passed."""
+    return {
+        "outcome": "success",
+        "evidence": {
+            "proof_kind": "tests",
+            "verdicts": accepted + flagged + rejected,
+            "accepted": accepted,
+            "flagged": flagged,
+            "rejected": rejected,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("counts", "said"),
+    [
+        ((22, 1, 1), "tests rejected: 1 of 24 (22 accepted, 1 flagged)"),
+        ((14, 0, 2), "tests rejected: 2 of 16 (14 accepted, 0 flagged)"),
+    ],
+)
+def test_rejected_tests_block_the_card_with_the_counts(client, cards, counts, said):
+    key = _testing(client, cards)
+
+    _send(client, **_evidence(*counts))
+
+    assert _state(cards, key) == ("failed", "blocked")
+    assert _entry(cards, key, "test")["detail"] == f"verify_failed_tests_rejected: {said}"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        _evidence(17, 2, 0),  # flagged is not rejected
+        {"outcome": "success"},  # an older TFactory sends no counts
+        {"outcome": "success", "evidence": {"rejected": "2"}},
+        {"outcome": "success", "evidence": {"rejected": True}},
+    ],
+)
+def test_a_run_without_rejects_is_done_as_before(client, cards, extra):
+    key = _testing(client, cards)
+
+    _send(client, **extra)
+
+    assert _state(cards, key) == ("done", "done")
+
+
+def test_moving_the_card_to_done_accepts_the_rejects(client, cards):
+    key = _testing(client, cards)
+    _send(client, time="2030-01-01T00:00:00+00:00", **_evidence(14, 0, 2))
+
+    assert client.patch(f"/api/cards/{key}", json={"status": "done"}).status_code == 200
+
+    entry = _entry(cards, key, "test")
+    assert (entry["status"], entry["accepted"]) == ("done", True)
+    assert "tests rejected: 2 of 16" in entry["detail"]
+    assert "accepted by" in entry["detail"]
+    # The same verdict again, and a later report of another stage, change nothing.
+    _send(client, event_id="ev-again", time="2030-01-01T00:00:00+00:00", **_evidence(14, 0, 2))
+    _send(client, "completed", "ev-late", service="aifactory", task_id="code-1")
+    assert _state(cards, key) == ("done", "done")
+
+    # A newer run with rejects is a new verdict.
+    _send(client, event_id="ev-new", time="2031-01-01T00:00:00+00:00", **_evidence(20, 0, 1))
+    assert _state(cards, key) == ("failed", "blocked")
+    assert _entry(cards, key, "test")["accepted"] is None
+
+
+def test_moving_another_failed_test_to_done_records_no_acceptance(client, cards):
+    key = _testing(client, cards)
+    _send(client, outcome="failure", halt_reason=REASON)
+
+    client.patch(f"/api/cards/{key}", json={"status": "done"})
+
+    assert _entry(cards, key, "test")["status"] == "failed"
+
+
+def test_rejected_tests_can_be_sent_back_to_the_build(client, cards, items):
+    _testing(client, cards)
+    _send(client, "completed", "ev-code2", service="aifactory", task_id="p:001")
+    _send(client, **_evidence(14, 0, 2))
+
+    action = propose_reject_review(items, "task-7")
+
+    assert action is not None
+    assert action.endpoint == "/api/tasks/p:001/apply-correction"
+    assert "tests rejected: 2 of 16" in action.payload["fix_request_md"]
+
+
+def test_only_a_test_verdict_settles_a_listed_test(client, cards, items):
+    """#779 F2: the list says done while the poll still waits to check the rejects."""
+    key = _testing(client, cards)
+    state = ServiceState(task_id="task-7", status="triaged", extra={"project_id": TF_PROJECT})
+    items.upsert_snapshot("task-7", Service.TFACTORY, state)
+
+    _send(client, "completed", "ev-other", service="aifactory", task_id="code-1")
+
+    assert _state(cards, key) == ("dispatched", "in_progress")
+
+
+def test_a_late_copy_of_the_accepted_run_does_not_block_again(client, cards):
+    """#779 F6: the same verdict arriving after the answer, stamped later."""
+    key = _testing(client, cards)
+    _send(client, time="2030-01-01T00:00:00+00:00", **_evidence(14, 0, 2))
+    client.patch(f"/api/cards/{key}", json={"status": "done"})
+
+    _send(client, event_id="ev-delayed", time="2030-01-01T00:05:00+00:00", **_evidence(14, 0, 2))
+
+    assert _state(cards, key) == ("done", "done")
+
+
+def test_a_verdict_that_changed_is_not_accepted(client, cards, monkeypatch):
+    """#779 F5: the person answered another verdict than the one now on the card."""
+    key = _testing(client, cards)
+    _send(client, time="2030-01-01T00:00:00+00:00", **_evidence(14, 0, 2))
+    update = cards.update
+
+    def newer_first(card_key, changes, **kwargs):
+        monkeypatch.setattr(cards, "update", update)
+        _send(client, event_id="ev-new", time="2031-01-01T00:00:00+00:00", **_evidence(9, 0, 7))
+        return update(card_key, changes, **kwargs)
+
+    monkeypatch.setattr(cards, "update", newer_first)
+    resp = client.patch(f"/api/cards/{key}", json={"status": "done"})
+
+    assert resp.status_code == 409, resp.text
+    assert _state(cards, key) == ("failed", "blocked")
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_the_relay_forwards_the_counts(wrapped):
+    """#779 F1: a relayed success with rejects must not settle as done."""
+    ids = {"correlation_key": "task-7", "task_id": "task-7", "status": "done"}
+    body = {**ids, **_evidence(1, 0, 2)}
+    raw = {"type": "completion", "payload": body} if wrapped else body
+
+    event = parse_upstream_message(Service.TFACTORY, json.dumps(raw))
+
+    assert event is not None and event.status == TESTS_REJECTED

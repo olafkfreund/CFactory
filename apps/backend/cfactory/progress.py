@@ -28,15 +28,16 @@ from .adapters import (
     AdapterError,
     AdapterItem,
     BaseHTTPAdapter,
+    TFactoryAdapter,
     build_adapters,
     hydrate,
     live_ids_all_orgs,
 )
 from .audit import get_audit_store
-from .cards import get_cards_store
+from .cards import Card, get_cards_store
 from .config import Settings, get_settings
-from .models import Service
-from .status_taxonomy import is_dead_stage as _is_dead_stage
+from .models import CompletionEvent, Service
+from .status_taxonomy import TESTS_REJECTED, is_dead_stage as _is_dead_stage
 from .store import WorkItemStore, get_store, writer_id
 from .ws import ConnectionManager
 
@@ -230,6 +231,41 @@ def poll_progress_once(
     return changed
 
 
+def _record_rejects(
+    store: WorkItemStore,
+    ask: Callable[[str, str], str | None],
+    card: Card,
+    task_id: str,
+    project_id: str,
+) -> str | None:
+    """``ask``'s answer, kept on the work item too: both Reject gates read it (#779)."""
+    reason = ask(task_id, project_id)
+    if reason:
+        # No id and no time: a real event of this run is neither its duplicate nor older.
+        event = CompletionEvent(
+            correlation_key=card.correlation_key or card.card_key,
+            service=Service.TFACTORY,
+            task_id=task_id,
+            project_id=project_id,
+            status=TESTS_REJECTED,
+            outcome="success",
+            halt_reason=reason,
+        )
+        store.scoped(card.tenant_id).upsert_from_event(event)
+    return reason
+
+
+def _rejected_tests(settings: Settings, task_id: str, project_id: str) -> str | None:
+    """Ask TFactory about one passed run's rejected tests (#779)."""
+    adapters = build_adapters(settings)
+    try:
+        tf = next((a for a in adapters if isinstance(a, TFactoryAdapter)), None)
+        return tf.rejected_tests(task_id, project_id) if tf else None
+    finally:
+        for adapter in adapters:
+            adapter.close()
+
+
 async def _poll_loop(
     hub: LiveProgressHub, manager: ConnectionManager, settings: Settings, interval: float
 ) -> None:
@@ -238,7 +274,11 @@ async def _poll_loop(
     store = get_store()
     # #673: a final result also finishes the card's stage, should its event be lost.
     settle = partial(
-        card_ops.settle_polled, get_cards_store(), get_audit_store(), endpoint="progress-poll"
+        card_ops.settle_polled,
+        get_cards_store(),
+        get_audit_store(),
+        endpoint="progress-poll",
+        rejected=partial(_record_rejects, store, partial(_rejected_tests, settings)),
     )
     while True:
         try:

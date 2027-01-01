@@ -75,6 +75,9 @@ export default function TaskActions({
         return approvalBlockReason(wi.pfactory.extra?.review);
       }
       case "reject_review":
+        // #779: rejected tests end the verify, and can still go back to the build.
+        if (wi.tfactory.status === "verify_failed_tests_rejected" && wi.aifactory.task_id)
+          return null;
         return overall === "review"
           ? null
           : `needs a task in review — this one is ${STATE_LABEL[overall]}`;

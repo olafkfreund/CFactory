@@ -282,7 +282,7 @@ jobs:
           for REF in \
             "${BACKEND_IMAGE}@${{ steps.build_backend.outputs.digest }}" \
             "${FRONTEND_IMAGE}@${{ steps.build_frontend.outputs.digest }}"; do
-            cosign verify \
+            ./.github/scripts/retry-signature-check.sh cosign verify \
               --certificate-identity-regexp "${SIGNER_IDENTITY}" \
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
               "$REF"

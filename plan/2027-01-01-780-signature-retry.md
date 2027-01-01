@@ -58,4 +58,10 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_signature_retry.py -q -n 8` → 9 failed, 1 passed before the change
+- 1: `pytest tests/test_signature_retry.py tests/test_trivy_gates.py -q -n 8` → 18 passed
+- 1: `shellcheck` on both scripts, `actionlint .github/workflows/deploy.yml` → no findings
+- O1: `pytest tests/test_signature_retry.py -q -n 8` → late success passes (3rd and 7th read, 4th verify)
+- O2: `pytest tests/test_signature_retry.py -q -n 8` → never appears, other digest and wrong signature fail after 7 attempts
+
 ## Review triage

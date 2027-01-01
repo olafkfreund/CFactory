@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 780
 intent: intent/2027-01-01-780-signature-retry.md
 ---

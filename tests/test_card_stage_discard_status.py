@@ -44,19 +44,19 @@ def _stop(client, cards, upstream, answer) -> tuple[str, dict]:
     return key, stop(client, key, _entry(cards, key, "plan"), "plan")
 
 
-class _OlderPFactory(dict):
+class _OlderPFactory:
     """A strict PFactory without ``stop_run``: 422 for it, ``then`` for the rest."""
 
     def __init__(self, upstream, then: tuple[int, dict] | None = None) -> None:
-        super().__init__()
         self.upstream, self.then = upstream, then
+        self.answers: dict[str, tuple[int, dict]] = {}
 
     def get(self, path, default=None):
         if path == DISCARD and "stop_run" in self.upstream.calls[-1][1]:
             return _invalid("extra_forbidden", "Extra inputs are not permitted", "stop_run")
         if path == DISCARD and self.then:
             return self.then
-        return super().get(path, default)
+        return self.answers.get(path, default)
 
 
 def test_the_stop_asks_pfactory_to_end_the_run(client, cards, upstream):
@@ -73,7 +73,7 @@ def test_the_stop_asks_pfactory_to_end_the_run(client, cards, upstream):
 def test_an_older_pfactory_is_sent_the_status_just_read(client, cards, upstream):
     key = _planned(client, cards)
     upstream.overrides = _OlderPFactory(upstream)
-    upstream.overrides[SESSION] = (200, {"session_id": "task-7", "status": "processed"})
+    upstream.overrides.answers[SESSION] = (200, {"session_id": "task-7", "status": "processed"})
 
     answer = stop(client, key, _entry(cards, key, "plan"), "plan")
 

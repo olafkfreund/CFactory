@@ -1,12 +1,16 @@
 """A plan is discarded only in the status that was read (#706, PFactory#1271)."""
 
+# ruff: noqa: F811 - the fixtures are imported from the stage-action tests
+
 from __future__ import annotations
 
 import pytest
 from test_card_stage_actions import (  # noqa: F401 - fixtures
     PLAN_DOOR,
     _entry,
+    _relay_done,
     _restore_keystore,
+    act,
     audit,
     cards,
     client,
@@ -40,13 +44,69 @@ def _stop(client, cards, upstream, answer) -> tuple[str, dict]:
     return key, stop(client, key, _entry(cards, key, "plan"), "plan")
 
 
-def test_the_discard_names_the_status_just_read(client, cards, upstream):
+class _OlderPFactory(dict):
+    """A strict PFactory without ``stop_run``: 422 for it, ``then`` for the rest."""
+
+    def __init__(self, upstream, then: tuple[int, dict] | None = None) -> None:
+        super().__init__()
+        self.upstream, self.then = upstream, then
+
+    def get(self, path, default=None):
+        if path == DISCARD and "stop_run" in self.upstream.calls[-1][1]:
+            return _invalid("extra_forbidden", "Extra inputs are not permitted", "stop_run")
+        if path == DISCARD and self.then:
+            return self.then
+        return super().get(path, default)
+
+
+def test_the_stop_asks_pfactory_to_end_the_run(client, cards, upstream):
     key = _planned(client, cards)
-    upstream.overrides[SESSION] = (200, {"session_id": "task-7", "status": "processed"})
 
     stop(client, key, _entry(cards, key, "plan"), "plan")
 
-    assert upstream.payload_for(DISCARD)["expected_status"] == "processed"
+    sent = upstream.payload_for(DISCARD)
+    assert sent["stop_run"] is True
+    assert "expected_status" not in sent
+    assert upstream.paths == [PLAN_DOOR, SESSION, DISCARD]
+
+
+def test_an_older_pfactory_is_sent_the_status_just_read(client, cards, upstream):
+    key = _planned(client, cards)
+    upstream.overrides = _OlderPFactory(upstream)
+    upstream.overrides[SESSION] = (200, {"session_id": "task-7", "status": "processed"})
+
+    answer = stop(client, key, _entry(cards, key, "plan"), "plan")
+
+    assert answer["outcome"] == "stopped"
+    assert upstream.paths == [PLAN_DOOR, SESSION, DISCARD, DISCARD]
+    sent = upstream.payload_for(DISCARD)
+    assert sent["expected_status"] == "processed"
+    assert "stop_run" not in sent
+
+
+def test_a_pfactory_without_either_field_is_told_to_update(client, cards, upstream):
+    key = _planned(client, cards)
+    upstream.overrides = _OlderPFactory(
+        upstream, _invalid("extra_forbidden", "Extra inputs are not permitted")
+    )
+
+    answer = stop(client, key, _entry(cards, key, "plan"), "plan")
+
+    assert (answer["outcome"], answer["reason"]) == ("refused", "upstream_refused")
+    assert "update PFactory" in answer["detail"]
+    assert upstream.paths == [PLAN_DOOR, SESSION, DISCARD, DISCARD]
+
+
+def test_a_new_plan_attempt_has_its_own_session(client, cards, upstream):
+    key = _planned(client, cards)
+    assert stop(client, key, _entry(cards, key, "plan"), "plan")["outcome"] == "stopped"
+    _relay_done(cards, key, "plan")
+    upstream.overrides[PLAN_DOOR] = (200, {"session_id": "task-8", "status": "ingested"})
+    assert act(client, key, "plan").json()["stage"]["dispatched"] is True
+
+    stop(client, key, _entry(cards, key, "plan"), "plan")
+
+    assert upstream.paths[-1] == "/api/plan/sessions/task-8/discard"
 
 
 @pytest.mark.parametrize("now", ["approved", "emitted"])

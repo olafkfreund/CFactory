@@ -424,9 +424,8 @@ def test_run_during_a_stage_started_alone_says_that_nothing_follows(client, upst
         assert resp.json()["detail"]["reason"] == "stage_already_running"
         return resp.json()["detail"]["message"]
 
-    assert "code and test are not queued" in message(alone)
-    assert "Run again when it has completed" in message(alone)
-    assert "already in motion" in message(whole)
+    assert "already running (not queued: code, test)" in message(alone)
+    assert "not queued" not in message(whole)
     assert len(upstream.calls) == 2
 
 

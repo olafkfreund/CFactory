@@ -85,9 +85,7 @@ export function stageBlocker(card: Card, action: StageAction): string | null {
       const owed = CARD_STAGES.slice(CARD_STAGES.indexOf(live) + 1).filter(
         (s) => !["queued", "dispatched", "done"].includes(runs[s]?.status ?? ""),
       );
-      if (!owed.length) return `${live} is already running`;
-      const verb = owed.length > 1 ? "are" : "is";
-      return `${live} is running on its own: ${owed.join(" and ")} ${verb} not queued. Run again when it has completed`;
+      return `${live} is already running${owed.length ? ` (not queued: ${owed.join(", ")})` : ""}`;
     }
   } else {
     if (runs[action]?.status === "dispatched") return `${action} is already running`;

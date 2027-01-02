@@ -399,7 +399,7 @@ describe("stageBlocker (the backend's preconditions, mirrored for the UI)", () =
     const queued = { status: "queued" as const };
     const alone = { ...CARD, stage_runs: { plan } };
     const whole = { ...CARD, stage_runs: { plan, code: queued, test: queued } };
-    expect(stageBlocker(alone, "run")).toMatch(/code and test are not queued/);
+    expect(stageBlocker(alone, "run")).toBe("plan is already running (not queued: code, test)");
     expect(stageBlocker(whole, "run")).toBe("plan is already running");
   });
 

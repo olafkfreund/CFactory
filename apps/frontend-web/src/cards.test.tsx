@@ -394,6 +394,15 @@ describe("stageBlocker (the backend's preconditions, mirrored for the UI)", () =
     expect(stageBlocker(planning, "run")).toMatch(/already running/);
   });
 
+  it("says when nothing is queued after the running stage (#788)", () => {
+    const plan = { status: "dispatched" as const };
+    const queued = { status: "queued" as const };
+    const alone = { ...CARD, stage_runs: { plan } };
+    const whole = { ...CARD, stage_runs: { plan, code: queued, test: queued } };
+    expect(stageBlocker(alone, "run")).toBe("plan is already running (not queued: code, test)");
+    expect(stageBlocker(whole, "run")).toBe("plan is already running");
+  });
+
   it("blocks a completed stage (pressing it would be a no-op)", () => {
     expect(stageBlocker(BUILT, "code")).toMatch(/already completed/);
     expect(stageBlocker(BUILT, "run")).toBeNull(); // run resumes at the next stage

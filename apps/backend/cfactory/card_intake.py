@@ -1673,11 +1673,15 @@ def start_sequence(  # noqa: PLR0911, PLR0913 — one return per refusal; dispat
         return _refused(_no_tier(card), SEQUENCE[0])
     live = next((s for s in SEQUENCE if stage_status(card, s) == DISPATCHED), None)
     if live is not None:
+        later = SEQUENCE[SEQUENCE.index(live) + 1 :]
+        # Started alone, a stage queues nothing after it (#788).
+        owed = [s.value for s in later if stage_status(card, s) not in (*_PENDING, DONE)]
+        missing = f" (not queued: {', '.join(owed)})" if owed else ""
         return _refused(
             StageRefusal(
                 "stage_already_running",
-                f"the {live.value} stage of {card.card_key} is already running, so the "
-                "sequence is already in motion; nothing to start.",
+                f"the {live.value} stage of {card.card_key} is already running{missing}. "
+                "Press run again when it has ended, if a stage is still to do.",
             ),
             live,
         )

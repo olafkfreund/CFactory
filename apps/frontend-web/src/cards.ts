@@ -80,7 +80,13 @@ export function stageBlocker(card: Card, action: StageAction): string | null {
   );
   if (stopping) return `${stopping} is being stopped`;
   if (action === "run") {
-    if (live) return `${live} is already running`;
+    if (live) {
+      // Started alone, a stage queues nothing after it (#788).
+      const owed = CARD_STAGES.slice(CARD_STAGES.indexOf(live) + 1).filter(
+        (s) => !["queued", "dispatched", "done"].includes(runs[s]?.status ?? ""),
+      );
+      return `${live} is already running${owed.length ? ` (not queued: ${owed.join(", ")})` : ""}`;
+    }
   } else {
     if (runs[action]?.status === "dispatched") return `${action} is already running`;
     if (runs[action]?.status === "done") return `${action} has already completed`;

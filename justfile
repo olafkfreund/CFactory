@@ -6,11 +6,14 @@ set shell := ["bash", "-uc"]
 _default:
     @just --list
 
-# Create apps/backend/.venv and install backend + test deps (uses the flake fn).
+# Create apps/backend/.venv and install backend + test deps (the function of the Nix shell).
 bootstrap:
-    bash -lc 'source <(declare -f bootstrap-venv 2>/dev/null); bootstrap-venv' || \
-    uv venv apps/backend/.venv --python python3.13 && \
-    uv pip install --python apps/backend/.venv/bin/python -r apps/backend/requirements.txt -r tests/requirements-test.txt
+    bootstrap-venv
+
+# Renew apps/backend/requirements.lock after a change in requirements.txt; `just lock -U` takes the newest versions, `just lock -P <package>` one of them.
+lock *ARGS:
+    uv pip compile -q --universal --python-version 3.15 --generate-hashes --custom-compile-command "just lock" {{ARGS}} \
+        apps/backend/requirements.txt -o apps/backend/requirements.lock
 
 # Run the backend API (port from CFACTORY_BACKEND_PORT, default 3111).
 run:

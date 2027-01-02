@@ -154,7 +154,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.15"
 
       - name: Install backend deps
         # The comparator IMPORTS cfactory.cards and cfactory.mcp and asks
@@ -176,7 +176,9 @@ jobs:
         # repo's PRs on a release that changed nothing here.
         run: |
           python -m pip install --upgrade pip
-          pip install -r service/apps/backend/requirements.txt PyYAML "openapi-spec-validator==0.9.0"
+          pip install --require-hashes -r service/apps/backend/requirements.lock
+          pip install PyYAML "openapi-spec-validator==0.9.0" \
+            -c <(grep -oE '^[a-z0-9-]+==[^ ]+' service/apps/backend/requirements.lock)
 
       - name: openapi.yaml is a valid OpenAPI document (blocking)
         # FIRST, and before the comparator steps, deliberately. The comparator

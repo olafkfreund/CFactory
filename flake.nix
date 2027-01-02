@@ -115,17 +115,13 @@
                 echo "apps/backend/requirements.txt not found yet — scaffold the backend first."
                 return 1
               fi
-              if [ -d apps/backend/.venv ]; then
-                if ! apps/backend/.venv/bin/python -c 'import sys; sys.exit(sys.version_info[:2] != (3, 15))'; then
-                  echo "apps/backend/.venv is not Python 3.15: remove it, then run bootstrap-venv again."
-                  return 1
-                fi
-                echo "venv already exists at apps/backend/.venv — leaving it alone."
-                echo "  (rm -rf apps/backend/.venv to reinstall)"
-                return 0
+              if [ ! -d apps/backend/.venv ]; then
+                echo "Creating apps/backend/.venv with Python 3.15 via uv …"
+                uv venv apps/backend/.venv --python python3.15
+              elif ! apps/backend/.venv/bin/python -c 'import sys; sys.exit(sys.version_info[:2] != (3, 15))'; then
+                echo "apps/backend/.venv is not Python 3.15: remove it, then run bootstrap-venv again."
+                return 1
               fi
-              echo "Creating apps/backend/.venv with Python 3.15 via uv …"
-              uv venv apps/backend/.venv --python python3.15
               echo "Installing backend dependencies …"
               uv pip install --python apps/backend/.venv/bin/python \
                 --require-hashes -r apps/backend/requirements.lock

@@ -411,6 +411,25 @@ def test_run_does_not_redispatch_a_stage_that_already_ran(client, upstream, card
     assert cards.get(card["card_key"]).stage_runs["plan"]["status"] == "done"
 
 
+def test_run_during_a_stage_started_alone_says_that_nothing_follows(client, upstream):
+    """#788: 'already in motion' was not true: build and test were not queued."""
+    alone = _card(client, tier="hard")
+    act(client, alone["card_key"], "plan")
+    whole = _card(client, tier="hard")
+    act(client, whole["card_key"], "run")
+
+    def message(card):
+        resp = act(client, card["card_key"], "run")
+        assert resp.status_code == 409
+        assert resp.json()["detail"]["reason"] == "stage_already_running"
+        return resp.json()["detail"]["message"]
+
+    assert "code and test are not queued" in message(alone)
+    assert "Run again when it has completed" in message(alone)
+    assert "already in motion" in message(whole)
+    assert len(upstream.calls) == 2
+
+
 def test_pressing_run_twice_dispatches_once(client, upstream):
     """Concurrent double-press: the second press finds a live stage and refuses."""
     card = _card(client)

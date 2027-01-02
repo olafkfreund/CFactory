@@ -40,3 +40,6 @@ Revert the commit.
 ## Deviations
 
 ## Evidence
+
+- 1: in `nix develop`, removed `alembic`, ran `just bootstrap` → it is back; with a 3.13 environment → refused, exit 1
+- O1: the same check → passed

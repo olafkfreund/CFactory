@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: olafkfreund/CFactory#788
 tiers:
   1: "standard, two texts that depend on what is queued, each with a test"
@@ -23,9 +23,8 @@ reviewers:
 is not true, and the card stops after its plan.
 
 ## Proposed outcome
-- **O1.** When nothing is queued after the running stage, the refusal and the button's hint say so, and that *Run* continues
-  after that stage has completed.
-- **O2.** When the later stages are queued, both texts stay as they are.
+- **O1.** When a stage after the running one is not queued, the refusal and the button's hint name it.
+- **O2.** The refusal no longer claims that the sequence is in motion; it says to press *Run* again when the stage has ended.
 
 ## Design
 Only the two texts change: the message of `stage_already_running` and `stageBlocker` in the front end. *Run* after the
@@ -40,7 +39,7 @@ That is too much risk for one saved click.
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 true text | one new test in each of the two test files | pre-merge |
-| O2 unchanged otherwise | the same tests, and the existing ones | pre-merge |
+| O2 no false claim | the same test in the backend | pre-merge |
 
 ## Steps
 1. Tests (red), then the two texts, then the recorded model run. Check: `tests/test_card_stage_actions.py`,
@@ -63,3 +62,8 @@ Revert the commit.
 - O2: `factory verify run model-cfactory-card-lifecycle` → holds
 
 ## Review triage
+
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 "on its own" is false when two stages run => fixed (apps/backend/cfactory/card_intake.py)
+- codex-diff r1 F2 the advice ignored a stage that is being stopped => fixed (apps/backend/cfactory/card_intake.py)
+- codex-diff r1 F3 "in motion" is false after an earlier failed stage => fixed (apps/backend/cfactory/card_intake.py)

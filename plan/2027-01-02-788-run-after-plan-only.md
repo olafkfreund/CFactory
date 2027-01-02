@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: olafkfreund/CFactory#788
 tiers:
   1: "standard, two texts that depend on what is queued, each with a test"

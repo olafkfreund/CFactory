@@ -758,7 +758,7 @@ body {
 .md strong { color: var(--text); font-weight: 600; }
 .md em { font-style: italic; }
 .md code {
-  font-family: var(--font-mono); font-size: 0.82em;
+  font-family: var(--font-mono); font-size: var(--f-text-caption);
   background: color-mix(in srgb, var(--cyan) 13%, transparent); border: 1px solid var(--border);
   border-radius: 5px; padding: 0.04rem 0.32rem;
 }
@@ -1325,7 +1325,7 @@ body {
 .token-card h1 { font-size: 1.4rem; margin-bottom: 0.6rem; }
 .token-lede { color: var(--muted); font-size: 0.9rem; line-height: 1.5; margin-bottom: 1.2rem; }
 .token-lede code,
-.token-open code { font-family: "JetBrains Mono", monospace; color: var(--cyan); font-size: 0.82em; }
+.token-open code { font-family: "JetBrains Mono", monospace; color: var(--cyan); font-size: var(--f-text-caption); }
 .token-field { margin-bottom: 1.1rem; }
 .token-field-label {
   display: block;

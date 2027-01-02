@@ -107,8 +107,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           # 3.11+ for tomllib, which the gate uses to read the registry and any
-          # root pytest config. 3.13 matches this repo's pytest job.
-          python-version: "3.13"
+          # root pytest config. 3.15 matches this repo's pytest job.
+          python-version: "3.15"
 
       - name: The pinned hub SHA must be on hub main
         # Ahead of the fetch on purpose: this step is what makes running a

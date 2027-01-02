@@ -6,19 +6,21 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from itertools import product
 
 import pytest
 from cards_harness import Upstream
 from cfactory import card_intake, card_ops, progress
 from cfactory.adapters.aifactory import AIFactoryAdapter
-from cfactory.adapters.base import AdapterItem
+from cfactory.adapters.base import AdapterError, AdapterItem
 from cfactory.adapters.pfactory import PFactoryAdapter
 from cfactory.adapters.tfactory import TFactoryAdapter
 from cfactory.api_deps import adapters_dep
 from cfactory.cards import CardCreate
 from cfactory.config import Settings
-from cfactory.models import ServiceState, Stage, WorkItem
+from cfactory.models import Service, ServiceState, Stage, WorkItem
+from cfactory.status_taxonomy import TESTS_REJECTED
 from test_card_stage_actions import (  # noqa: F401 — fixtures
     _card,
     _coded,
@@ -50,7 +52,7 @@ def _no_grace(monkeypatch):
 
 
 @pytest.fixture
-def poll(cards, audit, upstream):
+def poll(cards, items, audit, upstream):
     """One poll pass over the given listings, as the poll loop settles it."""
 
     def run(*adapters):
@@ -61,6 +63,9 @@ def poll(cards, audit, upstream):
                 adapter.list_items(),
                 endpoint="progress-poll",
                 transport=upstream.transport(),
+                rejected=partial(progress._record_rejects, items, adapter.rejected_tests)
+                if hasattr(adapter, "rejected_tests")
+                else None,
             )
 
     return run
@@ -74,6 +79,7 @@ def _listing(cls, **row):
     """A real adapter whose list is one row, so its normalising is under test."""
     adapter = cls("http://upstream.invalid")
     adapter._get_json = lambda _path: [{"correlation_key": "task-7", **row}]
+    adapter._get_detail = lambda _path: None  # no task detail unless a test gives one
     return adapter
 
 
@@ -989,3 +995,88 @@ def test_a_refused_claim_keeps_its_marker_internal(client, cards, upstream, monk
     assert "superseded: test" in resp.text
     assert "unclaimed" not in resp.text
     assert len(upstream.calls) == 1
+
+
+def _status_json(**counts):
+    """The task route's answer; only it has the verdict counts (#779)."""
+    return {"status_json": {"status": "triaged", **counts}}
+
+
+@pytest.mark.parametrize(
+    ("detail", "expected"),
+    [
+        (
+            _status_json(verdicts_count=16, accepted_count=14, rejected_count=2),
+            ("failed", "blocked"),
+        ),
+        (_status_json(verdicts_count=3, accepted_count=2, flagged_count=1), ("done", "done")),
+        (None, ("done", "done")),  # an older TFactory, or the task is gone
+    ],
+)
+def test_a_lost_event_still_finds_the_rejects(client, cards, poll, detail, expected):
+    key = _testing(client, cards)
+    adapter = _tf("triaged")
+    adapter._get_detail = lambda _path: detail
+
+    poll(adapter)
+
+    assert _state(cards, key) == expected
+    if expected[0] == "failed":
+        assert "tests rejected: 2 of 16" in _entry(cards, key, "test")["detail"]
+
+
+def test_unreadable_counts_wait_for_the_next_poll(client, cards, poll):
+    key = _testing(client, cards)
+    adapter = _tf("triaged")
+
+    def down(_path):
+        raise AdapterError("tfactory: down")
+
+    adapter._get_detail = down
+    poll(adapter)
+
+    assert _state(cards, key) == ("dispatched", "in_progress")
+
+
+def test_the_poll_loop_asks_tfactory_about_rejects(client, cards, items, audit, monkeypatch):
+    key = _testing(client, cards)
+
+    def adapter():
+        tf = _tf("triaged")
+        tf._get_detail = lambda _path: _status_json(verdicts_count=2, rejected_count=1)
+        return tf
+
+    async def stop(_seconds):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(progress, "build_adapters", lambda _s: [adapter()])
+    monkeypatch.setattr(progress, "get_store", lambda: items)
+    monkeypatch.setattr(progress, "get_cards_store", lambda: cards)
+    monkeypatch.setattr(progress, "get_audit_store", lambda: audit)
+    monkeypatch.setattr(progress.asyncio, "sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(progress._poll_loop(progress.LiveProgressHub(), _Manager(), Settings(), 0))
+
+    assert _state(cards, key) == ("failed", "blocked")
+
+
+def test_rejects_found_by_the_poll_can_be_sent_back(client, cards, items, audit, upstream):
+    """#779 F3: the work item, which both Reject gates read, learns of them."""
+    key = _testing(client, cards)
+    adapter = _tf("triaged")
+    adapter._get_detail = lambda _path: _status_json(accepted_count=14, rejected_count=2)
+    card_ops.settle_polled(
+        cards,
+        audit,
+        adapter.list_items(),
+        endpoint="t",
+        transport=upstream.transport(),
+        rejected=partial(progress._record_rejects, items, adapter.rejected_tests),
+    )
+    state = ServiceState(task_id="task-7", status="triaged", extra={"project_id": TF_PROJECT})
+    items.upsert_snapshot("task-7", Service.TFACTORY, state)  # the next poll's list
+
+    item = items.get("task-7")
+    assert _state(cards, key) == ("failed", "blocked")
+    assert item.tfactory.status == TESTS_REJECTED
+    assert "tests rejected: 2" in item.tfactory.extra["halt_reason"]

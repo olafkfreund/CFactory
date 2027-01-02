@@ -135,7 +135,7 @@ def test_the_branch_leaves_the_attempts_own_id(  # noqa: PLR0913 — fixtures
 
     if seen_by == "event":
         body = {"id": "ev-test", "correlation_key": "task-7", "service": "tfactory"}
-        body |= {"task_id": "spec", "status": "completed"}
+        body |= {"task_id": "spec", "status": "completed", "outcome": "success"}
         assert client.post("/api/events", json=body).status_code == 200
     else:
         row = {"correlation_key": "task-7", "spec_id": "spec", "project_id": "FCT"}

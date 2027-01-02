@@ -30,7 +30,7 @@ from pydantic import (
 # instead of re-declared per service. The JSON shape is unchanged (see the
 # behaviour tests in tests/test_factory_contracts_consumption.py).
 from ._contracts.factory_contracts import RuntimeEntry, Usage as _SharedUsage
-from .status_taxonomy import verify_status
+from .status_taxonomy import rejected_reason, verify_status
 
 
 @overload
@@ -247,6 +247,8 @@ class CompletionEvent(BaseModel):
     # ``status`` upstream, so ``_apply_outcome`` rewrites it here.
     outcome: str | None = None
     halt_reason: str | None = None
+    # #779: TFactory's verdict counts. ``outcome`` is success while anything passed.
+    evidence: dict[str, Any] | None = None
     # #471 cutover: CloudEvents ``time`` is the canonical event timestamp; the
     # legacy ``updated_at`` is being retired from producers. Accept either —
     # ``_reconcile_timestamps`` backfills both so existing ``updated_at`` readers
@@ -342,6 +344,14 @@ class CompletionEvent(BaseModel):
     def _apply_outcome(self) -> CompletionEvent:
         if self.service is Service.TFACTORY:
             self.status = verify_status(self.status, self.outcome)
+            counts = self.evidence or {}
+            reason = rejected_reason(
+                *(counts.get(k) for k in ("verdicts", "accepted", "flagged", "rejected"))
+            )
+            if reason and self.outcome == "success":
+                status = verify_status(self.status, "tests_rejected")
+                if status != self.status:
+                    self.status, self.halt_reason = status, reason
         return self
 
     @field_validator("correlation", mode="before")

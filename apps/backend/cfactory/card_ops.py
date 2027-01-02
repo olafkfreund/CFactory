@@ -27,6 +27,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from http import HTTPStatus
 from threading import Lock
 from typing import Any
@@ -256,19 +257,24 @@ def dispatch_recorder(ctx: AuditContext) -> Callable[[str, dict[str, Any]], None
     return sink
 
 
-def settle_polled(
+def settle_polled(  # noqa: PLR0913 — the poll's collaborators
     cards: CardStore,
     audit: AuditStore,
     items: list[AdapterItem],
     *,
     endpoint: str,
     transport: httpx.BaseTransport | None = None,
+    rejected: Callable[[Card, str, str], str | None] | None = None,
 ) -> None:
     """Finish card stages from an upstream listing, audit-chained like an event (#673)."""
     ctx = AuditContext(audit, SEQUENCE_ACTOR, endpoint=endpoint)
     try:
         card_intake.apply_polled(
-            cards, items, transport=transport, on_dispatch=dispatch_recorder(ctx)
+            cards,
+            items,
+            transport=transport,
+            on_dispatch=dispatch_recorder(ctx),
+            rejected=rejected,
         )
     except Exception:  # noqa: BLE001 — settling must not stop the poll
         logger.warning("polled settle failed", exc_info=True)
@@ -673,7 +679,15 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
         push = _push_description(store, ctx, current, attempt, transport)
         if push is not None:
             attempt["description"] = push["description"]
-    updated = store.update(card_key, attempt, expected=current)
+
+    def accept(card: Card, patch: dict[str, Any]) -> None:
+        # #779: the column and the accepted verdict change in the same write.
+        done = patch.get("status") == "done"
+        if done and (runs := card_intake.accepted_runs(current, card, ctx.actor)):
+            patch["stage_runs"] = runs
+
+    first = partial(accept, patch=attempt) if attempt.get("status") == "done" else None
+    updated = store.update(card_key, attempt, expected=current, prepare=first)
     written = attempt
     if updated is None:
 
@@ -695,6 +709,7 @@ def update_card(  # noqa: PLR0913 — independent authorization and operation in
                         "description_conflict",
                         "the card now tracks a synced issue; reload and retry",
                     )
+            accept(card, fields)
 
         updated = store.update(card_key, fields, prepare=prepare)
         written = fields

@@ -26,6 +26,7 @@ from pydantic import BaseModel, field_validator
 from .config import Settings, get_settings
 from .error_ref import error_reference
 from .models import Service, WorkItem
+from .status_taxonomy import TESTS_REJECTED
 from .store import WorkItemStore, _is_terminal
 
 logger = logging.getLogger(__name__)
@@ -251,10 +252,15 @@ def propose_reject_review(store: WorkItemStore, correlation_key: str, note: str 
     if wi.aifactory.extra.get("reviewReason") in ("needs_input", "approval_rejected"):
         return None
     target = _review_target(wi)
+    reason = (note or "").strip()
+    if wi.tfactory.status == TESTS_REJECTED and wi.aifactory.task_id:
+        # #779: the verify is over; rejected tests go back to the build that failed them.
+        target = (Service.AIFACTORY.value, wi.aifactory.task_id)
+        reason = ". ".join(filter(None, [wi.tfactory.extra.get("halt_reason"), reason]))
     if target is None:
         return None
     service, task_id = target
-    reason = (note or "").strip() or "Rejected from the cockpit."
+    reason = reason or "Rejected from the cockpit."
     if service == _PFACTORY:
         # Plan stage: reject the plan session (sends it back with feedback).
         return PreparedAction(

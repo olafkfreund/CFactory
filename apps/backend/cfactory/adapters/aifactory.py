@@ -86,6 +86,9 @@ class AIFactoryAdapter(BaseHTTPAdapter):
                 "completed": "completed",
                 "awaiting_merge": "completed",
                 "errors": "failed",
+                # AIFactory#2666: a build that did not get its work out, or did not pass.
+                "branch_push_failed": "failed",
+                "qa_rejected": "failed",
             }.get(str(reason))
         return AdapterItem(
             result=result,

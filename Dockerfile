@@ -5,7 +5,7 @@
 # `--http h11 --ws wsproto` because httptools does not forward the WebSocket
 # Upgrade in this stack (the /api/ws cockpit feed needs it).
 #
-# Base: slim Python 3.13. FUTURE HARDENING: the sibling Factory family targets
+# Base: slim Python 3.15. FUTURE HARDENING: the sibling Factory family targets
 # Chainguard distroless (cgr.dev/chainguard/python) for a non-root, minimal,
 # CVE-scanned runtime — migrate here once the build is stable.
 
@@ -74,8 +74,11 @@ RUN echo "security refresh: ${SECURITY_REFRESH}" \
 #
 # `pip uninstall` removes every path in pip's RECORD, `_vendor/` and the SBOM
 # with it. Asserted by tests/test_runtime_image_has_no_pip.py.
-COPY apps/backend/requirements.txt ./apps/backend/requirements.txt
-RUN pip install --requirement apps/backend/requirements.txt \
+#
+# The lock names every package with its hash, so a commit always gives the same ones.
+COPY apps/backend/requirements.lock ./apps/backend/requirements.lock
+# Only ready-made wheels: building one would fetch unlocked build tools.
+RUN pip install --only-binary=:all: --require-hashes -r apps/backend/requirements.lock \
     && python -m pip uninstall --yes pip
 
 # Copy the backend package (frontend is a separate static build).

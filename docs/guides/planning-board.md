@@ -1443,13 +1443,14 @@ dependency versions named in the report.
 ### Running it
 
 Use a trusted local checkout with the test requirements installed in a Python
-3.13 virtualenv, and put that virtualenv's `bin` first on `PATH`: the checker
+3.15 virtualenv, and put that virtualenv's `bin` first on `PATH`: the checker
 starts `python3 -I` from a snapshot of the commit, and that interpreter must see
 the pinned `factory-cli`. Commit your changes first; uncommitted covered files
 are refused.
 
 ```bash
-pip install -r apps/backend/requirements.txt -r tests/requirements-test.txt
+pip install --require-hashes -r apps/backend/requirements.lock
+pip install -r tests/requirements-test.txt
 python3 -I scripts/model_check_cfactory_card.py --check-engine   # pin only, explores nothing
 factory verify model-check scripts/models/cfactory-card-lifecycle.json
 ```

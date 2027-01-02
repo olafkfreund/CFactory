@@ -18,8 +18,8 @@ From the repository root:
 docker build -t cfactory:dev .
 ```
 
-The build installs `apps/backend/requirements.txt`, copies `apps/backend/`, and
-runs as a non-root user. The base is `python:3.13-slim`; a future hardening step
+The build installs `apps/backend/requirements.lock`, copies `apps/backend/`, and
+runs as a non-root user. The base is `python:3.15-slim`; a future hardening step
 is to move to a Chainguard distroless base, matching the rest of the Factory
 family.
 

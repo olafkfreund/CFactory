@@ -2,7 +2,7 @@
   description = "CFactory — agentic control-tower cockpit over the PARR pipeline (PFactory · AIFactory · TFactory)";
 
   inputs = {
-    # nixpkgs-unstable matches python313 + recent nodejs_22 (same pin as the sibling Factories)
+    # nixpkgs-unstable has the versions of the images: python315 and nodejs_26
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     systems.url = "github:nix-systems/default";
   };
@@ -26,8 +26,8 @@
           # ────────────────────────────────────────────────────────────
           packages = with pkgs; [
             # Languages
-            python313
-            nodejs_22
+            python315
+            nodejs_26
 
             # Python tooling — uv backs `bootstrap-venv`
             uv
@@ -116,18 +116,22 @@
                 return 1
               fi
               if [ -d apps/backend/.venv ]; then
+                if ! apps/backend/.venv/bin/python -c 'import sys; sys.exit(sys.version_info[:2] != (3, 15))'; then
+                  echo "apps/backend/.venv is not Python 3.15: remove it, then run bootstrap-venv again."
+                  return 1
+                fi
                 echo "venv already exists at apps/backend/.venv — leaving it alone."
                 echo "  (rm -rf apps/backend/.venv to reinstall)"
                 return 0
               fi
-              echo "Creating apps/backend/.venv with Python 3.13 via uv …"
-              uv venv apps/backend/.venv --python python3.13
+              echo "Creating apps/backend/.venv with Python 3.15 via uv …"
+              uv venv apps/backend/.venv --python python3.15
               echo "Installing backend dependencies …"
               uv pip install --python apps/backend/.venv/bin/python \
-                -r apps/backend/requirements.txt
+                --require-hashes -r apps/backend/requirements.lock
               if [ -f tests/requirements-test.txt ]; then
                 uv pip install --python apps/backend/.venv/bin/python \
-                  -r tests/requirements-test.txt
+                  -r tests/requirements-test.txt -c apps/backend/requirements.lock
               fi
               echo "Done."
             }

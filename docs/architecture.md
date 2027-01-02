@@ -248,7 +248,7 @@ rejects) ([#502](https://github.com/olafkfreund/CFactory/pull/502)).
 ## Deployment
 
 CFactory ships as two container images — the **backend** and the **cockpit** —
-packaged as a **two-pod Helm chart** (with a `devenv` workflow for local
+packaged as a **two-pod Helm chart** (with a Nix shell for local
 iteration). Continuous deployment is GitOps-driven: on every push to `main`, CI
 builds and pushes sha-tagged images to **GHCR**, then bumps the image tags in the
 `factory-gitops` repo so **ArgoCD** reconciles and redeploys the k3d cluster — no
@@ -266,13 +266,13 @@ tamper-evident audit chain cannot be silently defeated in production.
 Built on the same skeleton as the rest of the family, so security and operations
 match:
 
-- **Backend** — Python 3.13 + FastAPI, Claude Agent SDK
+- **Backend** — Python 3.15 + FastAPI, Claude Agent SDK
 - **Cockpit UI** — React 19 + Vite (port 3110)
 - **API** — FastAPI REST + WebSocket (port 3111)
 - **Store** — PostgreSQL (reusing AIFactory's data layer)
 - **Auth/security** — reuses AIFactory's enterprise modules (scoped keys, SAML/SCIM,
   tenant isolation, HMAC-anchored audit log)
-- **Dev env** — Nix flake + direnv, plus a `devenv` workflow
+- **Dev env** — Nix flake + direnv (`nix develop`)
 - **Packaging** — two container images (backend + cockpit), a two-pod Helm chart
 - **CD** — GitHub Actions → GHCR → `factory-gitops` → ArgoCD on k3d
 

@@ -41,11 +41,25 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.15"
       - name: Install backend + test deps
         run: |
           python -m pip install --upgrade pip
-          pip install -r apps/backend/requirements.txt -r tests/requirements-test.txt
+          pip install --require-hashes -r apps/backend/requirements.lock
+          # The lock limits the test tools too, so they cannot change what is tested.
+          pip install -r tests/requirements-test.txt \
+            -c <(grep -oE '^[a-z0-9-]+==[^ ]+' apps/backend/requirements.lock)
+
+      # The committed lock is the preference, so this fails when requirements.txt was
+      # changed without it, and never because a package published a new version.
+      - name: requirements.lock matches requirements.txt
+        run: |
+          pip install "uv==0.14.0"
+          cp apps/backend/requirements.lock /tmp/requirements.lock
+          uv pip compile -q --universal --python-version 3.15 --generate-hashes --no-header \
+            apps/backend/requirements.txt -o /tmp/requirements.lock
+          diff <(grep -v '^#' apps/backend/requirements.lock) <(grep -v '^#' /tmp/requirements.lock) ||
+            { echo "::error::run 'just lock' and commit apps/backend/requirements.lock"; exit 1; }
 
       # CFactory#617. The card model (scripts/model_check_cfactory_card.py) is
       # explored on a trusted local checkout and its result is committed under

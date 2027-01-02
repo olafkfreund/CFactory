@@ -31,7 +31,7 @@ just image-all
 # override: just REGISTRY=myrepo TAG=v1.2.3 image-all
 ```
 
-- **Backend** (`./Dockerfile`): slim Python 3.13, non-root (uid 65532), `pip install -r requirements.txt` (includes `claude-agent-sdk`), `uvicorn … --http h11 --ws wsproto` on 3111.
+- **Backend** (`./Dockerfile`): slim Python 3.15, non-root (uid 65532), the packages of `requirements.lock` (includes `claude-agent-sdk`), `uvicorn … --http h11 --ws wsproto` on 3111.
 - **Frontend** (`apps/frontend-web/Dockerfile`): builds the Vite bundle, serves it with `nginx-unprivileged` (uid 101, port 8080). `BACKEND_URL` (env) sets the proxy target; the Helm chart wires it to the backend Service.
 
 ### Nix (reproducible)
@@ -76,5 +76,4 @@ For the WebSocket feed through nginx-ingress, raise the read timeout:
 
 ## Local dev
 
-- **flake devShell** (direnv default): `nix develop` → `just run` (backend) + `just ui` (frontend).
-- **devenv** (opt-in): `devenv up` runs backend + frontend + Postgres together.
+- **flake devShell** (direnv default): `nix develop` → `just bootstrap` once, then `just run` (backend) + `just ui` (frontend).

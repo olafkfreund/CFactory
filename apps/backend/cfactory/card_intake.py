@@ -1931,6 +1931,21 @@ _PLAN_ACCEPTED = frozenset({"approved", "emitted"})
 _PLAN_KEPT = "the plan is already {}; PFactory keeps it"
 
 
+def _lacks_field(relay: dict[str, Any], name: str) -> bool:
+    """Whether PFactory refused the request only because it does not know ``name``:
+    that error is the only one."""
+    body = relay.get("body")
+    said = body.get("detail") if isinstance(body, dict) else None
+    return (
+        relay.get("status_code") == 422  # noqa: PLR2004 — the HTTP status itself
+        and isinstance(said, list)
+        and len(said) == 1
+        and isinstance(said[0], dict)
+        and said[0].get("type") == "extra_forbidden"
+        and said[0].get("loc") == ["body", name]
+    )
+
+
 def _discard_refused(
     relay: dict[str, Any], found: str
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
@@ -1939,16 +1954,7 @@ def _discard_refused(
     said = body.get("detail") if isinstance(body, dict) else None
     code = relay.get("status_code")
     # A PFactory without #1271 names ``expected_status`` as an unknown field.
-    if (
-        code == 422  # noqa: PLR2004 — the HTTP status itself
-        and isinstance(said, list)
-        and any(
-            isinstance(err, dict)
-            and err.get("type") == "extra_forbidden"
-            and err.get("loc") == ["body", "expected_status"]
-            for err in said
-        )
-    ):
+    if _lacks_field(relay, "expected_status"):
         detail = (
             "this PFactory is too old to discard a plan only in the status just read, "
             "so nothing was discarded; update PFactory, then stop again"
@@ -1976,8 +1982,12 @@ def _discard_plan(
     transport: httpx.BaseTransport | None,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     """Stop a plan by discarding its PFactory session (#700). Answers like
-    :func:`_relay_stop`. PFactory refuses with 409 while a run holds the session,
-    or when it no longer has the status that was read (#706)."""
+    :func:`_relay_stop`.
+
+    ``stop_run`` asks PFactory to end a planning run that holds the session; it
+    refuses an accepted plan itself (#584). An older PFactory does not know the
+    field: it refuses with 409 while a run holds the session, and discards only in
+    the status that was read (#706)."""
     sid = quote(str(_session_id(entry)), safe="")
     key = card.correlation_key or card.card_key
 
@@ -2004,8 +2014,10 @@ def _discard_plan(
         detail = _PLAN_KEPT.format(found)
         return False, "upstream_refused", {"status_code": 409, "body": {"detail": detail}}
     reason = f"Stopped from CFactory: run {entry.get('run_id')} of {card.card_key}"
-    payload = {"actor": "cfactory", "reason": reason, "expected_status": found}
-    relay = send("POST", PF_SESSION_DISCARD, payload)
+    payload = {"actor": "cfactory", "reason": reason}
+    relay = send("POST", PF_SESSION_DISCARD, {**payload, "stop_run": True})
+    if _lacks_field(relay, "stop_run"):  # the 422 wrote nothing
+        relay = send("POST", PF_SESSION_DISCARD, {**payload, "expected_status": found})
     if relay.get("ok"):
         return True, None, relay
     return _discard_refused(relay, found)

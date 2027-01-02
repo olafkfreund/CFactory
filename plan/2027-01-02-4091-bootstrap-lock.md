@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: olafkfreund/Factory#4091
 tiers:
   1: "light, one shell function, with a check by hand in the real shell"

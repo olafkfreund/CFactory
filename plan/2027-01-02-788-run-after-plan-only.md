@@ -58,7 +58,7 @@ Revert the commit.
 
 - 1 red: `pytest tests/test_card_stage_actions.py -k nothing_follows` → 1 failed, the old text
 - 1: `pytest tests/test_card_stage_actions.py` → 112 passed
-- O1: `vitest run` → passed, the new test among them
+- O1: `vitest run` → 418 passed
 - O2: `factory verify run model-cfactory-card-lifecycle` → holds
 
 ## Review triage

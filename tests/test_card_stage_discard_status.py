@@ -148,6 +148,17 @@ def test_an_older_pfactory_is_named_and_never_asked_without_the_status(client, c
     assert upstream.paths == [PLAN_DOOR, SESSION, DISCARD]
 
 
+def test_a_422_with_more_than_the_unknown_field_is_not_retried(client, cards, upstream):
+    unknown = _invalid("extra_forbidden", "Extra inputs are not permitted", "stop_run")
+    other = _invalid("missing", "Field required", "actor")
+    mixed = (422, {"detail": unknown[1]["detail"] + other[1]["detail"]})
+
+    _key, answer = _stop(client, cards, upstream, mixed)
+
+    assert (answer["outcome"], answer["reason"]) == ("stop_accepted", "upstream_unconfirmed")
+    assert upstream.paths == [PLAN_DOOR, SESSION, DISCARD]
+
+
 @pytest.mark.parametrize(
     ("kind", "field"),
     [("literal_error", "expected_status"), ("extra_forbidden", "actor")],

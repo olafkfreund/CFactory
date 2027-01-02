@@ -1932,18 +1932,17 @@ _PLAN_KEPT = "the plan is already {}; PFactory keeps it"
 
 
 def _lacks_field(relay: dict[str, Any], name: str) -> bool:
-    """Whether PFactory refused the request only because it does not know ``name``."""
+    """Whether PFactory refused the request only because it does not know ``name``:
+    that error is the only one."""
     body = relay.get("body")
     said = body.get("detail") if isinstance(body, dict) else None
     return (
         relay.get("status_code") == 422  # noqa: PLR2004 — the HTTP status itself
         and isinstance(said, list)
-        and any(
-            isinstance(err, dict)
-            and err.get("type") == "extra_forbidden"
-            and err.get("loc") == ["body", name]
-            for err in said
-        )
+        and len(said) == 1
+        and isinstance(said[0], dict)
+        and said[0].get("type") == "extra_forbidden"
+        and said[0].get("loc") == ["body", name]
     )
 
 

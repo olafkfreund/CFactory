@@ -15,8 +15,8 @@ def _read(path: str) -> str:
 def test_every_declared_package_is_locked_with_hashes():
     lock = _read(_LOCK)
     locked = set(re.findall(r"^([a-z0-9-]+)==", lock, re.M))
-    declared = re.findall(r"^([A-Za-z0-9_-]+)", _read("apps/backend/requirements.txt"), re.M)
-    assert {name.lower().replace("_", "-") for name in declared} <= locked
+    declared = re.findall(r"^([A-Za-z0-9._-]+)", _read("apps/backend/requirements.txt"), re.M)
+    assert {re.sub(r"[-_.]+", "-", name).lower() for name in declared} <= locked
     for entry in re.split(r"^(?=[a-z0-9-]+==)", lock, flags=re.M)[1:]:
         assert "--hash=sha256:" in entry, entry
 
@@ -25,7 +25,7 @@ def test_the_image_installs_the_lock_and_nothing_else():
     steps = re.findall(
         r"pip install ([^\\\n]*)", re.sub(r"^#.*$", "", _read("Dockerfile"), flags=re.M)
     )
-    assert [step.strip() for step in steps] == [_INSTALL]
+    assert [step.strip() for step in steps] == [f"--only-binary=:all: {_INSTALL}"]
 
 
 def test_ci_and_shell_use_the_same_lock_and_python():

@@ -116,6 +116,10 @@
                 return 1
               fi
               if [ -d apps/backend/.venv ]; then
+                if ! apps/backend/.venv/bin/python -c 'import sys; sys.exit(sys.version_info[:2] != (3, 15))'; then
+                  echo "apps/backend/.venv is not Python 3.15: remove it, then run bootstrap-venv again."
+                  return 1
+                fi
                 echo "venv already exists at apps/backend/.venv — leaving it alone."
                 echo "  (rm -rf apps/backend/.venv to reinstall)"
                 return 0
@@ -127,7 +131,7 @@
                 --require-hashes -r apps/backend/requirements.lock
               if [ -f tests/requirements-test.txt ]; then
                 uv pip install --python apps/backend/.venv/bin/python \
-                  -r tests/requirements-test.txt
+                  -r tests/requirements-test.txt -c apps/backend/requirements.lock
               fi
               echo "Done."
             }

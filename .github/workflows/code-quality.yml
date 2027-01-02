@@ -97,7 +97,9 @@ jobs:
           pip install "ruff==${RUFF_VERSION}" "mypy==${MYPY_VERSION}"
           # Backend deps so mypy can resolve imports on changed files.
           pip install --require-hashes -r apps/backend/requirements.lock
-          pip install -r tests/requirements-test.txt
+          # The lock limits the test tools too, so they cannot change what is tested.
+          pip install -r tests/requirements-test.txt \
+            -c <(grep -oE '^[a-z0-9-]+==[^ ]+' apps/backend/requirements.lock)
 
       - name: Determine base ref
         id: base

@@ -46,7 +46,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install --require-hashes -r apps/backend/requirements.lock
-          pip install -r tests/requirements-test.txt
+          # The lock limits the test tools too, so they cannot change what is tested.
+          pip install -r tests/requirements-test.txt \
+            -c <(grep -oE '^[a-z0-9-]+==[^ ]+' apps/backend/requirements.lock)
 
       # The committed lock is the preference, so this fails when requirements.txt was
       # changed without it, and never because a package published a new version.

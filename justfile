@@ -6,12 +6,9 @@ set shell := ["bash", "-uc"]
 _default:
     @just --list
 
-# Create apps/backend/.venv and install backend + test deps (uses the flake fn).
+# Create apps/backend/.venv and install backend + test deps (the function of the Nix shell).
 bootstrap:
-    bash -lc 'source <(declare -f bootstrap-venv 2>/dev/null); bootstrap-venv' || \
-    uv venv apps/backend/.venv --python python3.15 && \
-    uv pip install --python apps/backend/.venv/bin/python --require-hashes -r apps/backend/requirements.lock && \
-    uv pip install --python apps/backend/.venv/bin/python -r tests/requirements-test.txt
+    bootstrap-venv
 
 # Renew apps/backend/requirements.lock after a change in requirements.txt; `just lock -U` takes the newest versions, `just lock -P <package>` one of them.
 lock *ARGS:
